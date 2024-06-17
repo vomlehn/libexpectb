@@ -1,0 +1,577 @@
+//! iupport network objects using socket interfaces
+
+use crate::ExpectbExecutorError;
+//use crate::ExpectbExecutorError::LookupError;
+use crate::Io;
+use crate::io::{Input, Output};
+use dns_lookup::{AddrInfoHints, AddrInfoIter, getaddrinfo};
+use libc::{AI_ADDRCONFIG, AI_PASSIVE, AI_V4MAPPED, getprotobyname};
+use nix::sys::socket::{AddressFamily, SockType};
+use std::ffi::CString;
+use std::io;
+use std::io::Write;
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::str;
+
+pub trait SocketIo: Io {
+    fn local_addr(&self)->Result<SocketAddr, io::Error>;
+}
+
+pub struct Socket {
+    io: Box<dyn SocketIo>,
+}
+
+impl<'input> Socket {
+    pub fn new (attributes: &[&str], address: &[&str])->
+        Result<Box<dyn Io>, ExpectbExecutorError> {
+        const EMPTY: &str = "";
+
+        // Start with the attributes of the socket
+        let address_family = if attributes.len() <= 0 { EMPTY }
+            else { attributes[0] };
+        let socktype = if attributes.len() <= 1 { EMPTY }
+            else { attributes[1].clone() };
+        let protocol = if attributes.len() <= 2 { EMPTY }
+            else { attributes[2] };
+        let flags = if attributes.len() <= 3 { EMPTY }
+            else { attributes[3] };
+        let socket_config = SocketConfig::new(&address_family, &socktype,
+            &protocol, &flags)?;
+
+        let hints = socket_config.addrinfo_hints();
+        let host_ports = host_ports(address)?;
+        let mut addrinfo_iters = Vec::<AddrInfoIter>::new();
+
+        for host_port in host_ports {
+            let addrinfo_iter = match getaddrinfo(host_port.host,
+                host_port.port, Some(hints)) {
+                Err(e)=>return Err(ExpectbExecutorError::DnsLookupError(format!("DNS lookup error: {:?}",
+                    e))),
+                Ok(addrinfo_iter)=>addrinfo_iter,
+            };
+            addrinfo_iters.push(addrinfo_iter);
+        }
+
+        let io_res = match socket_config.socktype {
+            SockType::Stream=>Stream::new(&socket_config, addrinfo_iters),
+            SockType::Datagram | SockType::Raw | SockType::Rdm |
+                SockType::SeqPacket=>Datagram::new(&socket_config,
+                    addrinfo_iters),
+            _=>panic!("Internal error: unknown socket type {:?}",
+                socket_config.socktype),
+        };
+        match io_res {
+            Err(e)=>Err(e),
+            Ok(io)=>Ok(io),
+        }
+    }
+}
+
+impl Io for Socket {
+}
+
+impl Input for Socket {
+    fn pin(&self) {
+        self.io.pin()
+    }
+    fn unpin(&self) {
+        self.io.unpin()
+    }
+}
+
+impl Output for Socket {
+    fn write(&mut self, buf: &[u8])->
+        Result<usize, ExpectbExecutorError> {
+println!("Socket::write: sending a buffer");
+        self.io.write(buf)
+    }
+}
+
+impl SocketIo for Socket {
+    fn local_addr(&self)->Result<SocketAddr, io::Error> {
+        self.io.local_addr()
+    }
+}
+
+// FIXME: it's not clear why this has to be public
+#[derive(Copy, Clone, Debug)]
+pub struct SocketConfig {
+    address:    AddressFamily,
+    socktype:   SockType,
+    protocol:   i32,
+    flags:      i32,
+}
+
+impl SocketConfig {
+    pub fn new(address_str: &str, socktype_str: &str, protocol_str: &str,
+        flags_str: &str)->Result<SocketConfig, ExpectbExecutorError> {
+        let socktype = socket_type(&socktype_str)?;
+        let protocol = protocol(&protocol_str)?;
+        let address = address_family(&address_str)?;
+        let flags = flags(&flags_str)?;
+        Ok(SocketConfig {
+            address:    address,
+            socktype:   socktype,
+            protocol:   protocol,
+            flags:      flags,
+        })
+    }
+
+    fn addrinfo_hints(&self)->AddrInfoHints {
+        // Now get addresses for the socket
+        AddrInfoHints {
+            socktype:   self.socktype as i32,
+            protocol:   self.protocol,
+            address:    self.address as i32,
+            flags:      self.flags,
+        }
+    }
+}
+
+// Address families are also known as domains in UNIX/Linux worlds
+fn address_family(name: &str)->Result<AddressFamily, ExpectbExecutorError> {
+    if name.len() == 0 {
+        return Ok(AddressFamily::Unspec);
+    }
+
+    for af_info in _AF_INFO {
+        if af_info.name == name {
+            return Ok(af_info.af);
+        }
+    }
+
+    Err(ExpectbExecutorError::UnknownAddressFamily(name.to_string()))
+}
+
+struct AfInfo {
+    name:   &'static str,
+    af:     AddressFamily,
+}
+
+const _AF_INFO: [AfInfo; 44] = [
+    AfInfo {name: "unspec", af: AddressFamily::Unspec},
+    AfInfo {name: "local", af: AddressFamily::Unix},
+    AfInfo {name: "unix", af: AddressFamily::Unix},
+    AfInfo {name: "file", af: AddressFamily::Unix},
+    AfInfo {name: "inet", af: AddressFamily::Inet},
+    AfInfo {name: "ax25", af: AddressFamily::Ax25},
+    AfInfo {name: "ipx", af: AddressFamily::Ipx},
+    AfInfo {name: "appletalk", af: AddressFamily::AppleTalk},
+    AfInfo {name: "netrom", af: AddressFamily::NetRom},
+    AfInfo {name: "bridge", af: AddressFamily::Bridge},
+    AfInfo {name: "atmpvc", af: AddressFamily::AtmPvc},
+    AfInfo {name: "x25", af: AddressFamily::X25},
+    AfInfo {name: "inet6", af: AddressFamily::Inet6},
+    AfInfo {name: "rose", af: AddressFamily::Rose},
+    AfInfo {name: "decnet", af: AddressFamily::Decnet},
+    AfInfo {name: "netbeui", af: AddressFamily::NetBeui},
+    AfInfo {name: "security", af: AddressFamily::Security},
+    AfInfo {name: "key", af: AddressFamily::Key},
+    AfInfo {name: "netlink", af: AddressFamily::Netlink},
+    AfInfo {name: "route", af: AddressFamily::Netlink},
+    AfInfo {name: "packet", af: AddressFamily::Packet},
+    AfInfo {name: "ash", af: AddressFamily::Ash},
+    AfInfo {name: "econet", af: AddressFamily::Econet},
+    AfInfo {name: "atmsvc", af: AddressFamily::AtmSvc},
+    AfInfo {name: "rds", af: AddressFamily::Rds},
+    AfInfo {name: "sna", af: AddressFamily::Sna},
+    AfInfo {name: "irda", af: AddressFamily::Irda},
+    AfInfo {name: "pppox", af: AddressFamily::Pppox},
+    AfInfo {name: "wanpipe", af: AddressFamily::Wanpipe},
+    AfInfo {name: "llc", af: AddressFamily::Llc},
+    AfInfo {name: "ib", af: AddressFamily::Ib},
+    AfInfo {name: "mpls", af: AddressFamily::Mpls},
+    AfInfo {name: "can", af: AddressFamily::Can},
+    AfInfo {name: "tipc", af: AddressFamily::Tipc},
+    AfInfo {name: "bluetooth", af: AddressFamily::Bluetooth},
+    AfInfo {name: "iucv", af: AddressFamily::Iucv},
+    AfInfo {name: "rxrpc", af: AddressFamily::RxRpc},
+    AfInfo {name: "isdn", af: AddressFamily::Isdn},
+    AfInfo {name: "phonet", af: AddressFamily::Phonet},
+    AfInfo {name: "ieee802154", af: AddressFamily::Ieee802154},
+    AfInfo {name: "caif", af: AddressFamily::Caif},
+    AfInfo {name: "alg", af: AddressFamily::Alg},
+    AfInfo {name: "nfc", af: AddressFamily::Nfc},
+    AfInfo {name: "vsock", af: AddressFamily::Vsock},
+// Currently unsupported: AfInfo {name: "kcm", af: AddressFamily::KCM},
+// Currently unsupported: AfInfo {name: "qipcrtr", af: AddressFamily::QIPCRTR},
+// Currently unsupported: AfInfo {name: "smc", af: AddressFamily::SMC},
+// Currently unsupported: AfInfo {name: "xdp", af: AddressFamily::XDP},
+// Currently unsupported: AfInfo {name: "mctp", af: AddressFamily::MCTP},
+];
+
+fn socket_type(name: &str)->Result<SockType, ExpectbExecutorError> {
+    if name.len() == 0 {
+        return Ok(SockType::Stream);
+    }
+
+    for sock_info in SOCK_INFO {
+        if sock_info.name == name {
+            return Ok(sock_info.sock);
+        }
+    }
+
+    Err(ExpectbExecutorError::UnknownSocketType(name.to_string()))
+}
+
+struct SockInfo {
+    name:   &'static str,
+    sock:   SockType,
+}
+
+const SOCK_INFO: [SockInfo; 5] = [
+    SockInfo {name: "stream", sock: SockType::Stream},
+    SockInfo {name: "dgram", sock: SockType::Datagram},
+    SockInfo {name: "raw", sock: SockType::Raw},
+    SockInfo {name: "rdm", sock: SockType::Rdm},
+    SockInfo {name: "seqpacket", sock: SockType::SeqPacket},
+// Currently unsupported: SockInfo {name: "dccp", sock: SockType::Dccp},
+// Currently unsupported: SockInfo {name: "packet", sock: SockType::Packet},
+];
+
+fn flags(name: &str)->Result<i32, ExpectbExecutorError> {
+    if name.len() == 0 {
+        return Ok(AI_V4MAPPED | AI_ADDRCONFIG);
+    }
+
+    for flag_info in FLAG_INFO {
+        if flag_info.name == name {
+            return Ok(flag_info.flag);
+        }
+    }
+
+    Err(ExpectbExecutorError::UnknownSocketType(name.to_string()))
+}
+
+struct FlagInfo {
+    name:   &'static str,
+    flag:   i32,
+}
+
+const FLAG_INFO: [FlagInfo; 1] = [
+    FlagInfo {name: "passive", flag: AI_PASSIVE},
+];
+
+/*
+
+Protocol
+See getprotoent(3)
+*/
+fn protocol(name: &str)->Result<i32, ExpectbExecutorError> {
+    if name.len() == 0 {
+        return Ok(0);
+    }
+
+    let c_name = CString::new(name).unwrap();
+    let namep = c_name.as_ptr();
+    unsafe {
+        let proto_entry = getprotobyname(namep);
+        if !proto_entry.is_null() {
+            return Ok((*proto_entry).p_proto);
+        }
+    }
+    Err(ExpectbExecutorError::UnknownProtocol(name.to_string()))
+}
+
+// Split an array of strings with format host:port and return the result
+// as a vector of HostPort structures
+fn host_ports<'a >(address: &'a [&str])->Result<Vec<HostPort<'a>>,
+    ExpectbExecutorError> {
+    if address.len() > 2 {
+        return Err(ExpectbExecutorError::TooManyAddresses);
+    }
+
+    let mut result = Vec::<HostPort>::new();
+
+    for addr in address {
+        let host_port = match addr.find(':') {
+            None=>HostPort { host: Some(addr), port: None},
+            Some(pos)=>HostPort { host: Some(&addr[..pos]),
+                port: Some(&addr[pos + 1..])},
+        };
+        result.push(host_port);
+    }
+
+    Ok(result)
+}
+
+struct HostPort<'a> {
+    host:   Option<&'a str>,
+    port:   Option<&'a str>,
+}
+
+// Handle datagram operations
+
+pub struct Datagram {
+    sock:   UdpSocket,
+}
+
+impl Datagram {
+    // Create a socket for sending and receiving datagrams. We have one or
+    // two AddInfoIters, as returned by getaddrinfo(). The first entry is
+    // used to get the address of the remote socket. If there are two entries,
+    // the second one is used to specify the address of the local socket,
+    // otherwise a default address is used.
+    pub fn new(socket_config: &SocketConfig,
+        mut addrinfo_iters: Vec<AddrInfoIter>)
+        ->Result<Box<dyn Io>, ExpectbExecutorError> {
+        // Create the local socket, either as a default or with
+        // information passed to the function.
+        let local_sock_res = local_socket(socket_config,
+            &mut addrinfo_iters);
+        let local_sock = match local_sock_res {
+            Err(e)=>return Err(e),
+            Ok(local_sock)=>local_sock,
+        };
+println!("new local socket is {:?}", local_sock.local_addr().unwrap());
+
+        // The first address is the socket to connect to
+        for addrinfo in addrinfo_iters[0].by_ref() {
+            let sockaddr = addrinfo.unwrap().sockaddr;
+println!("connect to {:?}", sockaddr);
+            let sock = local_sock.connect(sockaddr);
+            match sock {
+                Err(_)=>continue,
+                Ok(_)=>return Ok(Box::new(Datagram { sock: local_sock })),
+            };
+        }
+
+        Err(ExpectbExecutorError::LocalSocketCreateFailed)
+    }
+}
+
+impl Input for Datagram {
+    fn pin(&self) {
+    }
+
+    fn unpin(&self) {
+    }
+}
+
+impl Output for Datagram {
+    fn write(&mut self, buf: &[u8])->Result<usize, ExpectbExecutorError> {
+println!("Sending from socket {:?}", self.sock.local_addr().unwrap());
+        match self.sock.send(buf) {
+            Err(e)=>Err(ExpectbExecutorError::IoError(e)),
+            Ok(size)=>Ok(size),
+        }
+    }
+}
+
+impl Io for Datagram {
+}
+
+impl SocketIo for Datagram {
+    fn local_addr(&self)->Result<SocketAddr, io::Error> {
+        self.sock.local_addr()
+    }
+}
+
+// Handle stream operations
+
+pub struct Stream {
+    stream:   TcpStream
+}
+
+impl Stream {
+    pub fn new(socket_config: &SocketConfig,
+        mut addrinfo_iters: Vec<AddrInfoIter>)->
+        Result<Box<dyn Io>, ExpectbExecutorError> {
+        if addrinfo_iters.len() == 0 {
+            return Err(ExpectbExecutorError::TooFewAddresses);
+        }
+
+        match socket_config.flags & AI_PASSIVE {
+            AI_PASSIVE=>{
+                if addrinfo_iters.len() > 1 {
+                    return Err(ExpectbExecutorError::TooManyAddresses);
+                }
+
+                for addrinfo in addrinfo_iters[0].by_ref() {
+                    let sockaddr = addrinfo.unwrap().sockaddr;
+println!("connect to {:?}", sockaddr);
+                    let listener = match TcpListener::bind(sockaddr) {
+                        Err(_)=>continue,
+                        Ok(listener)=>listener,
+                    };
+
+                    match listener.accept() {
+                        Ok((stream, _addr))=>return Ok(Box::new(Stream { stream: stream })),
+                        Err(_)=>continue,
+                    }
+                }
+            }
+            _=>{
+                if addrinfo_iters.len() > 2 {
+                    return Err(ExpectbExecutorError::TooManyAddresses);
+                }
+
+                for addrinfo in addrinfo_iters[0].by_ref() {
+                    let sockaddr = addrinfo.unwrap().sockaddr;
+println!("connecting to {:?}", sockaddr);
+                    match TcpStream::connect(sockaddr) {
+                        Err(_)=>continue,
+                        Ok(stream)=>return Ok(Box::new(Stream {
+                            stream: stream
+                        })),
+                    };
+                }
+            }
+        }
+
+        Err(ExpectbExecutorError::StreamCreateFailed)
+    }
+}
+
+impl Input for Stream {
+    fn pin(&self) {}
+    fn unpin(&self) {}
+}
+
+impl Output for Stream {
+    fn write(&mut self, buf: &[u8])->Result<usize, ExpectbExecutorError> {
+println!("Sending from socket {:?}", self.stream.local_addr().unwrap());
+        match self.stream.write(&buf) {
+            Err(e)=>Err(ExpectbExecutorError::IoError(e)),
+            Ok(size)=>Ok(size),
+        }
+    }
+}
+
+impl Io for Stream {
+}
+
+impl SocketIo for Stream {
+    fn local_addr(&self)->Result<SocketAddr, io::Error> {
+        self.stream.local_addr()
+    }
+}
+
+// If there are two items in addrinfo_iters, create a socket with the
+// address specified by the second entry. Otherwise, create a socket
+// with a default address.
+fn local_socket(socket_config: &SocketConfig,
+    addrinfo_iters: &mut Vec<AddrInfoIter>)->Result<UdpSocket, ExpectbExecutorError> {
+    match addrinfo_iters.len() {
+        0=>return Err(ExpectbExecutorError::TooFewAddresses),
+        1=>{                    // Create socket with default local addr
+            // FIXME: embed error value properly
+            let hints = socket_config.addrinfo_hints();
+            let addrinfos = match getaddrinfo(Some("localhost"), None,
+                Some(hints)) {
+                Err(e)=>return Err(ExpectbExecutorError::DnsLookupError(format!("DNS lookup error: {:?}",
+                    e))),
+                Ok(addrinfos)=>addrinfos,
+            };
+            for addrinfo in addrinfos {
+                let sock = UdpSocket::bind(addrinfo.as_ref().unwrap().sockaddr);
+println!("One sock: local addr {:?}", sock.as_ref().unwrap().local_addr().unwrap());
+                match sock {
+                    Err(_)=>continue,
+                    Ok(sock)=>return Ok(sock),
+                }
+            }
+        },
+        2=>{                    // Create socket with specified local addrs
+            for local_addrinfo in addrinfo_iters[1].by_ref() {
+                // FIXME: why is unwrap() necessary?
+                let sock = UdpSocket::bind(local_addrinfo.as_ref().unwrap()
+                    .sockaddr);
+println!("Two sock: local addr {:?}", sock.as_ref().unwrap().local_addr().unwrap());
+                match sock {
+                    Err(_)=>continue,
+                    Ok(sock)=>return Ok(sock),
+                }
+            }
+        },
+        _=>return Err(ExpectbExecutorError::TooManyAddresses),
+    }
+
+    return Err(ExpectbExecutorError::LocalSocketCreateFailed);
+}
+
+#[cfg(test)]
+mod test {
+    use crate::ExpectbExecutorError;
+    use nix::sys::socket::{AddressFamily, SockType};
+    use super::{address_family, socket_type, protocol, flags};
+
+    #[test]
+    fn test_address_family() {
+        let expected = "no_such_address_family";
+        let af = address_family(expected);
+        assert!(af.is_err());
+        if let Err(err) = af {
+            if let ExpectbExecutorError::UnknownAddressFamily(actual) = err {
+                assert_eq!(actual, expected);
+            } else {
+                panic!("Unexpected Error value {:?}", err);
+            }
+        }
+
+        let af = address_family("unspec").unwrap();
+        assert_eq!(af, AddressFamily::Unspec);
+        assert_eq!(af as u32, 0);
+
+        let af = address_family("vsock").unwrap();
+        assert_eq!(af, AddressFamily::Vsock);
+        assert_eq!(af as u32, 40);
+    }
+
+    #[test]
+    fn test_socket_type() {
+        let expected = "no_such_socket_type";
+        let sock = socket_type(expected);
+        assert!(sock.is_err());
+        if let Err(err) = sock {
+            if let ExpectbExecutorError::UnknownSocketType(actual) = err {
+                assert_eq!(actual, expected);
+            } else {
+                panic!("Unexpected Error value {:?}", err);
+            }
+        }
+
+        let sock = socket_type("stream").unwrap();
+        assert_eq!(sock, SockType::Stream);
+        assert_eq!(sock as u32, 1);
+
+        let sock = socket_type("dgram").unwrap();
+        assert_eq!(sock, SockType::Datagram);
+        assert_eq!(sock as u32, 2);
+
+        let sock = socket_type("raw").unwrap();
+        assert_eq!(sock, SockType::Raw);
+        assert_eq!(sock as u32, 3);
+
+        let sock = socket_type("rdm").unwrap();
+        assert_eq!(sock, SockType::Rdm);
+        assert_eq!(sock as u32, 4);
+
+        let sock = socket_type("seqpacket").unwrap();
+        assert_eq!(sock, SockType::SeqPacket);
+        assert_eq!(sock as u32, 5);
+    }
+
+    #[test]
+    fn test_protocol() {
+        let expected = "no_such_protocol";
+        let prot = protocol(expected);
+        assert!(prot.is_err());
+        if let Err(err) = prot {
+            if let ExpectbExecutorError::UnknownProtocol(actual) = err {
+                assert_eq!(actual, expected);
+            } else {
+                panic!("Unexpected Error value {:?}", err);
+            }
+        }
+
+        let prot = protocol("ip").unwrap();
+        assert_eq!(prot, 0);
+
+        let prot = protocol("tcp").unwrap();
+        assert_eq!(prot, 6);
+
+        let prot = protocol("rohc").unwrap();
+        assert_eq!(prot, 142);
+    }
+}

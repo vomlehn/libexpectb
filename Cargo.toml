@@ -1,0 +1,18 @@
+[package]
+name = "libexpectb"
+version = "0.1.0"
+edition = "2021"
+authors = ["David VomLehn"]
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[dependencies]
+dns-lookup = "1.0.7"
+fallible_collections = "0.4.4"
+#iwlib_sys = "0.1.0"
+lazy_static = "1.4.0"
+libc = "0.2.111"
+nix = "0.24.0"
+#r_core = "0.1.0"
+termios = "0.3.3"
+thiserror = "1"
