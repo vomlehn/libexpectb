@@ -30,7 +30,7 @@ impl<'input> Socket {
         let address_family = if attributes.len() <= 0 { EMPTY }
             else { attributes[0] };
         let socktype = if attributes.len() <= 1 { EMPTY }
-            else { attributes[1].clone() };
+            else { attributes[1] };
         let protocol = if attributes.len() <= 2 { EMPTY }
             else { attributes[2] };
         let flags = if attributes.len() <= 3 { EMPTY }
