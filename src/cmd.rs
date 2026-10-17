@@ -2,7 +2,7 @@ use crate::expect::{ExpectExpr, MatchResult};
 use crate::{Expectb, ExpectbExecutorError};
 use crate::send::SendExpr;
 use std::fmt;
-use std::io::{stdout, Write};
+use std::io::{stderr, stdout, Write};
 use std::rc::Rc;
 use std::thread::sleep;
 use std::time::Duration;
@@ -409,6 +409,64 @@ impl Cmd for Println {
         Result<bool, ExpectbExecutorError> {
 		println!("{}", self.string);
         stdout().flush()?;
+		return Ok(false);
+	}
+}
+
+// Print a string on stderr with no automatic trailing newline
+#[derive(Clone, Debug)]
+pub struct Eprint {
+	string: String,
+}
+
+impl Eprint {
+	pub fn new(string: String)->Eprint {
+		Eprint {
+			string: string,
+		}
+	}
+}
+
+impl fmt::Display for Eprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>)->fmt::Result {
+        write!(f, "eprint {};", quote_text(&self.string))
+    }
+}
+
+impl Cmd for Eprint {
+	fn execute(&self, _expectb: &mut Expectb)->
+            Result<bool, ExpectbExecutorError> {
+		eprint!("{}", self.string);
+        stderr().flush()?;
+		return Ok(false);
+	}
+}
+
+// Print a string on stderr with automatic trailing newline
+#[derive(Clone, Debug)]
+pub struct Eprintln {
+	string:	String,
+}
+
+impl Eprintln {
+	pub fn new(string: String)->Eprintln {
+		Eprintln {
+			string: string,
+		}
+	}
+}
+
+impl fmt::Display for Eprintln {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>)->fmt::Result {
+        write!(f, "eprintln {};", quote_text(&self.string))
+    }
+}
+
+impl Cmd for Eprintln {
+	fn execute(&self, _expectb: &mut Expectb)->
+        Result<bool, ExpectbExecutorError> {
+		eprintln!("{}", self.string);
+        stderr().flush()?;
 		return Ok(false);
 	}
 }

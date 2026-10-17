@@ -87,7 +87,6 @@ impl Input for Socket {
 impl Output for Socket {
     fn write(&mut self, buf: &[u8])->
         Result<usize, ExpectbExecutorError> {
-crate::debug!("Socket::write: sending a buffer");
         self.io.write(buf)
     }
 }
@@ -328,12 +327,14 @@ impl Datagram {
             Err(e)=>return Err(e),
             Ok(local_sock)=>local_sock,
         };
-crate::debug!("new local socket is {:?}", local_sock.local_addr().unwrap());
+if let Ok(addr) = local_sock.local_addr() {
+    crate::debug!("local socket is {}", addr);
+}
 
         // The first address is the socket to connect to
         for addrinfo in addrinfo_iters[0].by_ref() {
             let sockaddr = addrinfo.unwrap().sockaddr;
-crate::debug!("connect to {:?}", sockaddr);
+crate::debug!("connect to {}", sockaddr);
             let sock = local_sock.connect(sockaddr);
             match sock {
                 Err(_)=>continue,
@@ -362,7 +363,6 @@ impl Input for Datagram {
 
 impl Output for Datagram {
     fn write(&mut self, buf: &[u8])->Result<usize, ExpectbExecutorError> {
-crate::debug!("Sending from socket {:?}", self.sock.local_addr().unwrap());
         match self.sock.send(buf) {
             Err(e)=>Err(ExpectbExecutorError::IoError(e)),
             Ok(size)=>Ok(size),
@@ -401,7 +401,7 @@ impl Stream {
 
                 for addrinfo in addrinfo_iters[0].by_ref() {
                     let sockaddr = addrinfo.unwrap().sockaddr;
-crate::debug!("connect to {:?}", sockaddr);
+crate::debug!("listening on {:?}", sockaddr);
                     let listener = match TcpListener::bind(sockaddr) {
                         Err(_)=>continue,
                         Ok(listener)=>listener,
@@ -461,7 +461,6 @@ fn read_result(res: io::Result<usize>)->
 
 impl Output for Stream {
     fn write(&mut self, buf: &[u8])->Result<usize, ExpectbExecutorError> {
-crate::debug!("Sending from socket {:?}", self.stream.local_addr().unwrap());
         match self.stream.write(&buf) {
             Err(e)=>Err(ExpectbExecutorError::IoError(e)),
             Ok(size)=>Ok(size),
@@ -496,7 +495,6 @@ fn local_socket(socket_config: &SocketConfig,
             };
             for addrinfo in addrinfos {
                 let sock = UdpSocket::bind(addrinfo.as_ref().unwrap().sockaddr);
-crate::debug!("One sock: local addr {:?}", sock.as_ref().unwrap().local_addr().unwrap());
                 match sock {
                     Err(_)=>continue,
                     Ok(sock)=>return Ok(sock),
@@ -508,7 +506,6 @@ crate::debug!("One sock: local addr {:?}", sock.as_ref().unwrap().local_addr().u
                 // FIXME: why is unwrap() necessary?
                 let sock = UdpSocket::bind(local_addrinfo.as_ref().unwrap()
                     .sockaddr);
-crate::debug!("Two sock: local addr {:?}", sock.as_ref().unwrap().local_addr().unwrap());
                 match sock {
                     Err(_)=>continue,
                     Ok(sock)=>return Ok(sock),
