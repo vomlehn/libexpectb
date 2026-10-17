@@ -46,8 +46,8 @@ impl<'input> Socket {
         for host_port in host_ports {
             let addrinfo_iter = match getaddrinfo(host_port.host,
                 host_port.port, Some(hints)) {
-                Err(e)=>return Err(ExpectbExecutorError::DnsLookupError(format!("DNS lookup error: {:?}",
-                    e))),
+                Err(e)=>return Err(ExpectbExecutorError::DnsLookupError(
+                    host_port.to_string(), io::Error::from(e))),
                 Ok(addrinfo_iter)=>addrinfo_iter,
             };
             addrinfo_iters.push(addrinfo_iter);
@@ -244,7 +244,7 @@ fn flags(name: &str)->Result<i32, ExpectbExecutorError> {
         }
     }
 
-    Err(ExpectbExecutorError::UnknownSocketType(name.to_string()))
+    Err(ExpectbExecutorError::UnknownSocketFlag(name.to_string()))
 }
 
 struct FlagInfo {
@@ -304,6 +304,16 @@ struct HostPort<'a> {
     port:   Option<&'a str>,
 }
 
+impl<'a> std::fmt::Display for HostPort<'a> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        write!(f, "{}", self.host.unwrap_or(""))?;
+        match self.port {
+            None=>Ok(()),
+            Some(port)=>write!(f, ":{}", port),
+        }
+    }
+}
+
 // Handle datagram operations
 
 pub struct Datagram {
@@ -331,18 +341,23 @@ if let Ok(addr) = local_sock.local_addr() {
     crate::debug!("local socket is {}", addr);
 }
 
-        // The first address is the socket to connect to
+        // The first address is the socket to connect to. Try each address
+        // it resolves to, reporting the last failure if none work.
+        let mut error = ExpectbExecutorError::RemoteSocketCreateFailed;
+
         for addrinfo in addrinfo_iters[0].by_ref() {
-            let sockaddr = addrinfo.unwrap().sockaddr;
-crate::debug!("connect to {}", sockaddr);
-            let sock = local_sock.connect(sockaddr);
-            match sock {
+            let sockaddr = match addrinfo {
                 Err(_)=>continue,
+                Ok(addrinfo)=>addrinfo.sockaddr,
+            };
+crate::debug!("connect to {}", sockaddr);
+            match local_sock.connect(sockaddr) {
+                Err(e)=>error = ExpectbExecutorError::ConnectFailed(sockaddr, e),
                 Ok(_)=>return Ok(Box::new(Datagram { sock: local_sock })),
             };
         }
 
-        Err(ExpectbExecutorError::LocalSocketCreateFailed)
+        Err(error)
     }
 }
 
@@ -393,6 +408,9 @@ impl Stream {
             return Err(ExpectbExecutorError::TooFewAddresses);
         }
 
+        // Try each address, reporting the last failure if none work
+        let mut error = ExpectbExecutorError::StreamCreateFailed;
+
         match socket_config.flags & AI_PASSIVE {
             AI_PASSIVE=>{
                 if addrinfo_iters.len() > 1 {
@@ -400,16 +418,22 @@ impl Stream {
                 }
 
                 for addrinfo in addrinfo_iters[0].by_ref() {
-                    let sockaddr = addrinfo.unwrap().sockaddr;
-crate::debug!("listening on {:?}", sockaddr);
-                    let listener = match TcpListener::bind(sockaddr) {
+                    let sockaddr = match addrinfo {
                         Err(_)=>continue,
+                        Ok(addrinfo)=>addrinfo.sockaddr,
+                    };
+crate::debug!("listening on {}", sockaddr);
+                    let listener = match TcpListener::bind(sockaddr) {
+                        Err(e)=>{
+                            error = ExpectbExecutorError::ListenFailed(sockaddr, e);
+                            continue;
+                        },
                         Ok(listener)=>listener,
                     };
 
                     match listener.accept() {
                         Ok((stream, _addr))=>return Ok(Box::new(Stream { stream: stream })),
-                        Err(_)=>continue,
+                        Err(e)=>error = ExpectbExecutorError::ListenFailed(sockaddr, e),
                     }
                 }
             }
@@ -419,10 +443,13 @@ crate::debug!("listening on {:?}", sockaddr);
                 }
 
                 for addrinfo in addrinfo_iters[0].by_ref() {
-                    let sockaddr = addrinfo.unwrap().sockaddr;
-crate::debug!("connecting to {:?}", sockaddr);
-                    match TcpStream::connect(sockaddr) {
+                    let sockaddr = match addrinfo {
                         Err(_)=>continue,
+                        Ok(addrinfo)=>addrinfo.sockaddr,
+                    };
+crate::debug!("connecting to {}", sockaddr);
+                    match TcpStream::connect(sockaddr) {
+                        Err(e)=>error = ExpectbExecutorError::ConnectFailed(sockaddr, e),
                         Ok(stream)=>return Ok(Box::new(Stream {
                             stream: stream
                         })),
@@ -431,7 +458,7 @@ crate::debug!("connecting to {:?}", sockaddr);
             }
         }
 
-        Err(ExpectbExecutorError::StreamCreateFailed)
+        Err(error)
     }
 }
 
@@ -482,6 +509,9 @@ impl SocketIo for Stream {
 // with a default address.
 fn local_socket(socket_config: &SocketConfig,
     addrinfo_iters: &mut Vec<AddrInfoIter>)->Result<UdpSocket, ExpectbExecutorError> {
+    // Try each address, reporting the last failure if none work
+    let mut error = ExpectbExecutorError::LocalSocketCreateFailed;
+
     match addrinfo_iters.len() {
         0=>return Err(ExpectbExecutorError::TooFewAddresses),
         1=>{                    // Create socket with default local addr
@@ -489,25 +519,29 @@ fn local_socket(socket_config: &SocketConfig,
             let hints = socket_config.addrinfo_hints();
             let addrinfos = match getaddrinfo(Some("localhost"), None,
                 Some(hints)) {
-                Err(e)=>return Err(ExpectbExecutorError::DnsLookupError(format!("DNS lookup error: {:?}",
-                    e))),
+                Err(e)=>return Err(ExpectbExecutorError::DnsLookupError(
+                    "localhost".to_string(), io::Error::from(e))),
                 Ok(addrinfos)=>addrinfos,
             };
             for addrinfo in addrinfos {
-                let sock = UdpSocket::bind(addrinfo.as_ref().unwrap().sockaddr);
-                match sock {
+                let sockaddr = match addrinfo {
                     Err(_)=>continue,
+                    Ok(addrinfo)=>addrinfo.sockaddr,
+                };
+                match UdpSocket::bind(sockaddr) {
+                    Err(e)=>error = ExpectbExecutorError::BindFailed(sockaddr, e),
                     Ok(sock)=>return Ok(sock),
                 }
             }
         },
         2=>{                    // Create socket with specified local addrs
             for local_addrinfo in addrinfo_iters[1].by_ref() {
-                // FIXME: why is unwrap() necessary?
-                let sock = UdpSocket::bind(local_addrinfo.as_ref().unwrap()
-                    .sockaddr);
-                match sock {
+                let sockaddr = match local_addrinfo {
                     Err(_)=>continue,
+                    Ok(addrinfo)=>addrinfo.sockaddr,
+                };
+                match UdpSocket::bind(sockaddr) {
+                    Err(e)=>error = ExpectbExecutorError::BindFailed(sockaddr, e),
                     Ok(sock)=>return Ok(sock),
                 }
             }
@@ -515,7 +549,7 @@ fn local_socket(socket_config: &SocketConfig,
         _=>return Err(ExpectbExecutorError::TooManyAddresses),
     }
 
-    return Err(ExpectbExecutorError::LocalSocketCreateFailed);
+    return Err(error);
 }
 
 #[cfg(test)]

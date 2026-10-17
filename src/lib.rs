@@ -138,21 +138,29 @@ pub enum ExpectbExecutorError {
     TooFewAddresses,
     #[error("Too many addresses supplied")]
     TooManyAddresses,
-    #[error("Unable to create stream")]
+    #[error("Socket flag '{0}' is unknown")]
+    UnknownSocketFlag(String),
+    #[error("No addresses found for stream socket")]
     StreamCreateFailed,
-    #[error("Unable to create local socket")]
+    #[error("No addresses found for local socket")]
     LocalSocketCreateFailed,
-    #[error("Unable to create remote socket")]
+    #[error("No addresses found for remote socket")]
     RemoteSocketCreateFailed,
+    #[error("Unable to connect to {0}: {1}")]
+    ConnectFailed(std::net::SocketAddr, #[source] std::io::Error),
+    #[error("Unable to listen on {0}: {1}")]
+    ListenFailed(std::net::SocketAddr, #[source] std::io::Error),
+    #[error("Unable to bind local socket to {0}: {1}")]
+    BindFailed(std::net::SocketAddr, #[source] std::io::Error),
     #[error("Expected I/O size of {0} but found {1}")]
     IoSizeError(usize, usize),
     #[error("Expected {0} but received {}", hex_string(.1))]
     ExpectMismatch(String, Vec<u8>),
     #[error("Timed out waiting for {0}, received {}", hex_string(.1))]
     ExpectTimeout(String, Vec<u8>),
-    #[error("lookup error: {0}")]
-    DnsLookupError(String),
-    #[error("I/O error")]
+    #[error("Unable to look up \"{0}\": {1}")]
+    DnsLookupError(String, #[source] std::io::Error),
+    #[error("I/O error: {0}")]
     IoError(#[from] std::io::Error),
 }
 
