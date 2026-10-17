@@ -3,8 +3,6 @@
 
 use std::fmt;
 
-use crate::ExpectbExecutorError;
-
 // ExpectByte - The regex strings used to match incoming data
 //  are all in Unicode, so the minimal unit required to handle
 //  a byte consists of a char value and a u8 mask. The byte
@@ -75,7 +73,21 @@ impl PartialEq for ExpectLiteral {
     }
 }
 
-// Expression holding data used for the send command
+// Result of comparing an ExpectExpr with the start of the input
+//
+// * Match(len)     The first len bytes of the input match
+//
+// * NoMatch        The input does not match
+//
+// * NeedMore       The input matches so far, but more is needed to decide
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MatchResult {
+    Match(usize),
+    NoMatch,
+    NeedMore,
+}
+
+// Expression holding data used for the expect command
 #[derive(Clone, Debug)]
 pub struct ExpectExpr {
 	pub bytes:	Vec<char>,
@@ -102,8 +114,35 @@ impl ExpectExpr {
         self.bytes.len()
     }
 
-    pub fn match_len(&self)->Result<usize, ExpectbExecutorError> {
-        Ok(0)
+    // Compare this expression with the start of the input. Each input byte is
+    // ANDed with the mask and compared with the expected byte, also ANDed
+    // with the mask.
+    pub fn match_len(&self, input: &[u8])->MatchResult {
+        for (i, (byte, mask)) in
+            self.bytes.iter().zip(self.masks.iter()).enumerate() {
+            match input.get(i) {
+                None=>return MatchResult::NeedMore,
+                Some(in_byte)=>{
+                    if in_byte & mask != (*byte as u8) & mask {
+                        return MatchResult::NoMatch;
+                    }
+                },
+            }
+        }
+
+        MatchResult::Match(self.bytes.len())
+    }
+
+    // Return the expression as hex bytes, with masks other than ff, for use
+    // in error messages
+    pub fn to_hex_string(&self)->String {
+        let bytes: Vec<String> = self.bytes.iter().zip(self.masks.iter())
+            .map(|(byte, mask)| match mask {
+                0xff=>format!("{:02x}", *byte as u8),
+                _=>format!("{:02x}:{:02x}", *byte as u8, mask),
+            })
+            .collect();
+        format!("[{}]", bytes.join(" "))
     }
 
 /* Remove this

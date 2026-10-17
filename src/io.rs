@@ -1,10 +1,19 @@
 // Input- and output-related functionality
 
 use crate::ExpectbExecutorError;
+use std::time::Duration;
 
 pub trait Input {
     fn pin(&self);
     fn unpin(&self);
+
+    // Read whatever data is available into buf, waiting for at most timeout
+    // (forever if None) for some to arrive. The timeout is never zero.
+    //
+    // Returns Ok(None) on timeout, Ok(Some(0)) at the end of the input and
+    // Ok(Some(n)) if n bytes were read.
+    fn read(&mut self, buf: &mut [u8], timeout: Option<Duration>)->
+        Result<Option<usize>, ExpectbExecutorError>;
 }
 
 pub trait Output {

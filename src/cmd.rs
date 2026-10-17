@@ -1,4 +1,4 @@
-use crate::expect::ExpectExpr;
+use crate::expect::{ExpectExpr, MatchResult};
 use crate::{Expectb, ExpectbExecutorError};
 use crate::send::SendExpr;
 use std::fmt;
@@ -30,7 +30,7 @@ impl Cmds {
         let mut exit = Ok(false);
 
 		for cmd in &self.cmds {
-            println!("{}", cmd);
+            crate::debug!("{}", cmd);
 			exit = cmd.execute(expectb);
             if exit.is_err() {
                 return exit;
@@ -105,7 +105,7 @@ impl fmt::Display for Break {
 impl Cmd for Break {
 	fn execute(&self, _expectb: &mut Expectb)->
         Result<bool, ExpectbExecutorError> {
-        println!("break");
+        crate::debug!("break");
 		return Ok(true);
 	}
 }
@@ -177,9 +177,23 @@ impl fmt::Display for Expect {
 }
 
 impl Cmd for Expect {
-	fn execute(&self, _expectb: &mut Expectb)->
+    // Wait for input matching the expression and consume it. It is an error
+    // if the input doesn't match or doesn't arrive in time.
+	fn execute(&self, expectb: &mut Expectb)->
         Result<bool, ExpectbExecutorError> {
-		return Ok(false);
+        expectb.read_until(|input|
+            self.expr.match_len(input) != MatchResult::NeedMore)?;
+
+        match self.expr.match_len(expectb.input()) {
+            MatchResult::Match(len)=>{
+                expectb.consume(len);
+                Ok(false)
+            },
+            MatchResult::NoMatch=>Err(ExpectbExecutorError::ExpectMismatch(
+                self.expr.to_hex_string(), expectb.input().to_vec())),
+            MatchResult::NeedMore=>Err(ExpectbExecutorError::ExpectTimeout(
+                self.expr.to_hex_string(), expectb.input().to_vec())),
+        }
 	}
 }
 
@@ -206,7 +220,7 @@ impl fmt::Display for Loop {
 impl Cmd for Loop {
 	fn execute(&self, expectb: &mut Expectb)->
         Result<bool, ExpectbExecutorError> {
-        println!("loop");
+        crate::debug!("loop");
 		loop {
 			let exit = self.cmds.execute(expectb);
             if exit.is_err() {
@@ -261,7 +275,7 @@ impl Match {
 	}
 
     pub fn push(&mut self, try_clause: Try)->&Match {
-println!("Pushing Try");
+crate::debug!("Pushing Try");
         self.tries.push(try_clause);
         self
     }
@@ -275,31 +289,36 @@ impl fmt::Display for Match {
 }
 
 impl Cmd for Match {
-    // FIXME: this should really return Result<bool, ExpectbExecutorError>
+    // Wait until each try either matches or can't match, then execute the
+    // commands of the try with the longest match, consuming the matched input.
+    // If several have the same length, the first wins. If no try matches when
+    // the input times out, execute the otherwise commands, if any.
     fn execute(&self, expectb: &mut Expectb)->
         Result<bool, ExpectbExecutorError> {
-        println!("match");
-        let mut exit = Ok(false);
-        let mut cmds = None;
-        let mut matched_len = 0;
+        crate::debug!("match");
+        expectb.read_until(|input| self.tries.iter()
+            .all(|t| t.expr.match_len(input) != MatchResult::NeedMore))?;
+
+        let mut best: Option<(usize, &Try)> = None;
 
         for one_try in &self.tries {
-println!("doing match atom");
-            let this_len = one_try.expr.match_len()?;
-
-            if this_len > matched_len {
-                cmds = Some(&one_try.cmds);
-                matched_len = this_len;
+            if let MatchResult::Match(len) = one_try.expr.match_len(expectb.input()) {
+                if best.is_none() || len > best.unwrap().0 {
+                    best = Some((len, one_try));
+                }
             }
         }
-        
-        if cmds.is_some() {
-            exit = cmds.unwrap().execute(expectb);
-        } else if self.otherwise.is_some() {
-            exit = self.otherwise.as_ref().unwrap().execute(expectb);
-        }
 
-        exit
+        match best {
+            Some((len, one_try))=>{
+                expectb.consume(len);
+                one_try.cmds.execute(expectb)
+            },
+            None=>match &self.otherwise {
+                Some(otherwise)=>otherwise.execute(expectb),
+                None=>Ok(false),
+            },
+        }
     }
 }
 
@@ -327,9 +346,8 @@ impl fmt::Display for Print {
 impl Cmd for Print {
 	fn execute(&self, _expectb: &mut Expectb)->
             Result<bool, ExpectbExecutorError> {
-        // FIXME: use escape characters where needed
-		print!("print \"{}\"", self.string);
-        stdout().flush().unwrap();
+		print!("{}", self.string);
+        stdout().flush()?;
 		return Ok(false);
 	}
 }
@@ -358,9 +376,8 @@ impl fmt::Display for Println {
 impl Cmd for Println {
 	fn execute(&self, _expectb: &mut Expectb)->
         Result<bool, ExpectbExecutorError> {
-        // FIXME: use escape characters where needed
-		print!("print \"{}\"", self.string);
-        stdout().flush().unwrap();
+		println!("{}", self.string);
+        stdout().flush()?;
 		return Ok(false);
 	}
 }

@@ -41,14 +41,14 @@ impl SendLiteral {
 
     pub fn append(&mut self, literal: &mut SendLiteral) {
         self.bytes.append(&mut literal.bytes);
-eprintln!("SendLiteral::append: {:?}", self);
+crate::debug!("SendLiteral::append: {:?}", self);
     }
 
     pub fn append_bytes(&mut self, bytes: &[SendByte]) {
         for byte in bytes {
             self.push(SendByte {byte: byte.byte});
         }
-eprintln!("SendLiteral::append: {:?}", self);
+crate::debug!("SendLiteral::append: {:?}", self);
     }
 }
 
@@ -67,7 +67,7 @@ impl SendExpr {
 
     pub fn append(&mut self, literal: &mut SendLiteral) {
         self.bytes.append(&mut literal.bytes);
-eprintln!("SendExpr::append: {:?}", self);
+crate::debug!("SendExpr::append: {:?}", self);
     }
 
     // Return the length in SendByte

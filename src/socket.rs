@@ -9,9 +9,10 @@ use libc::{AI_ADDRCONFIG, AI_PASSIVE, AI_V4MAPPED, getprotobyname};
 use nix::sys::socket::{AddressFamily, SockType};
 use std::ffi::CString;
 use std::io;
-use std::io::Write;
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::str;
+use std::time::Duration;
 
 pub trait SocketIo: Io {
     fn local_addr(&self)->Result<SocketAddr, io::Error>;
@@ -77,12 +78,16 @@ impl Input for Socket {
     fn unpin(&self) {
         self.io.unpin()
     }
+    fn read(&mut self, buf: &mut [u8], timeout: Option<Duration>)->
+        Result<Option<usize>, ExpectbExecutorError> {
+        self.io.read(buf, timeout)
+    }
 }
 
 impl Output for Socket {
     fn write(&mut self, buf: &[u8])->
         Result<usize, ExpectbExecutorError> {
-println!("Socket::write: sending a buffer");
+crate::debug!("Socket::write: sending a buffer");
         self.io.write(buf)
     }
 }
@@ -323,12 +328,12 @@ impl Datagram {
             Err(e)=>return Err(e),
             Ok(local_sock)=>local_sock,
         };
-println!("new local socket is {:?}", local_sock.local_addr().unwrap());
+crate::debug!("new local socket is {:?}", local_sock.local_addr().unwrap());
 
         // The first address is the socket to connect to
         for addrinfo in addrinfo_iters[0].by_ref() {
             let sockaddr = addrinfo.unwrap().sockaddr;
-println!("connect to {:?}", sockaddr);
+crate::debug!("connect to {:?}", sockaddr);
             let sock = local_sock.connect(sockaddr);
             match sock {
                 Err(_)=>continue,
@@ -346,11 +351,18 @@ impl Input for Datagram {
 
     fn unpin(&self) {
     }
+
+    // Each read returns one datagram
+    fn read(&mut self, buf: &mut [u8], timeout: Option<Duration>)->
+        Result<Option<usize>, ExpectbExecutorError> {
+        self.sock.set_read_timeout(timeout)?;
+        read_result(self.sock.recv(buf))
+    }
 }
 
 impl Output for Datagram {
     fn write(&mut self, buf: &[u8])->Result<usize, ExpectbExecutorError> {
-println!("Sending from socket {:?}", self.sock.local_addr().unwrap());
+crate::debug!("Sending from socket {:?}", self.sock.local_addr().unwrap());
         match self.sock.send(buf) {
             Err(e)=>Err(ExpectbExecutorError::IoError(e)),
             Ok(size)=>Ok(size),
@@ -389,7 +401,7 @@ impl Stream {
 
                 for addrinfo in addrinfo_iters[0].by_ref() {
                     let sockaddr = addrinfo.unwrap().sockaddr;
-println!("connect to {:?}", sockaddr);
+crate::debug!("connect to {:?}", sockaddr);
                     let listener = match TcpListener::bind(sockaddr) {
                         Err(_)=>continue,
                         Ok(listener)=>listener,
@@ -408,7 +420,7 @@ println!("connect to {:?}", sockaddr);
 
                 for addrinfo in addrinfo_iters[0].by_ref() {
                     let sockaddr = addrinfo.unwrap().sockaddr;
-println!("connecting to {:?}", sockaddr);
+crate::debug!("connecting to {:?}", sockaddr);
                     match TcpStream::connect(sockaddr) {
                         Err(_)=>continue,
                         Ok(stream)=>return Ok(Box::new(Stream {
@@ -426,11 +438,30 @@ println!("connecting to {:?}", sockaddr);
 impl Input for Stream {
     fn pin(&self) {}
     fn unpin(&self) {}
+
+    fn read(&mut self, buf: &mut [u8], timeout: Option<Duration>)->
+        Result<Option<usize>, ExpectbExecutorError> {
+        self.stream.set_read_timeout(timeout)?;
+        read_result(self.stream.read(buf))
+    }
+}
+
+// Convert the result of a read with a timeout set to the form returned by
+// Input::read(). Depending on the platform, a timeout is reported as either
+// WouldBlock or TimedOut.
+fn read_result(res: io::Result<usize>)->
+    Result<Option<usize>, ExpectbExecutorError> {
+    match res {
+        Ok(size)=>Ok(Some(size)),
+        Err(e) if e.kind() == ErrorKind::WouldBlock ||
+            e.kind() == ErrorKind::TimedOut=>Ok(None),
+        Err(e)=>Err(ExpectbExecutorError::IoError(e)),
+    }
 }
 
 impl Output for Stream {
     fn write(&mut self, buf: &[u8])->Result<usize, ExpectbExecutorError> {
-println!("Sending from socket {:?}", self.stream.local_addr().unwrap());
+crate::debug!("Sending from socket {:?}", self.stream.local_addr().unwrap());
         match self.stream.write(&buf) {
             Err(e)=>Err(ExpectbExecutorError::IoError(e)),
             Ok(size)=>Ok(size),
@@ -465,7 +496,7 @@ fn local_socket(socket_config: &SocketConfig,
             };
             for addrinfo in addrinfos {
                 let sock = UdpSocket::bind(addrinfo.as_ref().unwrap().sockaddr);
-println!("One sock: local addr {:?}", sock.as_ref().unwrap().local_addr().unwrap());
+crate::debug!("One sock: local addr {:?}", sock.as_ref().unwrap().local_addr().unwrap());
                 match sock {
                     Err(_)=>continue,
                     Ok(sock)=>return Ok(sock),
@@ -477,7 +508,7 @@ println!("One sock: local addr {:?}", sock.as_ref().unwrap().local_addr().unwrap
                 // FIXME: why is unwrap() necessary?
                 let sock = UdpSocket::bind(local_addrinfo.as_ref().unwrap()
                     .sockaddr);
-println!("Two sock: local addr {:?}", sock.as_ref().unwrap().local_addr().unwrap());
+crate::debug!("Two sock: local addr {:?}", sock.as_ref().unwrap().local_addr().unwrap());
                 match sock {
                     Err(_)=>continue,
                     Ok(sock)=>return Ok(sock),
