@@ -53,16 +53,43 @@ impl Cmds {
     }
 }
 
+// Commands are written on one line, separated by spaces
 impl fmt::Display for Cmds {
     fn fmt(&self, f: &mut fmt::Formatter<'_>)->fmt::Result {
+        let mut sep = "";
+
 		for cmd in &self.cmds {
-            if let Err(e) = write!(f, "{}", cmd) {
-                return Err(e);
-            }
+            write!(f, "{}{}", sep, cmd)?;
+            sep = " ";
         }
 
         Ok(())
     }
+}
+
+// Write a block of commands surrounded by braces
+fn fmt_block(f: &mut fmt::Formatter<'_>, cmds: &Cmds)->fmt::Result {
+    match cmds.len() {
+        0=>write!(f, "{{}}"),
+        _=>write!(f, "{{ {} }}", cmds),
+    }
+}
+
+// Quote a text string the way it would be written in a script
+fn quote_text(string: &str)->String {
+    let mut quoted = String::from("\"");
+
+    for c in string.chars() {
+        match c {
+            '\r'=>quoted.push_str("\\r"),
+            '\n'=>quoted.push_str("\\n"),
+            '\\'=>quoted.push_str("\\\\"),
+            c=>quoted.push(c),
+        }
+    }
+
+    quoted.push('"');
+    quoted
 }
 
 impl Clone for Cmds {
@@ -98,14 +125,13 @@ impl Break {
 
 impl fmt::Display for Break {
     fn fmt(&self, f: &mut fmt::Formatter<'_>)->fmt::Result {
-        write!(f, "break")
+        write!(f, "break;")
     }
 }
 
 impl Cmd for Break {
 	fn execute(&self, _expectb: &mut Expectb)->
         Result<bool, ExpectbExecutorError> {
-        crate::debug!("break");
 		return Ok(true);
 	}
 }
@@ -141,7 +167,7 @@ impl Exit {
 
 impl fmt::Display for Exit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>)->fmt::Result {
-        write!(f, "exit {}", self.status)
+        write!(f, "exit {};", self.status)
     }
 }
 
@@ -172,7 +198,7 @@ impl Expect {
 
 impl fmt::Display for Expect {
     fn fmt(&self, f: &mut fmt::Formatter<'_>)->fmt::Result {
-        write!(f, "expect {}", self.expr)
+        write!(f, "expect {};", self.expr)
     }
 }
 
@@ -212,15 +238,14 @@ impl Loop {
 
 impl fmt::Display for Loop {
     fn fmt(&self, f: &mut fmt::Formatter<'_>)->fmt::Result {
-        // FIXME: fix this up
-        write!(f, "loop TBD", )
+        write!(f, "loop ")?;
+        fmt_block(f, &self.cmds)
     }
 }
 
 impl Cmd for Loop {
 	fn execute(&self, expectb: &mut Expectb)->
         Result<bool, ExpectbExecutorError> {
-        crate::debug!("loop");
 		loop {
 			let exit = self.cmds.execute(expectb);
             if exit.is_err() {
@@ -245,8 +270,8 @@ pub struct Try {
 
 impl fmt::Display for Try {
     fn fmt(&self, f: &mut fmt::Formatter<'_>)->fmt::Result {
-        // FIXME: fix this up
-        write!(f, "try TBD", )
+        write!(f, "try {} ", self.expr)?;
+        fmt_block(f, &self.cmds)
     }
 }
 
@@ -275,7 +300,6 @@ impl Match {
 	}
 
     pub fn push(&mut self, try_clause: Try)->&Match {
-crate::debug!("Pushing Try");
         self.tries.push(try_clause);
         self
     }
@@ -283,8 +307,18 @@ crate::debug!("Pushing Try");
 
 impl fmt::Display for Match {
     fn fmt(&self, f: &mut fmt::Formatter<'_>)->fmt::Result {
-        // FIXME: fix this up
-        write!(f, "match TBD", )
+        write!(f, "match {{")?;
+
+        for one_try in &self.tries {
+            write!(f, " {}", one_try)?;
+        }
+
+        if let Some(otherwise) = &self.otherwise {
+            write!(f, " otherwise ")?;
+            fmt_block(f, otherwise)?;
+        }
+
+        write!(f, " }}")
     }
 }
 
@@ -295,7 +329,6 @@ impl Cmd for Match {
     // the input times out, execute the otherwise commands, if any.
     fn execute(&self, expectb: &mut Expectb)->
         Result<bool, ExpectbExecutorError> {
-        crate::debug!("match");
         expectb.read_until(|input| self.tries.iter()
             .all(|t| t.expr.match_len(input) != MatchResult::NeedMore))?;
 
@@ -338,8 +371,7 @@ impl Print {
 
 impl fmt::Display for Print {
     fn fmt(&self, f: &mut fmt::Formatter<'_>)->fmt::Result {
-        // FIXME: fix this up
-        write!(f, "print {}", self.string)
+        write!(f, "print {};", quote_text(&self.string))
     }
 }
 
@@ -368,8 +400,7 @@ impl Println {
 
 impl fmt::Display for Println {
     fn fmt(&self, f: &mut fmt::Formatter<'_>)->fmt::Result {
-        // FIXME: fix this up
-        write!(f, "println {}", self.string)
+        write!(f, "println {};", quote_text(&self.string))
     }
 }
 
@@ -397,8 +428,7 @@ impl Send {
 
 impl fmt::Display for Send {
     fn fmt(&self, f: &mut fmt::Formatter<'_>)->fmt::Result {
-        // FIXME: fix this up
-        write!(f, "send {}", self.expr)
+        write!(f, "send {};", self.expr)
     }
 }
 
@@ -431,7 +461,7 @@ impl Sleep {
 
 impl fmt::Display for Sleep {
     fn fmt(&self, f: &mut fmt::Formatter<'_>)->fmt::Result {
-        write!(f, "sleep {}",
+        write!(f, "sleep {};",
             Duration::as_secs_f64(&self.duration))
     }
 }

@@ -116,6 +116,14 @@ impl Expectb {
     }
 }
 
+// Return bytes as hex, the way they would be written in a script
+pub(crate) fn hex_string(bytes: &[u8])->String {
+    let bytes: Vec<String> = bytes.iter()
+        .map(|byte| format!("{:02x}", byte))
+        .collect();
+    format!("[{}]", bytes.join(" "))
+}
+
 #[derive(Error, Debug)]
 pub enum ExpectbExecutorError {
 	#[error("unknown error")]
@@ -138,9 +146,9 @@ pub enum ExpectbExecutorError {
     RemoteSocketCreateFailed,
     #[error("Expected I/O size of {0} but found {1}")]
     IoSizeError(usize, usize),
-    #[error("Expected {0} but received {1:02x?}")]
+    #[error("Expected {0} but received {}", hex_string(.1))]
     ExpectMismatch(String, Vec<u8>),
-    #[error("Timed out waiting for {0}, received {1:02x?}")]
+    #[error("Timed out waiting for {0}, received {}", hex_string(.1))]
     ExpectTimeout(String, Vec<u8>),
     #[error("lookup error: {0}")]
     DnsLookupError(String),
@@ -407,5 +415,37 @@ mod tests {
         let (result, output) = run(cmds, vec![Some(&[0x00, 0x42])]);
         assert!(result.is_ok(), "{:?}", result);
         assert_eq!(output, vec![0xa0, 0xff]);
+    }
+
+    #[test]
+    fn test_display() {
+        let otherwise = cmds(vec![
+            Box::new(Println::new("no \\ match\r\n".to_string())),
+            Box::new(Exit::new(ExitStatus::Failure)),
+        ]);
+        let mut cmds = match_setup(Some(otherwise));
+        cmds.push(Box::new(Loop::new(cmds_list_for_loop())));
+        cmds.push(Box::new(Loop::new(Cmds::new())));
+
+        assert_eq!(cmds.to_string(),
+            "match { try [00] { send [a0]; } try [0a:0f] { send [b0]; } \
+            try [01 02] { send [c0]; } \
+            otherwise { println \"no \\\\ match\\r\\n\"; exit failure; } } \
+            send [ff]; loop { print \"x\"; break; } loop {}");
+    }
+
+    fn cmds_list_for_loop()->Cmds {
+        cmds(vec![Box::new(Print::new("x".to_string())),
+            Box::new(Break::new())])
+    }
+
+    #[test]
+    fn test_error_display() {
+        let expr = expect_expr(&[(0x48, 0xff), (0x69, 0xff)]);
+        let cmds = cmds(vec![Box::new(Expect::new(expr))]);
+
+        let (result, _) = run(cmds, vec![Some(b"Hx")]);
+        assert_eq!(result.unwrap_err().to_string(),
+            "Expected [48 69] but received [48 78]");
     }
 }

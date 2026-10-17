@@ -158,22 +158,7 @@ impl ExpectExpr {
 
 impl fmt::Display for ExpectExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>)->fmt::Result {
-
-        if let Err(e) = write!(f, "[") {
-            return Err(e);
-        }
-
-        let mut sep = "";
-
-        for (byte, mask) in self.bytes.iter().zip(self.masks.iter()) {
-            let res = write!(f, "{}{}:{}", sep, byte, mask);
-            if let Err(e) = res {
-                return Err(e);
-            }
-            sep = ", ";
-        }
-
-        write!(f, "]")
+        write!(f, "{}", self.to_hex_string())
     }
 }
 
