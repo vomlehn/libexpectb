@@ -159,104 +159,253 @@ pub struct MyError {
 
 #[cfg(test)]
 mod tests {
-    use crate::expect::{ExpectAtom, ExpectExpr};
-    use crate::send::SendExpr;
-    use crate::cmd::{Break, Cmds, Exit, ExitStatus, Expect,
-        Loop, Match, MatchAtom, Print, Println, Send};
+    use crate::cmd::{Break, Cmd, Cmds, Exit, ExitStatus, Expect, Loop, Match,
+        Print, Println, Send, Try};
+    use crate::expect::{ExpectByte, ExpectExpr, ExpectLiteral};
+    use crate::io::{Input, Io, Output};
+    use crate::send::{SendByte, SendExpr, SendLiteral};
+    use crate::{Expectb, ExpectbExecutorError};
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    // I/O object that returns scripted input and records output. Each read
+    // returns the next chunk of input, with None meaning the read timed out.
+    struct MockIo {
+        input:  VecDeque<Option<Vec<u8>>>,
+        output: Rc<RefCell<Vec<u8>>>,
+    }
+
+    impl Input for MockIo {
+        fn pin(&self) {}
+        fn unpin(&self) {}
+        fn read(&mut self, buf: &mut [u8], _timeout: Option<Duration>)->
+            Result<Option<usize>, ExpectbExecutorError> {
+            match self.input.pop_front() {
+                None=>Ok(Some(0)),              // End of input
+                Some(None)=>Ok(None),           // Timeout
+                Some(Some(chunk))=>{
+                    buf[..chunk.len()].copy_from_slice(&chunk);
+                    Ok(Some(chunk.len()))
+                },
+            }
+        }
+    }
+
+    impl Output for MockIo {
+        fn write(&mut self, buf: &[u8])->
+            Result<usize, ExpectbExecutorError> {
+            self.output.borrow_mut().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+    }
+
+    impl Io for MockIo {}
+
+    // Execute cmds with the given input chunks, returning the result and
+    // everything that was sent
+    fn run(cmds: Cmds, input: Vec<Option<&[u8]>>)->
+        (Result<(), ExpectbExecutorError>, Vec<u8>) {
+        let output = Rc::new(RefCell::new(Vec::<u8>::new()));
+        let io = MockIo {
+            input:  input.into_iter().map(|c| c.map(|c| c.to_vec())).collect(),
+            output: output.clone(),
+        };
+        let mut expectb = Expectb::new(None, Some(3), None, 0, Box::new(io),
+            cmds);
+        let result = expectb.execute();
+        let output = output.borrow().clone();
+        (result, output)
+    }
+
+    // Build a send command for the given bytes
+    fn send(bytes: &[u8])->Box<dyn Cmd> {
+        let mut literal = SendLiteral::new();
+        for byte in bytes {
+            literal.push(SendByte::new(*byte));
+        }
+        let mut expr = SendExpr::new();
+        expr.append(&mut literal);
+        Box::new(Send::new(expr))
+    }
+
+    // Build an expect expression from (byte, mask) pairs
+    fn expect_expr(bytes: &[(u8, u8)])->ExpectExpr {
+        let mut literal = ExpectLiteral::new();
+        for (byte, mask) in bytes {
+            literal.push(ExpectByte::new(*byte, *mask));
+        }
+        let mut expr = ExpectExpr::new();
+        expr.append(&mut literal);
+        expr
+    }
+
+    // Build a Cmds from a list of commands
+    fn cmds(list: Vec<Box<dyn Cmd>>)->Cmds {
+        let mut cmds = Cmds::new();
+        for cmd in list {
+            cmds.push(cmd);
+        }
+        cmds
+    }
 
     #[test]
     fn test_printing() {
-        println!("Testing println and print");
+        let cmds = cmds(vec![
+            Box::new(Println::new("This is from println".to_string())),
+            Box::new(Print::new("This ".to_string())),
+            Box::new(Print::new("is from print\n".to_string())),
+        ]);
 
-        let mut cmds = Cmds::new();
-        cmds.push(Box::new(Println::new("This is from println")));
-        cmds.push(Box::new(Print::new("This ")));
-        cmds.push(Box::new(Print::new("is from print\n")));
-
-        cmds.execute();
+        let (result, _) = run(cmds, vec![]);
+        assert!(result.is_ok(), "{:?}", result);
     }
-
 
     #[test]
     #[ignore]                   // Not possible to test in test framework
     fn test_exit_failure() {
-        println!("Exit with failure status");
-
-        let mut cmds = Cmds::new();
-        cmds.push(Box::new(Exit::new(ExitStatus::Failure)));
-
-        cmds.execute();
+        let cmds = cmds(vec![Box::new(Exit::new(ExitStatus::Failure))]);
+        let _ = run(cmds, vec![]);
     }
 
     #[test]
     #[ignore]                   // Not possible to test in test framework
     fn test_exit_success() {
-        println!("Exit with success status");
-
-        let mut cmds = Cmds::new();
-        cmds.push(Box::new(Exit::new(ExitStatus::Success)));
-
-        cmds.execute();
-    }
-
-    #[test]
-    fn test_loop_break() {
-        println!("Exit with success status");
-
-        let mut loop_cmds = Cmds::new();
-        loop_cmds.push(Box::new(Println::new("Before break")));
-        loop_cmds.push(Box::new(Break::new()));
-        loop_cmds.push(Box::new(Println::new("Should not see this")));
-
-        let mut cmds = Cmds::new();
-        cmds.push(Box::new(Println::new("Before loop")));
-        cmds.push(Box::new(Loop::new(loop_cmds)));
-        cmds.push(Box::new(Println::new("After loop")));
-
-        cmds.execute();
-    }
-
-    fn match_setup()->Cmds {
-        let mut cmds = Cmds::new();
-        cmds.push(Box::new(Println::new("Before match")));
-
-        let mut expect_expr1 = ExpectExpr::new();
-        expect_expr1.push(ExpectAtom::new(0x00, 0xff));
-        let mut match_cmds1 = Cmds::new();
-        match_cmds1.push(Box::new(Println::new("Match case 1")));
-        let mut match_atom1 = MatchAtom::new(expect_expr1, match_cmds1);
-        let mut match_cmd = Match::new();
-        match_cmd.push(match_atom1);
-        cmds.push(Box::new(match_cmd));
-
-        let mut expect_expr2 = ExpectExpr::new();
-        expect_expr2.push(ExpectAtom::new(0x0a, 0x0f));
-        let mut match_cmds2 = Cmds::new();
-        match_cmds2.push(Box::new(Println::new("Match case 2")));
-        let mut match_atom2 = MatchAtom::new(expect_expr2, match_cmds2);
-        let mut match_cmd = Match::new();
-        match_cmd.push(match_atom2);
-        cmds.push(Box::new(match_cmd));
-
-        cmds
-    }
-
-    #[test]
-    fn test_match_first() {
-        println!("Test match first");
-
-        let cmds = match_setup();
-
-        cmds.execute();
-    }
-
-    #[test]
-    fn test_expect() {
-        unimplemented!();
+        let cmds = cmds(vec![Box::new(Exit::new(ExitStatus::Success))]);
+        let _ = run(cmds, vec![]);
     }
 
     #[test]
     fn test_send() {
-        unimplemented!();
+        let (result, output) = run(cmds(vec![send(b"hi"), send(&[0, 0xff])]),
+            vec![]);
+        assert!(result.is_ok(), "{:?}", result);
+        assert_eq!(output, b"hi\x00\xff".to_vec());
+    }
+
+    #[test]
+    fn test_loop_break() {
+        let loop_cmds = cmds(vec![send(&[1]), Box::new(Break::new()),
+            send(&[2])]);
+        let cmds = cmds(vec![send(&[0]), Box::new(Loop::new(loop_cmds)),
+            send(&[3])]);
+
+        let (result, output) = run(cmds, vec![]);
+        assert!(result.is_ok(), "{:?}", result);
+        assert_eq!(output, vec![0, 1, 3]);
+    }
+
+    #[test]
+    fn test_expect() {
+        let expr = expect_expr(&[(0x48, 0xff), (0x69, 0xff)]);
+        let cmds = cmds(vec![Box::new(Expect::new(expr)), send(&[0xaa])]);
+
+        // Input split across reads, with leftover data
+        let (result, output) = run(cmds, vec![Some(b"H"), Some(b"ix")]);
+        assert!(result.is_ok(), "{:?}", result);
+        assert_eq!(output, vec![0xaa]);
+    }
+
+    #[test]
+    fn test_expect_mask() {
+        let expr = expect_expr(&[(0x41, 0xf0)]);
+        let cmds = cmds(vec![Box::new(Expect::new(expr))]);
+
+        let (result, _) = run(cmds, vec![Some(&[0x4f])]);
+        assert!(result.is_ok(), "{:?}", result);
+    }
+
+    #[test]
+    fn test_expect_mismatch() {
+        let expr = expect_expr(&[(0x48, 0xff), (0x69, 0xff)]);
+        let cmds = cmds(vec![Box::new(Expect::new(expr)), send(&[0xaa])]);
+
+        let (result, output) = run(cmds, vec![Some(b"Hx")]);
+        match result {
+            Err(ExpectbExecutorError::ExpectMismatch(expected, received))=>{
+                assert_eq!(expected, "[48 69]");
+                assert_eq!(received, b"Hx".to_vec());
+            },
+            _=>panic!("Unexpected result {:?}", result),
+        }
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn test_expect_timeout() {
+        let expr = expect_expr(&[(0x48, 0xff), (0x69, 0xff)]);
+        let cmds = cmds(vec![Box::new(Expect::new(expr))]);
+
+        let (result, _) = run(cmds, vec![Some(b"H"), None]);
+        match result {
+            Err(ExpectbExecutorError::ExpectTimeout(expected, received))=>{
+                assert_eq!(expected, "[48 69]");
+                assert_eq!(received, b"H".to_vec());
+            },
+            _=>panic!("Unexpected result {:?}", result),
+        }
+    }
+
+    // Match with tries for [00], [0a:0f] and [01 02], sending a0, b0 and c0
+    // respectively, followed by sending ff
+    fn match_setup(otherwise: Option<Cmds>)->Cmds {
+        let tries = vec![
+            Try::new(expect_expr(&[(0x00, 0xff)]), cmds(vec![send(&[0xa0])])),
+            Try::new(expect_expr(&[(0x0a, 0x0f)]), cmds(vec![send(&[0xb0])])),
+            Try::new(expect_expr(&[(0x01, 0xff), (0x02, 0xff)]),
+                cmds(vec![send(&[0xc0])])),
+        ];
+
+        cmds(vec![Box::new(Match::new(tries, otherwise)), send(&[0xff])])
+    }
+
+    #[test]
+    fn test_match_first() {
+        let (result, output) = run(match_setup(None), vec![Some(&[0x00])]);
+        assert!(result.is_ok(), "{:?}", result);
+        assert_eq!(output, vec![0xa0, 0xff]);
+    }
+
+    #[test]
+    fn test_match_mask() {
+        let (result, output) = run(match_setup(None), vec![Some(&[0x1a])]);
+        assert!(result.is_ok(), "{:?}", result);
+        assert_eq!(output, vec![0xb0, 0xff]);
+    }
+
+    #[test]
+    fn test_match_split_input() {
+        let (result, output) = run(match_setup(None),
+            vec![Some(&[0x01]), Some(&[0x02])]);
+        assert!(result.is_ok(), "{:?}", result);
+        assert_eq!(output, vec![0xc0, 0xff]);
+    }
+
+    #[test]
+    fn test_match_otherwise() {
+        let otherwise = cmds(vec![send(&[0xd0])]);
+        let (result, output) = run(match_setup(Some(otherwise)),
+            vec![Some(&[0x55])]);
+        assert!(result.is_ok(), "{:?}", result);
+        assert_eq!(output, vec![0xd0, 0xff]);
+    }
+
+    #[test]
+    fn test_match_none() {
+        let (result, output) = run(match_setup(None), vec![Some(&[0x55])]);
+        assert!(result.is_ok(), "{:?}", result);
+        assert_eq!(output, vec![0xff]);
+    }
+
+    #[test]
+    fn test_match_consumes() {
+        // The matched byte is consumed, so the expect sees the next one
+        let mut cmds = match_setup(None);
+        cmds.push(Box::new(Expect::new(expect_expr(&[(0x42, 0xff)]))));
+
+        let (result, output) = run(cmds, vec![Some(&[0x00, 0x42])]);
+        assert!(result.is_ok(), "{:?}", result);
+        assert_eq!(output, vec![0xa0, 0xff]);
     }
 }

@@ -525,7 +525,7 @@ crate::debug!("Two sock: local addr {:?}", sock.as_ref().unwrap().local_addr().u
 mod test {
     use crate::ExpectbExecutorError;
     use nix::sys::socket::{AddressFamily, SockType};
-    use super::{address_family, socket_type, protocol, flags};
+    use super::{address_family, socket_type, protocol};
 
     #[test]
     fn test_address_family() {
