@@ -1,4 +1,6 @@
-use crate::expect::{ExpectExpr, MatchResult};
+use crate::matcher::MatchSizing;
+use crate::nfa::Program;
+use crate::pattern::Pattern;
 use crate::send::SendExpr;
 use crate::{Expectb, ExpectbExecutorError};
 use std::fmt;
@@ -54,6 +56,20 @@ impl Cmds {
 
     pub fn len(&self) -> usize {
         self.cmds.len()
+    }
+
+    /// Work out what the matcher needs for these commands and every
+    /// command inside them.
+    ///
+    /// # Returns
+    ///
+    /// The sizing.
+    pub fn match_sizing(&self) -> MatchSizing {
+        let mut sizing = MatchSizing::default();
+        for cmd in &self.cmds {
+            sizing.combine(&cmd.match_sizing());
+        }
+        sizing
     }
 }
 
@@ -114,6 +130,29 @@ pub trait Cmd: std::fmt::Display {
         &self,
         expectb: &mut Expectb,
     ) -> Result<bool, ExpectbExecutorError>;
+
+    /// Work out what the matcher needs for this command and every command
+    /// inside it.
+    ///
+    /// # Returns
+    ///
+    /// The sizing; nothing, for a command that doesn't match input.
+    fn match_sizing(&self) -> MatchSizing {
+        MatchSizing::default()
+    }
+}
+
+/// Work out what the matcher needs for a program.
+///
+/// # Arguments
+///
+/// * `prog` - The program
+///
+/// # Returns
+///
+/// The sizing.
+fn program_sizing(prog: &Program) -> MatchSizing {
+    MatchSizing::for_program(prog.insts().len() as u64, prog.horns() as u64)
 }
 
 #[derive(Clone, Debug)]
@@ -187,48 +226,61 @@ impl Cmd for Exit {
     }
 }
 
+/// Wait for input matching a pattern and consume it.
 #[derive(Clone, Debug)]
 pub struct Expect {
-    expr: ExpectExpr,
+    /// The pattern, as written
+    pattern: Pattern,
+    /// The pattern compiled
+    program: Program,
 }
 
 impl Expect {
-    pub fn new(expr: ExpectExpr) -> Expect {
-        Expect { expr: expr }
+    /// Make an expect command, compiling its pattern.
+    ///
+    /// # Arguments
+    ///
+    /// * `pattern` - The pattern to match
+    ///
+    /// # Returns
+    ///
+    /// The command.
+    pub fn new(pattern: Pattern) -> Expect {
+        let program = Program::compile(&[&pattern]);
+        Expect { pattern, program }
     }
 }
 
 impl fmt::Display for Expect {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "expect {};", self.expr)
+        write!(f, "expect {};", self.pattern)
     }
 }
 
 impl Cmd for Expect {
-    // Wait for input matching the expression and consume it. It is an error
-    // if the input doesn't match or doesn't arrive in time.
+    /// Wait for input matching the pattern and consume it. It is an error
+    /// if the input doesn't match or doesn't arrive in time.
     fn execute(
         &self,
         expectb: &mut Expectb,
     ) -> Result<bool, ExpectbExecutorError> {
-        expectb.read_until(|input| {
-            self.expr.match_len(input) != MatchResult::NeedMore
-        })?;
+        let outcome = expectb.run_matcher(&self.program)?;
 
-        match self.expr.match_len(expectb.input()) {
-            MatchResult::Match(len) => {
-                expectb.consume(len);
-                Ok(false)
-            }
-            MatchResult::NoMatch => Err(ExpectbExecutorError::ExpectMismatch(
-                self.expr.to_hex_string(),
-                expectb.input().to_vec(),
+        match (outcome.winner, outcome.cut_short) {
+            (Some(_), _) => Ok(false),
+            (None, false) => Err(ExpectbExecutorError::ExpectMismatch(
+                self.pattern.to_string(),
+                expectb.looked_at(),
             )),
-            MatchResult::NeedMore => Err(ExpectbExecutorError::ExpectTimeout(
-                self.expr.to_hex_string(),
-                expectb.input().to_vec(),
+            (None, true) => Err(ExpectbExecutorError::ExpectTimeout(
+                self.pattern.to_string(),
+                expectb.looked_at(),
             )),
         }
+    }
+
+    fn match_sizing(&self) -> MatchSizing {
+        program_sizing(&self.program)
     }
 }
 
@@ -267,50 +319,76 @@ impl Cmd for Loop {
         }
         Ok(false)
     }
+
+    fn match_sizing(&self) -> MatchSizing {
+        self.cmds.match_sizing()
+    }
 }
 
-// Holds an ExpectExpr and a list of commands to be executed
-// if it's true
+/// One horn of a match: a pattern, and the commands to execute if it
+/// wins.
 #[derive(Clone)]
 pub struct Try {
-    expr: ExpectExpr,
+    /// The pattern
+    pattern: Pattern,
+    /// The commands to execute if the pattern wins
     cmds: Cmds,
 }
 
 impl fmt::Display for Try {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "try {} ", self.expr)?;
+        write!(f, "try {} ", self.pattern)?;
         fmt_block(f, &self.cmds)
     }
 }
 
 impl Try {
-    pub fn new(expr: ExpectExpr, cmds: Cmds) -> Try {
-        Try {
-            expr: expr,
-            cmds: cmds,
-        }
+    /// Make a try clause.
+    ///
+    /// # Arguments
+    ///
+    /// * `pattern` - The pattern
+    /// * `cmds`    - The commands to execute if the pattern wins
+    ///
+    /// # Returns
+    ///
+    /// The clause.
+    pub fn new(pattern: Pattern, cmds: Cmds) -> Try {
+        Try { pattern, cmds }
     }
 }
 
-// Process a list of Trys.
+/// Wait until every horn is decided, then execute the winner's commands.
 #[derive(Clone)]
 pub struct Match {
+    /// The horns, in order
     tries: Vec<Try>,
+    /// The commands to execute if no horn matches, if any
     otherwise: Option<Cmds>,
+    /// Every horn's pattern compiled into one program
+    program: Program,
 }
 
 impl Match {
+    /// Make a match command, compiling the patterns of its horns.
+    ///
+    /// # Arguments
+    ///
+    /// * `tries`     - The horns, in order
+    /// * `otherwise` - The commands to execute if no horn matches, if any
+    ///
+    /// # Returns
+    ///
+    /// The command.
     pub fn new(tries: Vec<Try>, otherwise: Option<Cmds>) -> Match {
+        let patterns: Vec<&Pattern> =
+            tries.iter().map(|t| &t.pattern).collect();
+        let program = Program::compile(&patterns);
         Match {
-            tries: tries,
-            otherwise: otherwise,
+            tries,
+            otherwise,
+            program,
         }
-    }
-
-    pub fn push(&mut self, try_clause: Try) -> &Match {
-        self.tries.push(try_clause);
-        self
     }
 }
 
@@ -332,42 +410,35 @@ impl fmt::Display for Match {
 }
 
 impl Cmd for Match {
-    // Wait until each try either matches or can't match, then execute the
-    // commands of the try with the longest match, consuming the matched input.
-    // If several have the same length, the first wins. If no try matches when
-    // the input times out, execute the otherwise commands, if any.
+    /// Wait until each try is decided or the command is cut short, then
+    /// execute the commands of the try with the longest match. If several
+    /// have the same length, the first wins. Every byte that some try
+    /// advanced over is consumed. If no try matches, execute the otherwise
+    /// commands, if any.
     fn execute(
         &self,
         expectb: &mut Expectb,
     ) -> Result<bool, ExpectbExecutorError> {
-        expectb.read_until(|input| {
-            self.tries
-                .iter()
-                .all(|t| t.expr.match_len(input) != MatchResult::NeedMore)
-        })?;
+        let outcome = expectb.run_matcher(&self.program)?;
 
-        let mut best: Option<(usize, &Try)> = None;
-
-        for one_try in &self.tries {
-            if let MatchResult::Match(len) =
-                one_try.expr.match_len(expectb.input())
-            {
-                if best.is_none() || len > best.unwrap().0 {
-                    best = Some((len, one_try));
-                }
-            }
-        }
-
-        match best {
-            Some((len, one_try)) => {
-                expectb.consume(len);
-                one_try.cmds.execute(expectb)
-            }
+        match outcome.winner {
+            Some(horn) => self.tries[horn].cmds.execute(expectb),
             None => match &self.otherwise {
                 Some(otherwise) => otherwise.execute(expectb),
                 None => Ok(false),
             },
         }
+    }
+
+    fn match_sizing(&self) -> MatchSizing {
+        let mut sizing = program_sizing(&self.program);
+        for one_try in &self.tries {
+            sizing.combine(&one_try.cmds.match_sizing());
+        }
+        if let Some(otherwise) = &self.otherwise {
+            sizing.combine(&otherwise.match_sizing());
+        }
+        sizing
     }
 }
 

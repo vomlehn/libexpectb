@@ -6,11 +6,12 @@ use crate::io::{Input, Output};
 use crate::Io;
 use dns_lookup::{getaddrinfo, AddrInfoHints, AddrInfoIter};
 use libc::{getprotobyname, AI_ADDRCONFIG, AI_PASSIVE, AI_V4MAPPED};
-use nix::sys::socket::{AddressFamily, SockType};
+use nix::sys::socket::{recv, AddressFamily, MsgFlags, SockType};
 use std::ffi::CString;
 use std::io;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::os::unix::io::AsRawFd;
 use std::str;
 use std::time::Duration;
 
@@ -102,6 +103,9 @@ impl Input for Socket {
     }
     fn unpin(&self) {
         self.io.unpin()
+    }
+    fn default_read_size(&self) -> usize {
+        self.io.default_read_size()
     }
     fn read(
         &mut self,
@@ -548,19 +552,56 @@ impl Datagram {
     }
 }
 
+/// The size of a read for a datagram socket, big enough for any UDP
+/// datagram short of an IPv6 jumbogram
+const DATAGRAM_READ_SIZE: usize = 65536;
+
 impl Input for Datagram {
     fn pin(&self) {}
 
     fn unpin(&self) {}
 
-    // Each read returns one datagram
+    fn default_read_size(&self) -> usize {
+        DATAGRAM_READ_SIZE
+    }
+
+    /// Read one datagram. One too long for the buffer is cut short, with
+    /// a warning on stderr giving the size needed to receive it whole.
+    ///
+    /// # Arguments
+    ///
+    /// * `buf`     - Where to put the datagram
+    /// * `timeout` - How long to wait, or None to wait forever
+    ///
+    /// # Returns
+    ///
+    /// Ok(None) on timeout, or Ok(Some(n)) if n bytes were put in buf.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the read fails.
     fn read(
         &mut self,
         buf: &mut [u8],
         timeout: Option<Duration>,
     ) -> Result<Option<usize>, ExpectbExecutorError> {
         self.sock.set_read_timeout(timeout)?;
-        read_result(self.sock.recv(buf))
+        // With MSG_TRUNC, Linux gives the datagram's real length
+        let res = recv(self.sock.as_raw_fd(), buf, MsgFlags::MSG_TRUNC)
+            .map_err(|errno| io::Error::from_raw_os_error(errno as i32));
+        match read_result(res)? {
+            Some(len) if len > buf.len() => {
+                eprintln!(
+                    "expectb: warning: a {}-byte datagram was cut to {} \
+                     bytes; use --max-buffer {} or more to receive it whole",
+                    len,
+                    buf.len(),
+                    len
+                );
+                Ok(Some(buf.len()))
+            }
+            other => Ok(other),
+        }
     }
 }
 

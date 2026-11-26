@@ -1,0 +1,627 @@
+//! The streaming matcher: a Pike VM that runs a command's program over
+//! input bytes as they arrive.
+//!
+//! Each horn runs leftmost-first: its threads are kept in priority order,
+//! and when one reaches the horn's `Match`, its match is recorded and the
+//! horn's lower-priority threads are dropped. A command is decided when no
+//! thread is left in any horn. The winner is the horn with the longest
+//! recorded match, the first on a tie, and every byte that some thread
+//! advanced over is consumed.
+//!
+//! All the memory the matcher uses is allocated by `Matcher::new`, sized
+//! from the largest program of the script, so nothing is allocated while
+//! the script runs.
+
+use crate::nfa::{Inst, Program};
+use std::mem::size_of;
+
+/// How many of the bytes looked at are kept for error messages
+pub const TAIL_SIZE: usize = 256;
+
+/// What the matcher needs for a script, from which its memory is sized.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MatchSizing {
+    /// The instructions of every command's program, added together
+    pub insts: u64,
+    /// The instructions of the largest program
+    pub max_insts: u64,
+    /// The horns of the command with the most
+    pub max_horns: u64,
+}
+
+impl MatchSizing {
+    /// Give the sizing for one command's program.
+    ///
+    /// # Arguments
+    ///
+    /// * `insts` - The number of instructions in the program
+    /// * `horns` - The number of horns
+    ///
+    /// # Returns
+    ///
+    /// The sizing.
+    pub fn for_program(insts: u64, horns: u64) -> MatchSizing {
+        MatchSizing {
+            insts,
+            max_insts: insts,
+            max_horns: horns,
+        }
+    }
+
+    /// Add another command's needs to these.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other command's sizing
+    pub fn combine(&mut self, other: &MatchSizing) {
+        self.insts = self.insts.saturating_add(other.insts);
+        self.max_insts = self.max_insts.max(other.max_insts);
+        self.max_horns = self.max_horns.max(other.max_horns);
+    }
+
+    /// Work out how many bytes the matcher needs: the programs, the
+    /// thread lists and closure stack for the largest program, the record
+    /// of each horn's match and the tail of bytes looked at.
+    ///
+    /// # Returns
+    ///
+    /// The number of bytes, saturating rather than overflowing.
+    pub fn bytes(&self) -> u64 {
+        let programs = self.insts.saturating_mul(size_of::<Inst>() as u64);
+        let threads = self
+            .max_insts
+            .saturating_mul(THREAD_BYTES_PER_INST)
+            .saturating_add(size_of::<u32>() as u64);
+        let horns = self
+            .max_horns
+            .saturating_mul(size_of::<Option<u64>>() as u64);
+        programs
+            .saturating_add(threads)
+            .saturating_add(horns)
+            .saturating_add(TAIL_SIZE as u64)
+    }
+}
+
+/// The bytes of thread storage for each instruction of the largest
+/// program: two sparse sets of two u32 arrays, and a closure stack with
+/// room for two entries per instruction (plus one, counted separately)
+const THREAD_BYTES_PER_INST: u64 =
+    2 * 2 * size_of::<u32>() as u64 + 2 * size_of::<u32>() as u64;
+
+/// A set of instruction indices that remembers the order they were added
+/// in, with constant-time insertion, membership and clearing.
+struct SparseSet {
+    /// The members, in the order they were added
+    dense: Vec<u32>,
+    /// For each instruction, its index in dense if it is a member
+    sparse: Vec<u32>,
+    /// The number of members
+    len: usize,
+}
+
+impl SparseSet {
+    /// Make an empty set.
+    ///
+    /// # Arguments
+    ///
+    /// * `capacity` - The number of instructions it must have room for
+    ///
+    /// # Returns
+    ///
+    /// The set.
+    fn new(capacity: usize) -> SparseSet {
+        SparseSet {
+            dense: vec![0; capacity],
+            sparse: vec![0; capacity],
+            len: 0,
+        }
+    }
+
+    /// Say whether an instruction is a member.
+    ///
+    /// # Arguments
+    ///
+    /// * `pc` - The instruction's index
+    ///
+    /// # Returns
+    ///
+    /// True if it is a member.
+    fn contains(&self, pc: u32) -> bool {
+        let index = self.sparse[pc as usize] as usize;
+        index < self.len && self.dense[index] == pc
+    }
+
+    /// Add an instruction that isn't a member.
+    ///
+    /// # Arguments
+    ///
+    /// * `pc` - The instruction's index
+    fn insert(&mut self, pc: u32) {
+        self.dense[self.len] = pc;
+        self.sparse[pc as usize] = self.len as u32;
+        self.len += 1;
+    }
+
+    /// Remove every member.
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+}
+
+/// The result of a decided or cut-short command.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Outcome {
+    /// The horn that won, or None if no horn matched
+    pub winner: Option<usize>,
+    /// True if the command was cut short, by a timeout, the end of the
+    /// input or the maximum number of reads, before it was decided
+    pub cut_short: bool,
+}
+
+/// The state of matching one command's program.
+pub struct Matcher {
+    /// The threads waiting for the next byte, in priority order
+    clist: SparseSet,
+    /// The threads being built from the next byte
+    nlist: SparseSet,
+    /// The stack used while following splits and jumps
+    stack: Vec<u32>,
+    /// For each horn, the length of the match it recorded
+    best: Vec<Option<u64>>,
+    /// The number of bytes consumed so far
+    consumed: u64,
+    /// True once no thread is left
+    decided: bool,
+    /// The last bytes looked at, as a ring
+    tail: [u8; TAIL_SIZE],
+    /// The number of bytes looked at, which may be more than TAIL_SIZE
+    looked_at: u64,
+}
+
+impl Matcher {
+    /// Make a matcher with room for any program of a script.
+    ///
+    /// # Arguments
+    ///
+    /// * `sizing` - What the script needs
+    ///
+    /// # Returns
+    ///
+    /// The matcher, with all its memory allocated.
+    pub fn new(sizing: &MatchSizing) -> Matcher {
+        let insts = sizing.max_insts as usize;
+        Matcher {
+            clist: SparseSet::new(insts),
+            nlist: SparseSet::new(insts),
+            stack: Vec::with_capacity(2 * insts + 1),
+            best: vec![None; sizing.max_horns as usize],
+            consumed: 0,
+            decided: true,
+            tail: [0; TAIL_SIZE],
+            looked_at: 0,
+        }
+    }
+
+    /// Start matching a program, before any input has been looked at. An
+    /// empty pattern is decided at once.
+    ///
+    /// # Arguments
+    ///
+    /// * `prog` - The program
+    ///
+    /// # Panics
+    ///
+    /// Panics if the program is bigger than the matcher was sized for.
+    pub fn start(&mut self, prog: &Program) {
+        assert!(
+            prog.insts().len() <= self.clist.dense.len()
+                && prog.horns() <= self.best.len(),
+            "program is bigger than the matcher was sized for"
+        );
+        self.clist.clear();
+        self.best[..prog.horns()].fill(None);
+        self.consumed = 0;
+        self.looked_at = 0;
+        for horn in 0..prog.horns() {
+            Self::closure(
+                &mut self.clist,
+                &mut self.stack,
+                prog,
+                prog.start(horn),
+            );
+        }
+        self.settle(prog);
+    }
+
+    /// Give the matcher the next input byte.
+    ///
+    /// # Arguments
+    ///
+    /// * `prog` - The program given to start()
+    /// * `byte` - The byte
+    ///
+    /// # Returns
+    ///
+    /// True if some thread advanced over the byte, so it is consumed;
+    /// false if every thread failed on it, which leaves it for the next
+    /// command and decides this one.
+    pub fn step(&mut self, prog: &Program, byte: u8) -> bool {
+        if self.decided {
+            return false;
+        }
+
+        self.tail[(self.looked_at % TAIL_SIZE as u64) as usize] = byte;
+        self.looked_at += 1;
+
+        self.nlist.clear();
+        for index in 0..self.clist.len {
+            let pc = self.clist.dense[index];
+            let advances = match prog.insts()[pc as usize] {
+                Inst::Byte(atom) => atom.matches(byte),
+                Inst::Any => true,
+                _ => false,
+            };
+            if advances {
+                Self::closure(&mut self.nlist, &mut self.stack, prog, pc + 1);
+            }
+        }
+
+        std::mem::swap(&mut self.clist, &mut self.nlist);
+        let consumed = self.clist.len > 0;
+        if consumed {
+            self.consumed += 1;
+        }
+        self.settle(prog);
+        consumed
+    }
+
+    /// Say whether the command is decided, with no thread left.
+    ///
+    /// # Returns
+    ///
+    /// True if it is decided.
+    pub fn is_decided(&self) -> bool {
+        self.decided
+    }
+
+    /// Give the result of the command, once it is decided or cut short.
+    ///
+    /// # Arguments
+    ///
+    /// * `prog`      - The program given to start()
+    /// * `cut_short` - True if it was cut short
+    ///
+    /// # Returns
+    ///
+    /// The winning horn, if any: the one with the longest recorded match,
+    /// the first on a tie.
+    pub fn outcome(&self, prog: &Program, cut_short: bool) -> Outcome {
+        let mut winner: Option<(usize, u64)> = None;
+
+        for (horn, best) in self.best[..prog.horns()].iter().enumerate() {
+            if let Some(len) = best {
+                if winner.map_or(true, |(_, win_len)| *len > win_len) {
+                    winner = Some((horn, *len));
+                }
+            }
+        }
+
+        Outcome {
+            winner: winner.map(|(horn, _)| horn),
+            cut_short: cut_short && !self.decided,
+        }
+    }
+
+    /// Give the last bytes looked at, for an error message: at most
+    /// TAIL_SIZE of them, including a byte on which every thread failed.
+    ///
+    /// # Returns
+    ///
+    /// The bytes, oldest first.
+    pub fn looked_at(&self) -> Vec<u8> {
+        let ring = TAIL_SIZE as u64;
+        let start = self.looked_at.saturating_sub(ring);
+        (start..self.looked_at)
+            .map(|n| self.tail[(n % ring) as usize])
+            .collect()
+    }
+
+    /// Give the number of bytes consumed so far.
+    ///
+    /// # Returns
+    ///
+    /// The number of bytes.
+    pub fn consumed(&self) -> u64 {
+        self.consumed
+    }
+
+    /// Add the threads reached from an instruction by following splits
+    /// and jumps, depth first so that they are in priority order.
+    ///
+    /// # Arguments
+    ///
+    /// * `list`  - The list to add to
+    /// * `stack` - Room for the instructions still to follow
+    /// * `prog`  - The program
+    /// * `pc`    - The instruction to start from
+    fn closure(
+        list: &mut SparseSet,
+        stack: &mut Vec<u32>,
+        prog: &Program,
+        pc: u32,
+    ) {
+        stack.push(pc);
+        while let Some(pc) = stack.pop() {
+            if list.contains(pc) {
+                continue;
+            }
+            list.insert(pc);
+            match prog.insts()[pc as usize] {
+                Inst::Jmp(to) => stack.push(to),
+                Inst::Split(first, second) => {
+                    stack.push(second);
+                    stack.push(first);
+                }
+                _ => {}
+            }
+            debug_assert!(stack.len() <= stack.capacity());
+        }
+    }
+
+    /// Record the matches in the current list and drop the threads that
+    /// come after a match in its horn, which have lower priority. Then see
+    /// whether any thread is left that can consume a byte.
+    ///
+    /// The list is in horn order, because each horn's threads only lead
+    /// to threads of the same horn.
+    ///
+    /// # Arguments
+    ///
+    /// * `prog` - The program
+    fn settle(&mut self, prog: &Program) {
+        let list = &mut self.clist;
+        let mut kept = 0;
+        let mut cut_until: Option<u32> = None;
+        let mut live = false;
+
+        for index in 0..list.len {
+            let pc = list.dense[index];
+            if let Some(end) = cut_until {
+                if pc < end {
+                    continue;
+                }
+                cut_until = None;
+            }
+            list.dense[kept] = pc;
+            list.sparse[pc as usize] = kept as u32;
+            kept += 1;
+            match prog.insts()[pc as usize] {
+                Inst::Match(horn) => {
+                    self.best[horn as usize] = Some(self.consumed);
+                    cut_until = Some(prog.end(horn as usize));
+                }
+                Inst::Byte(_) | Inst::Any => live = true,
+                _ => {}
+            }
+        }
+
+        list.len = kept;
+        self.decided = !live;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MatchSizing, Matcher, Outcome};
+    use crate::nfa::Program;
+    use crate::pattern::{ByteAtom, Pattern};
+
+    /// Make a repetition of a pattern.
+    ///
+    /// # Arguments
+    ///
+    /// * `sub`  - The pattern repeated
+    /// * `min`  - The fewest repetitions
+    /// * `max`  - The most repetitions, or None for no limit
+    /// * `lazy` - True for a lazy repetition
+    ///
+    /// # Returns
+    ///
+    /// The repetition.
+    fn repeat(sub: Pattern, min: u32, max: Option<u32>, lazy: bool) -> Pattern {
+        Pattern::Repeat {
+            sub: Box::new(sub),
+            min,
+            max,
+            lazy,
+        }
+    }
+
+    /// Run horns over input until decided or the input runs out.
+    ///
+    /// # Arguments
+    ///
+    /// * `horns` - The patterns
+    /// * `input` - The input bytes
+    ///
+    /// # Returns
+    ///
+    /// The outcome, cut short if the input ran out first, and the number
+    /// of bytes consumed.
+    fn run(horns: &[&Pattern], input: &[u8]) -> (Outcome, u64) {
+        let prog = Program::compile(horns);
+        let sizing = MatchSizing::for_program(
+            prog.insts().len() as u64,
+            prog.horns() as u64,
+        );
+        let mut matcher = Matcher::new(&sizing);
+        let stack_capacity = matcher.stack.capacity();
+        matcher.start(&prog);
+        for byte in input {
+            if matcher.is_decided() || !matcher.step(&prog, *byte) {
+                break;
+            }
+        }
+        assert_eq!(matcher.stack.capacity(), stack_capacity);
+        (matcher.outcome(&prog, true), matcher.consumed())
+    }
+
+    /// Make the outcome of a decided command.
+    ///
+    /// # Arguments
+    ///
+    /// * `winner` - The winning horn, if any
+    ///
+    /// # Returns
+    ///
+    /// The outcome.
+    fn decided(winner: Option<usize>) -> Outcome {
+        Outcome {
+            winner,
+            cut_short: false,
+        }
+    }
+
+    #[test]
+    fn test_literal() {
+        let p = Pattern::bytes(b"Hi");
+        assert_eq!(run(&[&p], b"Hix"), (decided(Some(0)), 2));
+        assert_eq!(run(&[&p], b"Hx"), (decided(None), 1));
+        let (outcome, consumed) = run(&[&p], b"H");
+        assert_eq!(
+            (outcome.winner, outcome.cut_short, consumed),
+            (None, true, 1)
+        );
+    }
+
+    #[test]
+    fn test_empty_is_decided_at_once() {
+        assert_eq!(run(&[&Pattern::empty()], b"x"), (decided(Some(0)), 0));
+    }
+
+    #[test]
+    fn test_discard_all_examined() {
+        // The worked example in docs/matching.md
+        let short = Pattern::bytes(&[1]);
+        let long = Pattern::bytes(&[1, 2, 3]);
+        assert_eq!(run(&[&short, &long], &[1, 2, 5]), (decided(Some(0)), 2));
+        // Longest wins, first on a tie
+        assert_eq!(run(&[&short, &long], &[1, 2, 3]), (decided(Some(1)), 3));
+        assert_eq!(run(&[&short, &short], &[1]), (decided(Some(0)), 1));
+    }
+
+    #[test]
+    fn test_greedy_optional_overreaches() {
+        // "ab" ( "cd" )? given abcx: matches ab but consumes the c too
+        let p = Pattern::concat(vec![
+            Pattern::bytes(b"ab"),
+            repeat(Pattern::bytes(b"cd"), 0, Some(1), false),
+        ]);
+        assert_eq!(run(&[&p], b"abcx"), (decided(Some(0)), 3));
+        assert_eq!(run(&[&p], b"abcdx"), (decided(Some(0)), 4));
+    }
+
+    #[test]
+    fn test_lazy_scan_to_crlf() {
+        let p = Pattern::concat(vec![
+            repeat(Pattern::Any, 0, None, true),
+            Pattern::bytes(b"\r\n"),
+        ]);
+        assert_eq!(run(&[&p], b"xy\r\nmore\r\n"), (decided(Some(0)), 4));
+    }
+
+    #[test]
+    fn test_greedy_scan_is_cut_short() {
+        let p = Pattern::concat(vec![
+            repeat(Pattern::Any, 0, None, false),
+            Pattern::bytes(b"\r\n"),
+        ]);
+        let (outcome, consumed) = run(&[&p], b"xy\r\nmore\r\nz");
+        assert_eq!(outcome.winner, Some(0));
+        assert!(outcome.cut_short);
+        assert_eq!(consumed, 11);
+    }
+
+    #[test]
+    fn test_plus_and_counted() {
+        let digit =
+            Pattern::Literal(vec![ByteAtom::Range { lo: b'0', hi: b'9' }]);
+        let p = Pattern::concat(vec![
+            Pattern::bytes(b"ERR"),
+            repeat(digit.clone(), 1, None, false),
+        ]);
+        assert_eq!(run(&[&p], b"ERR42;"), (decided(Some(0)), 5));
+        assert_eq!(run(&[&p], b"ERR;"), (decided(None), 3));
+        let p = repeat(digit.clone(), 2, Some(3), false);
+        assert_eq!(run(&[&p], b"1;"), (decided(None), 1));
+        assert_eq!(run(&[&p], b"12;"), (decided(Some(0)), 2));
+        assert_eq!(run(&[&p], b"12345"), (decided(Some(0)), 3));
+        let p = repeat(digit, 2, Some(3), true);
+        assert_eq!(run(&[&p], b"12345"), (decided(Some(0)), 2));
+    }
+
+    #[test]
+    fn test_alternation_priority() {
+        // Within a horn the earlier alternative wins, even if shorter
+        let p = Pattern::Alt(vec![Pattern::bytes(b"a"), Pattern::bytes(b"ab")]);
+        assert_eq!(run(&[&p], b"abc"), (decided(Some(0)), 1));
+        // Across horns the longer wins
+        let a = Pattern::bytes(b"a");
+        let ab = Pattern::bytes(b"ab");
+        assert_eq!(run(&[&a, &ab], b"abc"), (decided(Some(1)), 2));
+    }
+
+    #[test]
+    fn test_masks() {
+        let p = Pattern::Literal(vec![
+            ByteAtom::Mask {
+                value: 0xa0,
+                mask: 0xf0,
+            },
+            ByteAtom::Mask {
+                value: 0x80,
+                mask: 0x80,
+            },
+        ]);
+        assert_eq!(run(&[&p], &[0xa7, 0xff]), (decided(Some(0)), 2));
+        assert_eq!(run(&[&p], &[0xb7]), (decided(None), 0));
+    }
+
+    #[test]
+    fn test_empty_loop_terminates() {
+        let p = repeat(
+            repeat(Pattern::bytes(b"a"), 0, Some(1), false),
+            0,
+            None,
+            false,
+        );
+        assert_eq!(run(&[&p], b"aab"), (decided(Some(0)), 2));
+    }
+
+    #[test]
+    fn test_looked_at_tail() {
+        let p = repeat(Pattern::Any, 0, None, false);
+        let prog = Program::compile(&[&p]);
+        let sizing = MatchSizing::for_program(prog.insts().len() as u64, 1);
+        let mut matcher = Matcher::new(&sizing);
+        matcher.start(&prog);
+        for n in 0..300u32 {
+            matcher.step(&prog, (n % 200) as u8);
+        }
+        let tail = matcher.looked_at();
+        assert_eq!(tail.len(), super::TAIL_SIZE);
+        assert_eq!(tail[0], 44); // byte 44 of 300, which is 44 % 200
+        assert_eq!(*tail.last().unwrap(), 99);
+    }
+
+    #[test]
+    fn test_sizing_bytes() {
+        let mut sizing = MatchSizing::for_program(5, 1);
+        sizing.combine(&MatchSizing::for_program(4, 2));
+        assert_eq!(sizing.insts, 9);
+        assert_eq!(sizing.max_insts, 5);
+        assert_eq!(sizing.max_horns, 2);
+        // 9 * 12 + 5 * 24 + 4 + 2 * 16 + 256
+        assert_eq!(sizing.bytes(), 520);
+    }
+}

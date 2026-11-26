@@ -3,9 +3,23 @@
 use crate::ExpectbExecutorError;
 use std::time::Duration;
 
+/// The size of a read for an I/O object that doesn't give its own
+pub const DEFAULT_READ_SIZE: usize = 4096;
+
 pub trait Input {
     fn pin(&self);
     fn unpin(&self);
+
+    /// Give the size of a read to use when none is given by the user. An
+    /// object that reads messages, such as datagrams, should give one big
+    /// enough for any message it might receive.
+    ///
+    /// # Returns
+    ///
+    /// The number of bytes.
+    fn default_read_size(&self) -> usize {
+        DEFAULT_READ_SIZE
+    }
 
     // Read whatever data is available into buf, waiting for at most timeout
     // (forever if None) for some to arrive. The timeout is never zero.
