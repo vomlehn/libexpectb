@@ -32,7 +32,9 @@ impl Cmds {
         let mut exit = Ok(false);
 
         for cmd in &self.cmds {
-            crate::debug!("{}", cmd);
+            if expectb.verbose() > 0 || crate::debug::debug_enabled() {
+                eprintln!("{}", cmd);
+            }
             exit = cmd.execute(expectb);
             if exit.is_err() {
                 return exit;

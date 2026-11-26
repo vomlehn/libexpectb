@@ -19,18 +19,23 @@ const READ_SIZE: usize = 4096;
 
 // Root structure for libexpect
 //
+// * max_buffer     Maximum number of bytes of unmatched input to hold, or
+//                  None for no limit
+//
 // * max_retries    Maximum number of reads a single expect or match command
 //                  may issue, or None for no limit
 //
 // * timeout        Maximum time a single expect or match command waits for
 //                  input, or None to wait forever
 //
+// * verbose        If non-zero, print each command on stderr as it is executed
+//
 // * input          Data that has been read but not yet matched
 pub struct Expectb {
-    _max_buffer: Option<usize>,
+    max_buffer: Option<usize>,
     max_retries: Option<u32>,
     timeout: Option<TimeSpec>,
-    _verbose: u8,
+    verbose: u8,
     io: Box<dyn Io>,
     cmds: Cmds,
     input: Vec<u8>,
@@ -46,10 +51,10 @@ impl Expectb {
         cmds: Cmds,
     ) -> Expectb {
         Expectb {
-            _max_buffer: max_buffer,
+            max_buffer: max_buffer,
             max_retries: max_retries,
             timeout: timeout,
-            _verbose: verbose,
+            verbose: verbose,
             io: io,
             cmds: cmds,
             input: Vec::<u8>::new(),
@@ -70,7 +75,8 @@ impl Expectb {
 
     // Read input until done() returns true for the unmatched input, the
     // timeout expires, the maximum number of reads has been issued or the
-    // input ends.
+    // input ends. It is an error for the unmatched input to grow past
+    // max_buffer bytes.
     //
     // Returns Ok(true) if done() returned true, Ok(false) if we gave up.
     pub(crate) fn read_until<F>(
@@ -111,6 +117,15 @@ impl Expectb {
                 None | Some(0) => return Ok(false), // Timeout or end of input
                 Some(size) => self.input.extend_from_slice(&buf[..size]),
             }
+
+            if let Some(max_buffer) = self.max_buffer {
+                if self.input.len() > max_buffer {
+                    return Err(ExpectbExecutorError::InputBufferFull(
+                        max_buffer,
+                        self.input.clone(),
+                    ));
+                }
+            }
         }
     }
 
@@ -122,6 +137,10 @@ impl Expectb {
     // Data that has been read but not yet matched
     pub fn input(&self) -> &[u8] {
         &self.input
+    }
+
+    pub fn verbose(&self) -> u8 {
+        self.verbose
     }
 }
 
@@ -166,6 +185,8 @@ pub enum ExpectbExecutorError {
     ExpectMismatch(String, Vec<u8>),
     #[error("Timed out waiting for {0}, received {}", hex_string(.1))]
     ExpectTimeout(String, Vec<u8>),
+    #[error("Unmatched input grew past the maximum of {0} bytes, received {}", hex_string(.1))]
+    InputBufferFull(usize, Vec<u8>),
     #[error("Unable to look up \"{0}\": {1}")]
     DnsLookupError(String, #[source] std::io::Error),
     #[error("I/O error: {0}")]
@@ -237,13 +258,22 @@ mod tests {
         cmds: Cmds,
         input: Vec<Option<&[u8]>>,
     ) -> (Result<(), ExpectbExecutorError>, Vec<u8>) {
+        run_max_buffer(cmds, input, None)
+    }
+
+    // Like run(), with a limit on the unmatched input
+    fn run_max_buffer(
+        cmds: Cmds,
+        input: Vec<Option<&[u8]>>,
+        max_buffer: Option<usize>,
+    ) -> (Result<(), ExpectbExecutorError>, Vec<u8>) {
         let output = Rc::new(RefCell::new(Vec::<u8>::new()));
         let io = MockIo {
             input: input.into_iter().map(|c| c.map(|c| c.to_vec())).collect(),
             output: output.clone(),
         };
         let mut expectb =
-            Expectb::new(None, Some(3), None, 0, Box::new(io), cmds);
+            Expectb::new(max_buffer, Some(3), None, 0, Box::new(io), cmds);
         let result = expectb.execute();
         let output = output.borrow().clone();
         (result, output)
@@ -476,6 +506,40 @@ mod tests {
         assert_eq!(
             result.unwrap_err().to_string(),
             "Expected [48 69] but received [48 78]"
+        );
+    }
+
+    #[test]
+    fn test_max_buffer() {
+        let expr = expect_expr(&[(1, 0xff), (2, 0xff), (3, 0xff)]);
+        let expect = || cmds(vec![Box::new(Expect::new(expr.clone()))]);
+
+        // Exactly at the limit is fine
+        let (result, _) =
+            run_max_buffer(expect(), vec![Some(&[1, 2, 3])], Some(3));
+        assert!(result.is_ok(), "{:?}", result);
+
+        // Past the limit in one read
+        let (result, _) =
+            run_max_buffer(expect(), vec![Some(&[1, 2, 3])], Some(2));
+        match result {
+            Err(ExpectbExecutorError::InputBufferFull(max, received)) => {
+                assert_eq!(max, 2);
+                assert_eq!(received, vec![1, 2, 3]);
+            }
+            _ => panic!("Unexpected result {:?}", result),
+        }
+
+        // Past the limit over several reads
+        let (result, _) = run_max_buffer(
+            expect(),
+            vec![Some(&[1]), Some(&[2]), Some(&[3])],
+            Some(2),
+        );
+        assert!(
+            matches!(result, Err(ExpectbExecutorError::InputBufferFull(2, _))),
+            "{:?}",
+            result
         );
     }
 }
