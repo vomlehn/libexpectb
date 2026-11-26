@@ -9,7 +9,7 @@ pub fn set_debug(enabled: bool) {
     DEBUG.store(enabled, Ordering::Relaxed);
 }
 
-pub fn debug_enabled()->bool {
+pub fn debug_enabled() -> bool {
     DEBUG.load(Ordering::Relaxed)
 }
 

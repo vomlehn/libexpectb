@@ -2,11 +2,11 @@
 
 pub struct Buffer {
     max_buffer: Option<usize>,
-    buffer:     Vec<u8>,
+    buffer: Vec<u8>,
 }
 
 impl Buffer {
-    pub fn new(max_buffer: Option<usize>)->Buffer {
+    pub fn new(max_buffer: Option<usize>) -> Buffer {
         let mut buffer = Vec::<u8>::new();
 
         if let Some(len) = max_buffer {
@@ -18,7 +18,7 @@ impl Buffer {
 
         Buffer {
             max_buffer: max_buffer,
-            buffer:     buffer,
+            buffer: buffer,
         }
     }
 

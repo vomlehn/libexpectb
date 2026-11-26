@@ -1,7 +1,7 @@
 //! Top level libexpectb command definitions
 
-use crate::io::Io;
 use crate::cmd::{Cmd, Cmds};
+use crate::io::Io;
 use nix::sys::time::TimeSpec;
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -27,35 +27,40 @@ const READ_SIZE: usize = 4096;
 //
 // * input          Data that has been read but not yet matched
 pub struct Expectb {
-    _max_buffer:     Option<usize>,
-    max_retries:    Option<u32>,
-    timeout:        Option<TimeSpec>,
-    _verbose:        u8,
-    io:             Box<dyn Io>,
-    cmds:           Cmds,
-    input:          Vec<u8>,
+    _max_buffer: Option<usize>,
+    max_retries: Option<u32>,
+    timeout: Option<TimeSpec>,
+    _verbose: u8,
+    io: Box<dyn Io>,
+    cmds: Cmds,
+    input: Vec<u8>,
 }
 
 impl Expectb {
-    pub fn new(max_buffer: Option<usize>, max_retries: Option<u32>,
-        timeout: Option<TimeSpec>, verbose: u8, io: Box<dyn Io>, cmds: Cmds)->
+    pub fn new(
+        max_buffer: Option<usize>,
+        max_retries: Option<u32>,
+        timeout: Option<TimeSpec>,
+        verbose: u8,
+        io: Box<dyn Io>,
+        cmds: Cmds,
+    ) -> Expectb {
         Expectb {
-        Expectb {
-            _max_buffer:     max_buffer,
-            max_retries:    max_retries,
-            timeout:        timeout,
-            _verbose:        verbose,
-            io:             io,
-            cmds:           cmds,
-            input:          Vec::<u8>::new(),
+            _max_buffer: max_buffer,
+            max_retries: max_retries,
+            timeout: timeout,
+            _verbose: verbose,
+            io: io,
+            cmds: cmds,
+            input: Vec::<u8>::new(),
         }
     }
 
-    pub fn execute(&mut self)->Result<(), ExpectbExecutorError> {
+    pub fn execute(&mut self) -> Result<(), ExpectbExecutorError> {
         let cmds = self.cmds.clone();
         match cmds.execute(self) {
-            Err(e)=>Err(e),
-            Ok(_)=>Ok(()),
+            Err(e) => Err(e),
+            Ok(_) => Ok(()),
         }
     }
 
@@ -68,9 +73,13 @@ impl Expectb {
     // input ends.
     //
     // Returns Ok(true) if done() returned true, Ok(false) if we gave up.
-    pub(crate) fn read_until<F>(&mut self, done: F)->
-        Result<bool, ExpectbExecutorError>
-        where F: Fn(&[u8])->bool {
+    pub(crate) fn read_until<F>(
+        &mut self,
+        done: F,
+    ) -> Result<bool, ExpectbExecutorError>
+    where
+        F: Fn(&[u8]) -> bool,
+    {
         let deadline = self.timeout.map(|t| Instant::now() + Duration::from(t));
         let mut reads = 0;
         let mut buf = [0u8; READ_SIZE];
@@ -87,20 +96,20 @@ impl Expectb {
             }
 
             let timeout = match deadline {
-                None=>None,
-                Some(deadline)=>{
+                None => None,
+                Some(deadline) => {
                     let now = Instant::now();
                     if now >= deadline {
                         return Ok(false);
                     }
                     Some(deadline - now)
-                },
+                }
             };
 
             reads += 1;
             match self.io.read(&mut buf, timeout)? {
-                None | Some(0)=>return Ok(false),   // Timeout or end of input
-                Some(size)=>self.input.extend_from_slice(&buf[..size]),
+                None | Some(0) => return Ok(false), // Timeout or end of input
+                Some(size) => self.input.extend_from_slice(&buf[..size]),
             }
         }
     }
@@ -111,23 +120,22 @@ impl Expectb {
     }
 
     // Data that has been read but not yet matched
-    pub fn input(&self)->&[u8] {
+    pub fn input(&self) -> &[u8] {
         &self.input
     }
 }
 
 // Return bytes as hex, the way they would be written in a script
-pub(crate) fn hex_string(bytes: &[u8])->String {
-    let bytes: Vec<String> = bytes.iter()
-        .map(|byte| format!("{:02x}", byte))
-        .collect();
+pub(crate) fn hex_string(bytes: &[u8]) -> String {
+    let bytes: Vec<String> =
+        bytes.iter().map(|byte| format!("{:02x}", byte)).collect();
     format!("[{}]", bytes.join(" "))
 }
 
 #[derive(Error, Debug)]
 pub enum ExpectbExecutorError {
-	#[error("unknown error")]
-	Unknown,
+    #[error("unknown error")]
+    Unknown,
     #[error("Network socket type '{0}' is unknown")]
     UnknownSocketType(String),
     #[error("Network protocol '{0}' is unknown")]
@@ -175,8 +183,10 @@ pub struct MyError {
 
 #[cfg(test)]
 mod tests {
-    use crate::cmd::{Break, Cmd, Cmds, Exit, ExitStatus, Expect, Loop, Match,
-        Print, Println, Send, Try};
+    use crate::cmd::{
+        Break, Cmd, Cmds, Exit, ExitStatus, Expect, Loop, Match, Print,
+        Println, Send, Try,
+    };
     use crate::expect::{ExpectByte, ExpectExpr, ExpectLiteral};
     use crate::io::{Input, Io, Output};
     use crate::send::{SendByte, SendExpr, SendLiteral};
@@ -189,29 +199,31 @@ mod tests {
     // I/O object that returns scripted input and records output. Each read
     // returns the next chunk of input, with None meaning the read timed out.
     struct MockIo {
-        input:  VecDeque<Option<Vec<u8>>>,
+        input: VecDeque<Option<Vec<u8>>>,
         output: Rc<RefCell<Vec<u8>>>,
     }
 
     impl Input for MockIo {
         fn pin(&self) {}
         fn unpin(&self) {}
-        fn read(&mut self, buf: &mut [u8], _timeout: Option<Duration>)->
-            Result<Option<usize>, ExpectbExecutorError> {
+        fn read(
+            &mut self,
+            buf: &mut [u8],
+            _timeout: Option<Duration>,
+        ) -> Result<Option<usize>, ExpectbExecutorError> {
             match self.input.pop_front() {
-                None=>Ok(Some(0)),              // End of input
-                Some(None)=>Ok(None),           // Timeout
-                Some(Some(chunk))=>{
+                None => Ok(Some(0)),    // End of input
+                Some(None) => Ok(None), // Timeout
+                Some(Some(chunk)) => {
                     buf[..chunk.len()].copy_from_slice(&chunk);
                     Ok(Some(chunk.len()))
-                },
+                }
             }
         }
     }
 
     impl Output for MockIo {
-        fn write(&mut self, buf: &[u8])->
-            Result<usize, ExpectbExecutorError> {
+        fn write(&mut self, buf: &[u8]) -> Result<usize, ExpectbExecutorError> {
             self.output.borrow_mut().extend_from_slice(buf);
             Ok(buf.len())
         }
@@ -221,22 +233,24 @@ mod tests {
 
     // Execute cmds with the given input chunks, returning the result and
     // everything that was sent
-    fn run(cmds: Cmds, input: Vec<Option<&[u8]>>)->
-        (Result<(), ExpectbExecutorError>, Vec<u8>) {
+    fn run(
+        cmds: Cmds,
+        input: Vec<Option<&[u8]>>,
+    ) -> (Result<(), ExpectbExecutorError>, Vec<u8>) {
         let output = Rc::new(RefCell::new(Vec::<u8>::new()));
         let io = MockIo {
-            input:  input.into_iter().map(|c| c.map(|c| c.to_vec())).collect(),
+            input: input.into_iter().map(|c| c.map(|c| c.to_vec())).collect(),
             output: output.clone(),
         };
-        let mut expectb = Expectb::new(None, Some(3), None, 0, Box::new(io),
-            cmds);
+        let mut expectb =
+            Expectb::new(None, Some(3), None, 0, Box::new(io), cmds);
         let result = expectb.execute();
         let output = output.borrow().clone();
         (result, output)
     }
 
     // Build a send command for the given bytes
-    fn send(bytes: &[u8])->Box<dyn Cmd> {
+    fn send(bytes: &[u8]) -> Box<dyn Cmd> {
         let mut literal = SendLiteral::new();
         for byte in bytes {
             literal.push(SendByte::new(*byte));
@@ -247,7 +261,7 @@ mod tests {
     }
 
     // Build an expect expression from (byte, mask) pairs
-    fn expect_expr(bytes: &[(u8, u8)])->ExpectExpr {
+    fn expect_expr(bytes: &[(u8, u8)]) -> ExpectExpr {
         let mut literal = ExpectLiteral::new();
         for (byte, mask) in bytes {
             literal.push(ExpectByte::new(*byte, *mask));
@@ -258,7 +272,7 @@ mod tests {
     }
 
     // Build a Cmds from a list of commands
-    fn cmds(list: Vec<Box<dyn Cmd>>)->Cmds {
+    fn cmds(list: Vec<Box<dyn Cmd>>) -> Cmds {
         let mut cmds = Cmds::new();
         for cmd in list {
             cmds.push(cmd);
@@ -279,14 +293,14 @@ mod tests {
     }
 
     #[test]
-    #[ignore]                   // Not possible to test in test framework
+    #[ignore] // Not possible to test in test framework
     fn test_exit_failure() {
         let cmds = cmds(vec![Box::new(Exit::new(ExitStatus::Failure))]);
         let _ = run(cmds, vec![]);
     }
 
     #[test]
-    #[ignore]                   // Not possible to test in test framework
+    #[ignore] // Not possible to test in test framework
     fn test_exit_success() {
         let cmds = cmds(vec![Box::new(Exit::new(ExitStatus::Success))]);
         let _ = run(cmds, vec![]);
@@ -294,18 +308,18 @@ mod tests {
 
     #[test]
     fn test_send() {
-        let (result, output) = run(cmds(vec![send(b"hi"), send(&[0, 0xff])]),
-            vec![]);
+        let (result, output) =
+            run(cmds(vec![send(b"hi"), send(&[0, 0xff])]), vec![]);
         assert!(result.is_ok(), "{:?}", result);
         assert_eq!(output, b"hi\x00\xff".to_vec());
     }
 
     #[test]
     fn test_loop_break() {
-        let loop_cmds = cmds(vec![send(&[1]), Box::new(Break::new()),
-            send(&[2])]);
-        let cmds = cmds(vec![send(&[0]), Box::new(Loop::new(loop_cmds)),
-            send(&[3])]);
+        let loop_cmds =
+            cmds(vec![send(&[1]), Box::new(Break::new()), send(&[2])]);
+        let cmds =
+            cmds(vec![send(&[0]), Box::new(Loop::new(loop_cmds)), send(&[3])]);
 
         let (result, output) = run(cmds, vec![]);
         assert!(result.is_ok(), "{:?}", result);
@@ -339,11 +353,11 @@ mod tests {
 
         let (result, output) = run(cmds, vec![Some(b"Hx")]);
         match result {
-            Err(ExpectbExecutorError::ExpectMismatch(expected, received))=>{
+            Err(ExpectbExecutorError::ExpectMismatch(expected, received)) => {
                 assert_eq!(expected, "[48 69]");
                 assert_eq!(received, b"Hx".to_vec());
-            },
-            _=>panic!("Unexpected result {:?}", result),
+            }
+            _ => panic!("Unexpected result {:?}", result),
         }
         assert!(output.is_empty());
     }
@@ -355,22 +369,24 @@ mod tests {
 
         let (result, _) = run(cmds, vec![Some(b"H"), None]);
         match result {
-            Err(ExpectbExecutorError::ExpectTimeout(expected, received))=>{
+            Err(ExpectbExecutorError::ExpectTimeout(expected, received)) => {
                 assert_eq!(expected, "[48 69]");
                 assert_eq!(received, b"H".to_vec());
-            },
-            _=>panic!("Unexpected result {:?}", result),
+            }
+            _ => panic!("Unexpected result {:?}", result),
         }
     }
 
     // Match with tries for [00], [0a:0f] and [01 02], sending a0, b0 and c0
     // respectively, followed by sending ff
-    fn match_setup(otherwise: Option<Cmds>)->Cmds {
+    fn match_setup(otherwise: Option<Cmds>) -> Cmds {
         let tries = vec![
             Try::new(expect_expr(&[(0x00, 0xff)]), cmds(vec![send(&[0xa0])])),
             Try::new(expect_expr(&[(0x0a, 0x0f)]), cmds(vec![send(&[0xb0])])),
-            Try::new(expect_expr(&[(0x01, 0xff), (0x02, 0xff)]),
-                cmds(vec![send(&[0xc0])])),
+            Try::new(
+                expect_expr(&[(0x01, 0xff), (0x02, 0xff)]),
+                cmds(vec![send(&[0xc0])]),
+            ),
         ];
 
         cmds(vec![Box::new(Match::new(tries, otherwise)), send(&[0xff])])
@@ -392,8 +408,8 @@ mod tests {
 
     #[test]
     fn test_match_split_input() {
-        let (result, output) = run(match_setup(None),
-            vec![Some(&[0x01]), Some(&[0x02])]);
+        let (result, output) =
+            run(match_setup(None), vec![Some(&[0x01]), Some(&[0x02])]);
         assert!(result.is_ok(), "{:?}", result);
         assert_eq!(output, vec![0xc0, 0xff]);
     }
@@ -401,8 +417,8 @@ mod tests {
     #[test]
     fn test_match_otherwise() {
         let otherwise = cmds(vec![send(&[0xd0])]);
-        let (result, output) = run(match_setup(Some(otherwise)),
-            vec![Some(&[0x55])]);
+        let (result, output) =
+            run(match_setup(Some(otherwise)), vec![Some(&[0x55])]);
         assert!(result.is_ok(), "{:?}", result);
         assert_eq!(output, vec![0xd0, 0xff]);
     }
@@ -435,16 +451,20 @@ mod tests {
         cmds.push(Box::new(Loop::new(cmds_list_for_loop())));
         cmds.push(Box::new(Loop::new(Cmds::new())));
 
-        assert_eq!(cmds.to_string(),
+        assert_eq!(
+            cmds.to_string(),
             "match { try [00] { send [a0]; } try [0a:0f] { send [b0]; } \
             try [01 02] { send [c0]; } \
             otherwise { println \"no \\\\ match\\r\\n\"; exit failure; } } \
-            send [ff]; loop { print \"x\"; break; } loop {}");
+            send [ff]; loop { print \"x\"; break; } loop {}"
+        );
     }
 
-    fn cmds_list_for_loop()->Cmds {
-        cmds(vec![Box::new(Print::new("x".to_string())),
-            Box::new(Break::new())])
+    fn cmds_list_for_loop() -> Cmds {
+        cmds(vec![
+            Box::new(Print::new("x".to_string())),
+            Box::new(Break::new()),
+        ])
     }
 
     #[test]
@@ -453,7 +473,9 @@ mod tests {
         let cmds = cmds(vec![Box::new(Expect::new(expr))]);
 
         let (result, _) = run(cmds, vec![Some(b"Hx")]);
-        assert_eq!(result.unwrap_err().to_string(),
-            "Expected [48 69] but received [48 78]");
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Expected [48 69] but received [48 78]"
+        );
     }
 }

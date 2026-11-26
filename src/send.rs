@@ -1,5 +1,4 @@
 /// Definitions of data for send command
-
 use std::fmt;
 
 use crate::Expectb;
@@ -11,27 +10,25 @@ use crate::ExpectbExecutorError;
 // without converting from a vector of SendBytes.
 #[derive(Clone, Debug)]
 pub struct SendByte {
-    byte:   u8,
+    byte: u8,
 }
 
 impl SendByte {
-    pub fn new(byte: u8)->SendByte {
-        SendByte {
-            byte: byte,
-        }
+    pub fn new(byte: u8) -> SendByte {
+        SendByte { byte: byte }
     }
 }
 
 // Definition of one piece of a send expression
 #[derive(Clone, Debug)]
 pub struct SendLiteral {
-    bytes:    Vec<u8>,
+    bytes: Vec<u8>,
 }
 
 impl SendLiteral {
-    pub fn new()->SendLiteral {
+    pub fn new() -> SendLiteral {
         SendLiteral {
-            bytes:   Vec::<u8>::new(),
+            bytes: Vec::<u8>::new(),
         }
     }
 
@@ -45,7 +42,7 @@ impl SendLiteral {
 
     pub fn append_bytes(&mut self, bytes: &[SendByte]) {
         for byte in bytes {
-            self.push(SendByte {byte: byte.byte});
+            self.push(SendByte { byte: byte.byte });
         }
     }
 }
@@ -53,13 +50,13 @@ impl SendLiteral {
 // Expression holding data used for the send command
 #[derive(Clone, Debug)]
 pub struct SendExpr {
-	pub bytes:	Vec<u8>,
+    pub bytes: Vec<u8>,
 }
 
 impl SendExpr {
-    pub fn new()->SendExpr {
+    pub fn new() -> SendExpr {
         SendExpr {
-            bytes:   Vec::<u8>::new(),
+            bytes: Vec::<u8>::new(),
         }
     }
 
@@ -68,21 +65,27 @@ impl SendExpr {
     }
 
     // Return the length in SendByte
-    pub fn len(&self)->usize {
+    pub fn len(&self) -> usize {
         self.bytes.len()
     }
 
-    pub fn write(&self, expectb: &mut Expectb)->Result<usize, ExpectbExecutorError> {
+    pub fn write(
+        &self,
+        expectb: &mut Expectb,
+    ) -> Result<usize, ExpectbExecutorError> {
         let size = expectb.io.write(&self.bytes)?;
         if size != self.bytes.len() {
-            return Err(ExpectbExecutorError::IoSizeError(self.bytes.len(), size));
+            return Err(ExpectbExecutorError::IoSizeError(
+                self.bytes.len(),
+                size,
+            ));
         }
         Ok(size)
     }
 }
 
 impl fmt::Display for SendExpr {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>)->fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", crate::hex_string(&self.bytes))
     }
 }

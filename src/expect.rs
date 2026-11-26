@@ -9,13 +9,13 @@ use std::fmt;
 //  value must never exceed 0xff
 #[derive(Clone, Debug)]
 pub struct ExpectByte {
-    byte:   char,
-    mask:   u8,
+    byte: char,
+    mask: u8,
 }
 
 impl ExpectByte {
     // Create a new ExpectByte.
-    pub fn new(byte: u8, mask: u8)->ExpectByte {
+    pub fn new(byte: u8, mask: u8) -> ExpectByte {
         ExpectByte {
             byte: byte as char,
             mask: mask,
@@ -24,7 +24,7 @@ impl ExpectByte {
 }
 
 impl PartialEq for ExpectByte {
-    fn eq(&self, r: &ExpectByte)->bool {
+    fn eq(&self, r: &ExpectByte) -> bool {
         self.byte as u8 == (r.byte as u8 & self.mask)
     }
 }
@@ -38,15 +38,15 @@ impl PartialEq for ExpectByte {
 //          bytes.
 #[derive(Clone, Debug)]
 pub struct ExpectLiteral {
-    bytes:    Vec<char>,
-    masks:    Vec<u8>,
+    bytes: Vec<char>,
+    masks: Vec<u8>,
 }
 
 impl ExpectLiteral {
-    pub fn new()->ExpectLiteral {
+    pub fn new() -> ExpectLiteral {
         ExpectLiteral {
-            bytes:   Vec::<char>::new(),
-            masks:   Vec::<u8>::new(),
+            bytes: Vec::<char>::new(),
+            masks: Vec::<u8>::new(),
         }
     }
 
@@ -68,7 +68,7 @@ impl ExpectLiteral {
 }
 
 impl PartialEq for ExpectLiteral {
-    fn eq(&self, r: &ExpectLiteral)->bool {
+    fn eq(&self, r: &ExpectLiteral) -> bool {
         self.bytes == r.bytes && self.masks == r.masks
     }
 }
@@ -90,15 +90,15 @@ pub enum MatchResult {
 // Expression holding data used for the expect command
 #[derive(Clone, Debug)]
 pub struct ExpectExpr {
-	pub bytes:	Vec<char>,
-	pub masks:	Vec<u8>,
+    pub bytes: Vec<char>,
+    pub masks: Vec<u8>,
 }
 
 impl ExpectExpr {
-    pub fn new()->ExpectExpr {
+    pub fn new() -> ExpectExpr {
         ExpectExpr {
-            bytes:  Vec::<char>::new(),
-            masks:  Vec::<u8>::new(),
+            bytes: Vec::<char>::new(),
+            masks: Vec::<u8>::new(),
         }
     }
 
@@ -110,23 +110,24 @@ impl ExpectExpr {
     }
 
     // Return the length in u8s
-    pub fn len(&self)->usize {
+    pub fn len(&self) -> usize {
         self.bytes.len()
     }
 
     // Compare this expression with the start of the input. Each input byte is
     // ANDed with the mask and compared with the expected byte, also ANDed
     // with the mask.
-    pub fn match_len(&self, input: &[u8])->MatchResult {
+    pub fn match_len(&self, input: &[u8]) -> MatchResult {
         for (i, (byte, mask)) in
-            self.bytes.iter().zip(self.masks.iter()).enumerate() {
+            self.bytes.iter().zip(self.masks.iter()).enumerate()
+        {
             match input.get(i) {
-                None=>return MatchResult::NeedMore,
-                Some(in_byte)=>{
+                None => return MatchResult::NeedMore,
+                Some(in_byte) => {
                     if in_byte & mask != (*byte as u8) & mask {
                         return MatchResult::NoMatch;
                     }
-                },
+                }
             }
         }
 
@@ -135,46 +136,49 @@ impl ExpectExpr {
 
     // Return the expression as hex bytes, with masks other than ff, for use
     // in error messages
-    pub fn to_hex_string(&self)->String {
-        let bytes: Vec<String> = self.bytes.iter().zip(self.masks.iter())
+    pub fn to_hex_string(&self) -> String {
+        let bytes: Vec<String> = self
+            .bytes
+            .iter()
+            .zip(self.masks.iter())
             .map(|(byte, mask)| match mask {
-                0xff=>format!("{:02x}", *byte as u8),
-                _=>format!("{:02x}:{:02x}", *byte as u8, mask),
+                0xff => format!("{:02x}", *byte as u8),
+                _ => format!("{:02x}:{:02x}", *byte as u8, mask),
             })
             .collect();
         format!("[{}]", bytes.join(" "))
     }
 
-/* Remove this
-    pub fn write(&self, expectb: &mut Expectb)->Result<usize, ExpectbExecutorError> {
-        let size = expectb.io.write(&self.bytes)?;
-        if size != self.bytes.len() {
-            return Err(ExpectbExecutorError::IoSizeError(self.bytes.len(), size));
+    /* Remove this
+        pub fn write(&self, expectb: &mut Expectb)->Result<usize, ExpectbExecutorError> {
+            let size = expectb.io.write(&self.bytes)?;
+            if size != self.bytes.len() {
+                return Err(ExpectbExecutorError::IoSizeError(self.bytes.len(), size));
+            }
+            Ok(size)
         }
-        Ok(size)
-    }
-*/
+    */
 }
 
 impl fmt::Display for ExpectExpr {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>)->fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.to_hex_string())
     }
 }
 
 impl PartialEq<[u8]> for ExpectExpr {
-    fn eq(&self, r: &[u8])->bool {
+    fn eq(&self, r: &[u8]) -> bool {
         for (l_byte, r_byte) in self.bytes.iter().zip(r) {
             if *l_byte != *r_byte as char {
                 return false;
             }
         }
         return true;
-     }
+    }
 }
- 
+
 impl PartialEq<ExpectExpr> for &[u8] {
-    fn eq(&self, r: &ExpectExpr)->bool {
+    fn eq(&self, r: &ExpectExpr) -> bool {
         self == r
     }
 }
