@@ -202,6 +202,24 @@ impl Matcher {
         }
     }
 
+    /// Make room for a program bigger than the matcher was sized for, as
+    /// one compiled while the script runs from a pattern that uses names.
+    ///
+    /// # Arguments
+    ///
+    /// * `prog` - The program
+    pub fn make_room(&mut self, prog: &Program) {
+        if prog.insts().len() > self.clist.dense.len()
+            || prog.horns() > self.best.len()
+        {
+            let sizing = MatchSizing::for_program(
+                prog.insts().len().max(self.clist.dense.len()) as u64,
+                prog.horns().max(self.best.len()) as u64,
+            );
+            *self = Matcher::new(&sizing);
+        }
+    }
+
     /// Start matching a program, before any input has been looked at. An
     /// empty pattern is decided at once.
     ///
@@ -275,6 +293,42 @@ impl Matcher {
         consumed
     }
 
+    /// Tell the matcher that the input that has arrived has all been looked
+    /// at, as at the end of a read: the threads waiting at `$` go on, and
+    /// any that then reach the end of their horn record a match. A thread
+    /// that goes past `$` and then wants a byte fails, since `$` means no
+    /// byte has come after it.
+    ///
+    /// # Arguments
+    ///
+    /// * `prog` - The program given to start()
+    pub fn end_of_input(&mut self, prog: &Program) {
+        if self.decided {
+            return;
+        }
+
+        self.nlist.clear();
+        for index in 0..self.clist.len {
+            let pc = self.clist.dense[index];
+            match prog.insts()[pc as usize] {
+                Inst::End => Self::closure_after_end(
+                    &mut self.nlist,
+                    &mut self.stack,
+                    prog,
+                    pc + 1,
+                ),
+                _ => {
+                    if !self.nlist.contains(pc) {
+                        self.nlist.insert(pc);
+                    }
+                }
+            }
+        }
+
+        std::mem::swap(&mut self.clist, &mut self.nlist);
+        self.settle(prog);
+    }
+
     /// Say whether the command is decided, with no thread left.
     ///
     /// # Returns
@@ -282,6 +336,34 @@ impl Matcher {
     /// True if it is decided.
     pub fn is_decided(&self) -> bool {
         self.decided
+    }
+
+    /// Say whether any horn has recorded a match, so that the command can
+    /// decide at the end of a read.
+    ///
+    /// # Arguments
+    ///
+    /// * `prog` - The program given to start()
+    ///
+    /// # Returns
+    ///
+    /// True if some horn has a match.
+    pub fn has_match(&self, prog: &Program) -> bool {
+        self.best[..prog.horns()].iter().any(|best| best.is_some())
+    }
+
+    /// Give the length of the match a horn recorded.
+    ///
+    /// # Arguments
+    ///
+    /// * `horn` - The horn
+    ///
+    /// # Returns
+    ///
+    /// The number of bytes from the start of the command to the end of
+    /// the match, or None if the horn recorded none.
+    pub fn match_len(&self, horn: usize) -> Option<u64> {
+        self.best[horn]
     }
 
     /// Give the result of the command, once it is decided or cut short.
@@ -293,21 +375,13 @@ impl Matcher {
     ///
     /// # Returns
     ///
-    /// The winning horn, if any: the one with the longest recorded match,
-    /// the first on a tie.
+    /// The winning horn, if any: the first, in the order written, that
+    /// recorded a match, as in expect(1).
     pub fn outcome(&self, prog: &Program, cut_short: bool) -> Outcome {
-        let mut winner: Option<(usize, u64)> = None;
-
-        for (horn, best) in self.best[..prog.horns()].iter().enumerate() {
-            if let Some(len) = best {
-                if winner.map_or(true, |(_, win_len)| *len > win_len) {
-                    winner = Some((horn, *len));
-                }
-            }
-        }
-
         Outcome {
-            winner: winner.map(|(horn, _)| horn),
+            winner: self.best[..prog.horns()]
+                .iter()
+                .position(|best| best.is_some()),
             cut_short: cut_short && !self.decided,
         }
     }
@@ -368,6 +442,40 @@ impl Matcher {
         }
     }
 
+    /// Add the threads reached from an instruction just after `$`, as
+    /// closure() does, but leave out those that want a byte: no byte has
+    /// come after `$`, so they can never match.
+    ///
+    /// # Arguments
+    ///
+    /// * `list`  - The list to add to
+    /// * `stack` - Room for the instructions still to follow
+    /// * `prog`  - The program
+    /// * `pc`    - The instruction to start from
+    fn closure_after_end(
+        list: &mut SparseSet,
+        stack: &mut Vec<u32>,
+        prog: &Program,
+        pc: u32,
+    ) {
+        stack.push(pc);
+        while let Some(pc) = stack.pop() {
+            if list.contains(pc) {
+                continue;
+            }
+            match prog.insts()[pc as usize] {
+                Inst::Byte(_) | Inst::Any => continue,
+                Inst::Jmp(to) => stack.push(to),
+                Inst::Split(first, second) => {
+                    stack.push(second);
+                    stack.push(first);
+                }
+                _ => {}
+            }
+            list.insert(pc);
+        }
+    }
+
     /// Record the matches in the current list and drop the threads that
     /// come after a match in its horn, which have lower priority. Then see
     /// whether any thread is left that can consume a byte.
@@ -400,7 +508,7 @@ impl Matcher {
                     self.best[horn as usize] = Some(self.consumed);
                     cut_until = Some(prog.end(horn as usize));
                 }
-                Inst::Byte(_) | Inst::Any => live = true,
+                Inst::Byte(_) | Inst::Any | Inst::End => live = true,
                 _ => {}
             }
         }
@@ -500,13 +608,15 @@ mod tests {
     }
 
     #[test]
-    fn test_discard_all_examined() {
-        // The worked example in docs/matching.md
+    fn test_first_horn_with_a_match_wins() {
+        // The matcher looks at every byte some thread can use; the first
+        // horn with a match wins, however long another's is. Giving back
+        // the bytes after the winner's match is Expectb's, in decide()
         let short = Pattern::bytes(&[1]);
         let long = Pattern::bytes(&[1, 2, 3]);
         assert_eq!(run(&[&short, &long], &[1, 2, 5]), (decided(Some(0)), 2));
-        // Longest wins, first on a tie
-        assert_eq!(run(&[&short, &long], &[1, 2, 3]), (decided(Some(1)), 3));
+        assert_eq!(run(&[&short, &long], &[1, 2, 3]), (decided(Some(0)), 3));
+        assert_eq!(run(&[&long, &short], &[1, 2, 3]), (decided(Some(0)), 3));
         assert_eq!(run(&[&short, &short], &[1]), (decided(Some(0)), 1));
     }
 
@@ -565,10 +675,11 @@ mod tests {
         // Within a horn the earlier alternative wins, even if shorter
         let p = Pattern::Alt(vec![Pattern::bytes(b"a"), Pattern::bytes(b"ab")]);
         assert_eq!(run(&[&p], b"abc"), (decided(Some(0)), 1));
-        // Across horns the longer wins
+        // Across horns the first with a match wins
         let a = Pattern::bytes(b"a");
         let ab = Pattern::bytes(b"ab");
-        assert_eq!(run(&[&a, &ab], b"abc"), (decided(Some(1)), 2));
+        assert_eq!(run(&[&a, &ab], b"abc"), (decided(Some(0)), 2));
+        assert_eq!(run(&[&ab, &a], b"abc"), (decided(Some(0)), 2));
     }
 
     #[test]

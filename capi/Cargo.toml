@@ -1,0 +1,17 @@
+[package]
+name = "libexpectb-capi"
+version = "0.1.0"
+edition = "2021"
+authors = ["David VomLehn"]
+license = "MIT OR Apache-2.0"
+description = "The C and C++ interface to libexpectb: libexpectb.so and expectb.h"
+
+# The library is called expectb, so that it is built as libexpectb.so and
+# libexpectb.a, which C and C++ programs link with -lexpectb
+[lib]
+name = "expectb"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+libexpectb = { path = ".." }
+nix = "0.24.0"

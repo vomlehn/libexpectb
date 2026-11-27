@@ -1,0 +1,19 @@
+[package]
+name = "libexpectb-python"
+version = "0.1.0"
+edition = "2021"
+authors = ["David VomLehn"]
+license = "MIT OR Apache-2.0"
+description = "The Python interface to libexpectb: the expectb package"
+
+# The extension module, expectb.expectb_native, inside the expectb package,
+# whose __init__.py gives its names. It uses Python's stable ABI, so one
+# build serves every Python from 3.10 on.
+[lib]
+name = "expectb_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+libexpectb = { path = ".." }
+nix = "0.24.0"
+pyo3 = { version = "0.26", features = ["extension-module", "abi3-py310"] }

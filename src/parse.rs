@@ -1,0 +1,229 @@
+//! Parsing a script: turning its text into commands, with the memory the
+//! matcher needs worked out as it is parsed.
+
+use crate::budget::Budget;
+use crate::cmd::Cmds;
+use crate::functions::Functions;
+use crate::lexer::Lexer;
+use crate::parser;
+use crate::parser_error::ParserError;
+pub use crate::resolve::Overrides;
+use crate::resolve::Resolver;
+use crate::value::Value;
+use std::cell::RefCell;
+use thiserror::Error;
+
+/// The most memory the matcher may use, unless a program says otherwise:
+/// the default of expectb's --max-match-memory
+pub const DEFAULT_MAX_MATCH_MEMORY: u64 = 64 * 1024;
+
+/// Why a script couldn't be compiled.
+#[derive(Debug, Error)]
+pub enum CompileError {
+    /// The script has a syntax error, found by the grammar
+    #[error("Parse error: {0}")]
+    Parse(String),
+    /// The script has an error found while its commands were built
+    #[error("ParserError: {0}")]
+    Parser(#[from] ParserError),
+    /// The script's matching commands need more memory than allowed; the
+    /// message gives the amount needed
+    #[error("{0}")]
+    MatchMemory(String),
+    /// A name is used where it isn't bound, a call is wrong, or a capture
+    /// has no limit; the message gives each, with its line
+    #[error("{0}")]
+    Resolve(String),
+    /// A name in the variable list isn't a name a script could use
+    #[error("variable list: \"{0}\" isn't a name")]
+    BadVariable(String),
+}
+
+/// Compile a script, with the default limit on the matcher's memory.
+///
+/// # Arguments
+///
+/// * `input` - The text of the script
+///
+/// # Returns
+///
+/// The commands.
+///
+/// # Errors
+///
+/// Returns an error if the script doesn't parse or needs too much memory.
+pub fn compile(input: &str) -> Result<Cmds, CompileError> {
+    compile_with_limit(input, Some(DEFAULT_MAX_MATCH_MEMORY))
+        .map(|(cmds, _)| cmds)
+}
+
+/// Compile a script. The memory each expect and match needs is worked
+/// out as it is parsed, and they are only compiled while the script fits
+/// the limit.
+///
+/// # Arguments
+///
+/// * `input` - The text of the script
+/// * `limit` - The most bytes the matcher may use, or None for no limit
+///
+/// # Returns
+///
+/// The commands, and the budget, which holds the memory they need.
+///
+/// # Errors
+///
+/// Returns a parse error, or `MatchMemory`, giving the memory the whole
+/// script needs, if that is more than the limit.
+pub fn compile_with_limit(
+    input: &str,
+    limit: Option<u64>,
+) -> Result<(Cmds, Budget), CompileError> {
+    let options = CompileOptions {
+        max_match_memory: limit,
+        ..CompileOptions::default()
+    };
+    compile_with(input, &options, &Functions::builtin(), &[])
+        .map(|compiled| (compiled.cmds, compiled.budget))
+}
+
+/// How to compile a script.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CompileOptions {
+    /// The most bytes the matcher may use, or None for no limit
+    pub max_match_memory: Option<u64>,
+    /// What to do when a name is bound in a block inside one where it is
+    /// already bound, as a variable given to the script is, overriding it
+    pub overrides: Overrides,
+}
+
+impl Default for CompileOptions {
+    /// Give the defaults: expectb's limit on the matcher's memory, and
+    /// overriding allowed without a word.
+    fn default() -> CompileOptions {
+        CompileOptions {
+            max_match_memory: Some(DEFAULT_MAX_MATCH_MEMORY),
+            overrides: Overrides::Allow,
+        }
+    }
+}
+
+/// A compiled script.
+pub struct Compiled {
+    /// The commands
+    pub cmds: Cmds,
+    /// The memory the matcher needs for them
+    pub budget: Budget,
+    /// The warnings, each with its line, such as of a name overriding
+    /// another when the options say to warn
+    pub warnings: Vec<String>,
+}
+
+/// Compile a script, with options, that may start with variables already
+/// set, as a program gives them: each is a name the script uses with a
+/// `$` in front, and a Value, the same as a variable the script sets
+/// itself holds. They are in a block around the script's own, so a
+/// script that sets one overrides it.
+///
+/// # Arguments
+///
+/// * `input`     - The text of the script
+/// * `options`   - How to compile it
+/// * `variables` - Each variable's name, with or without its `$`, and its
+///                 value
+///
+/// # Returns
+///
+/// The compiled script.
+///
+/// # Errors
+///
+/// Returns `BadVariable` for a name that isn't one, or what
+/// compile_with_limit() returns; overriding a name is a `Resolve` error
+/// if the options say so.
+pub fn compile_with_options(
+    input: &str,
+    options: &CompileOptions,
+    variables: &[(&str, Value)],
+) -> Result<Compiled, CompileError> {
+    compile_with(input, options, &Functions::builtin(), variables)
+}
+
+/// Check that a variable's name is one a script could use, and give it
+/// without its `$`.
+///
+/// # Arguments
+///
+/// * `name` - The name, with or without its `$`
+///
+/// # Returns
+///
+/// The name without its `$`.
+///
+/// # Errors
+///
+/// Returns `BadVariable` if it isn't a name.
+fn variable_name(name: &str) -> Result<&str, CompileError> {
+    let bare = name.strip_prefix('$').unwrap_or(name);
+    let mut chars = bare.chars();
+    let first_ok = matches!(chars.next(), Some('a'..='z' | 'A'..='Z' | '_'));
+    match first_ok && chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        true => Ok(bare),
+        false => Err(CompileError::BadVariable(name.to_string())),
+    }
+}
+
+/// Compile a script that may call functions of a program's own, which
+/// must be in the table it is run with, too.
+///
+/// # Arguments
+///
+/// * `input`     - The text of the script
+/// * `options`   - How to compile it
+/// * `functions` - The functions the script may call
+/// * `variables` - The variables it starts with, as for
+///                 compile_with_options()
+///
+/// # Returns
+///
+/// The compiled script.
+///
+/// # Errors
+///
+/// Returns `BadVariable`; a parse error; `Resolve`, for names, calls and
+/// captures that are wrong; or `MatchMemory`.
+pub fn compile_with(
+    input: &str,
+    options: &CompileOptions,
+    functions: &Functions,
+    variables: &[(&str, Value)],
+) -> Result<Compiled, CompileError> {
+    let mut checked = Vec::with_capacity(variables.len());
+    for (name, value) in variables {
+        checked.push((variable_name(name)?, value.clone()));
+    }
+    let lexer = Lexer::new(input);
+    let budget = RefCell::new(Budget::new(options.max_match_memory));
+
+    let parser = parser::ProgramParser::new();
+    let cmds = match parser.parse(&budget, lexer) {
+        Err(e) => return Err(CompileError::Parse(e.to_string())),
+        Ok(Err(e)) => return Err(CompileError::Parser(e)),
+        Ok(Ok(cmds)) => cmds,
+    };
+    let mut cmds = cmds;
+    let mut resolver = Resolver::new(functions, options.overrides);
+    cmds.resolve_script(&mut resolver, &checked);
+    if !resolver.errors().is_empty() {
+        return Err(CompileError::Resolve(resolver.errors().join("\n")));
+    }
+
+    let budget = budget.into_inner();
+    if !budget.fits() {
+        return Err(CompileError::MatchMemory(budget.over_message()));
+    }
+    Ok(Compiled {
+        cmds,
+        budget,
+        warnings: resolver.warnings().to_vec(),
+    })
+}

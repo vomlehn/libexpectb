@@ -7,8 +7,13 @@ license = "MIT OR Apache-2.0"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[build-dependencies]
+lalrpop = "0.19.7"
+
 [dependencies]
+crc-catalog = "2"
 dns-lookup = "1.0.7"
+lalrpop-util = { version = "0.19.7", features = ["lexer"] }
 fallible_collections = "0.4.4"
 #iwlib_sys = "0.1.0"
 lazy_static = "1.4.0"

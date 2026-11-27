@@ -6,8 +6,11 @@
 
 /// A buffer holding the unused bytes of the latest read.
 pub struct Buffer {
-    /// Room for one read
+    /// Room for one read, or more, once bytes a command peeked at have
+    /// been put back
     data: Box<[u8]>,
+    /// The size of a read
+    read_size: usize,
     /// The index of the next unused byte
     head: usize,
     /// The index just past the last byte read
@@ -27,6 +30,7 @@ impl Buffer {
     pub fn new(size: usize) -> Buffer {
         Buffer {
             data: vec![0u8; size.max(1)].into_boxed_slice(),
+            read_size: size.max(1),
             head: 0,
             tail: 0,
         }
@@ -38,7 +42,7 @@ impl Buffer {
     ///
     /// The number of bytes the buffer holds.
     pub fn size(&self) -> usize {
-        self.data.len()
+        self.read_size
     }
 
     /// Give the next unused byte without using it.
@@ -60,6 +64,47 @@ impl Buffer {
         }
     }
 
+    /// Give back bytes that were advanced over, so that they are looked at
+    /// again: the bytes after the end of a match, which the next command
+    /// should see.
+    ///
+    /// # Arguments
+    ///
+    /// * `len` - The number of bytes to give back
+    ///
+    /// # Panics
+    ///
+    /// Panics if more bytes are given back than are in the buffer before
+    /// its head.
+    pub fn rewind(&mut self, len: usize) {
+        assert!(len <= self.head, "rewound past the start of the buffer");
+        self.head -= len;
+    }
+
+    /// Put bytes back in front of the unused ones, so that they are looked
+    /// at again: what a command that peeks matched. Bytes still in the
+    /// buffer before its head are reused; others, from earlier reads, make
+    /// it grow to hold them, as an unbounded capture grows.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The bytes, which must end where the unused bytes begin
+    pub fn unread(&mut self, bytes: &[u8]) {
+        if bytes.len() <= self.head {
+            self.head -= bytes.len();
+            return;
+        }
+        let unused = self.tail - self.head;
+        let needed = bytes.len() + unused;
+        let mut data = vec![0u8; needed.max(self.read_size)].into_boxed_slice();
+        data[..bytes.len()].copy_from_slice(bytes);
+        data[bytes.len()..needed]
+            .copy_from_slice(&self.data[self.head..self.tail]);
+        self.data = data;
+        self.head = 0;
+        self.tail = needed;
+    }
+
     /// Give the unused bytes.
     ///
     /// # Returns
@@ -79,7 +124,7 @@ impl Buffer {
         debug_assert!(self.head == self.tail, "buffer has unused bytes");
         self.head = 0;
         self.tail = 0;
-        &mut self.data
+        &mut self.data[..self.read_size]
     }
 
     /// Record how many bytes a read into space() put in the buffer.
@@ -89,6 +134,6 @@ impl Buffer {
     /// * `len` - The number of bytes read
     pub fn filled(&mut self, len: usize) {
         self.head = 0;
-        self.tail = len.min(self.data.len());
+        self.tail = len.min(self.read_size);
     }
 }

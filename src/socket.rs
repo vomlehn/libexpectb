@@ -56,6 +56,9 @@ impl<'input> Socket {
 
         let hints = socket_config.addrinfo_hints();
         let host_ports = host_ports(address)?;
+        let given_host =
+            host_ports.first().and_then(|hp| hp.host).map(String::from);
+        let passive = socket_config.flags & AI_PASSIVE == AI_PASSIVE;
         let mut addrinfo_iters = Vec::<AddrInfoIter>::new();
 
         for host_port in host_ports {
@@ -88,14 +91,103 @@ impl<'input> Socket {
                 socket_config.socktype
             ),
         };
-        match io_res {
-            Err(e) => Err(e),
-            Ok(io) => Ok(io),
+        let io = io_res?;
+        // A socket that connects reports the host as it was given; a
+        // passive one, the address the connection came from
+        let mut info = io.describe();
+        if !passive && given_host.is_some() {
+            info.peer_host = given_host;
         }
+        Ok(Box::new(Described { io, info }))
     }
 }
 
-impl Io for Socket {}
+/// An I/O object, with what it says about where it talks to.
+struct Described {
+    /// The I/O object
+    io: Box<dyn Io>,
+    /// What it says, with the host as it was given
+    info: crate::io::IoInfo,
+}
+
+impl Io for Described {
+    fn describe(&self) -> crate::io::IoInfo {
+        self.info.clone()
+    }
+    fn runs_without_allocating(&self) -> bool {
+        self.io.runs_without_allocating()
+    }
+}
+
+impl Input for Described {
+    fn pin(&self) {
+        self.io.pin()
+    }
+    fn unpin(&self) {
+        self.io.unpin()
+    }
+    fn default_read_size(&self) -> usize {
+        self.io.default_read_size()
+    }
+    fn raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        self.io.raw_fd()
+    }
+    fn enter_is_newline(&self) -> bool {
+        self.io.enter_is_newline()
+    }
+    fn read(
+        &mut self,
+        buf: &mut [u8],
+        timeout: Option<Duration>,
+    ) -> Result<Option<usize>, ExpectbExecutorError> {
+        self.io.read(buf, timeout)
+    }
+}
+
+impl Output for Described {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, ExpectbExecutorError> {
+        self.io.write(buf)
+    }
+    fn controls(&self) -> &'static [&'static str] {
+        self.io.controls()
+    }
+    fn control(
+        &mut self,
+        action: &str,
+        args: &[crate::cmd::ControlArg],
+    ) -> Result<(), ExpectbExecutorError> {
+        self.io.control(action, args)
+    }
+}
+
+/// Describe a socket from its addresses.
+///
+/// # Arguments
+///
+/// * `peer`  - The address at the other end, if known
+/// * `local` - The address of this end, if known
+///
+/// # Returns
+///
+/// The description.
+fn describe_addrs(
+    peer: Option<SocketAddr>,
+    local: Option<SocketAddr>,
+) -> crate::io::IoInfo {
+    crate::io::IoInfo {
+        peer_host: peer.map(|a| a.ip().to_string()),
+        peer_port: peer.map(|a| a.port()),
+        local_host: local.map(|a| a.ip().to_string()),
+        local_port: local.map(|a| a.port()),
+    }
+}
+
+impl Io for Socket {
+    /// recv and send, and setting a read's timeout, allocate nothing
+    fn runs_without_allocating(&self) -> bool {
+        true
+    }
+}
 
 impl Input for Socket {
     fn pin(&self) {
@@ -106,6 +198,9 @@ impl Input for Socket {
     }
     fn default_read_size(&self) -> usize {
         self.io.default_read_size()
+    }
+    fn raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        self.io.raw_fd()
     }
     fn read(
         &mut self,
@@ -559,6 +654,10 @@ const DATAGRAM_READ_SIZE: usize = 65536;
 impl Input for Datagram {
     fn pin(&self) {}
 
+    fn raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        Some(self.sock.as_raw_fd())
+    }
+
     fn unpin(&self) {}
 
     fn default_read_size(&self) -> usize {
@@ -614,7 +713,15 @@ impl Output for Datagram {
     }
 }
 
-impl Io for Datagram {}
+impl Io for Datagram {
+    fn describe(&self) -> crate::io::IoInfo {
+        describe_addrs(self.sock.peer_addr().ok(), self.sock.local_addr().ok())
+    }
+    /// recv and send, and setting a read's timeout, allocate nothing
+    fn runs_without_allocating(&self) -> bool {
+        true
+    }
+}
 
 impl SocketIo for Datagram {
     fn local_addr(&self) -> Result<SocketAddr, io::Error> {
@@ -704,6 +811,10 @@ impl Input for Stream {
     fn pin(&self) {}
     fn unpin(&self) {}
 
+    fn raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        Some(self.stream.as_raw_fd())
+    }
+
     fn read(
         &mut self,
         buf: &mut [u8],
@@ -741,7 +852,18 @@ impl Output for Stream {
     }
 }
 
-impl Io for Stream {}
+impl Io for Stream {
+    fn describe(&self) -> crate::io::IoInfo {
+        describe_addrs(
+            self.stream.peer_addr().ok(),
+            self.stream.local_addr().ok(),
+        )
+    }
+    /// recv and send, and setting a read's timeout, allocate nothing
+    fn runs_without_allocating(&self) -> bool {
+        true
+    }
+}
 
 impl SocketIo for Stream {
     fn local_addr(&self) -> Result<SocketAddr, io::Error> {

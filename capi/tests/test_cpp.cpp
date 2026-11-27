@@ -1,0 +1,88 @@
+/**
+ * @file test_cpp.cpp
+ * Test the C++ interface to libexpectb, from the same header as C,
+ * running scripts on files in a directory of the test's own, which it
+ * removes.
+ */
+
+#include <expectb.h>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <unistd.h>
+
+/** The number of checks that failed */
+static int failures;
+
+/**
+ * Report a check that failed.
+ *
+ * @param ok	True if the check passed
+ * @param what	What was checked
+ */
+static void check(bool ok, const char *what)
+{
+	if (!ok) {
+		std::cerr << "FAILED: " << what << "\n";
+		failures++;
+	}
+}
+
+int main()
+{
+	char dir[] = "/tmp/libexpectb-cpp-XXXXXX";
+
+	if (!mkdtemp(dir)) {
+		std::perror("mkdtemp");
+		return 1;
+	}
+	std::string in = std::string(dir) + "/in";
+	std::string out = std::string(dir) + "/out";
+	std::ofstream(in) << "hello\r\n";
+
+	// A syntax error is an exception
+	try {
+		expectb::Script bad("expect");
+		check(false, "bad script parses");
+	} catch (const expectb::Error &e) {
+		check(std::string(e.what()).find("Parse error") !=
+		      std::string::npos, "parse error message");
+	}
+
+	expectb::Options options;
+	options.log_user = 0;
+	expectb::Script script("expect \"hello\" [0d 0a]; send \"ok\";");
+	check(script.match_memory() > 0, "match memory");
+	check(script.run("file", {in, out}, options), "run");
+	std::stringstream got;
+	got << std::ifstream(out).rdbuf();
+	check(got.str() == "ok", "reply");
+
+	check(!expectb::Script("exit failure;").run("file", {in}, options),
+	      "exit failure");
+
+	expectb::Script with("if $n == 2 { send $host; }",
+			     { expectb::Variable::bytes("host", "ok2"),
+			       expectb::Variable::number("$n", 2) });
+	check(with.run("file", {in, out}, options), "run with variables");
+	std::stringstream sent;
+	sent << std::ifstream(out).rdbuf();
+	check(sent.str() == "ok2", "variable sent");
+	try {
+		script.run("serial", {in}, options);
+		check(false, "unknown I/O type runs");
+	} catch (const expectb::Error &e) {
+		check(std::string(e.what()).find("Unknown I/O type") !=
+		      std::string::npos, "unknown I/O type message");
+	}
+
+	unlink(in.c_str());
+	unlink(out.c_str());
+	rmdir(dir);
+	if (failures)
+		return 1;
+	std::cout << "C++ interface: all checks passed\n";
+	return 0;
+}

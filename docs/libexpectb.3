@@ -1,47 +1,444 @@
-.\" t
-.\" This is the man page for bexpectb crate.
+.\" This is the man page for libexpectb, the library expectb(1) is built
+.\" on, as used from Rust, C, C++ and Python.
 .\" This document uses the mdoc macros
-.Dd July 4, 2022
+.Dd November 27, 2026
 .Dt LIBEXPECTB 3
 .Os Linux
-.\" Man page for libexpectb crate
 .Sh NAME
 .Nm libexpectb
-.Nd Crate implementing the commands used for the expectb(1) utility
-.\"
+.Nd run expectb scripts from Rust, C, C++ and Python
 .Sh SYNOPSIS
-.\"
+.Ss C and C++
+.In expectb.h
+.Pp
+Link with
+.Fl l Ns Ar expectb .
+.Pp
+.Ft void
+.Fn eb_options_init "eb_options *options"
+.Ft eb_script *
+.Fn eb_script_parse "const char *text" "int64_t max_match_memory"
+.Ft void
+.Fn eb_parse_options_init "eb_parse_options *options"
+.Ft eb_script *
+.Fn eb_script_parse_with "const char *text" "const eb_parse_options *options" "const eb_variable *variables" "size_t count"
+.Ft const char *
+.Fn eb_script_warnings "const eb_script *script"
+.Ft uint64_t
+.Fn eb_script_match_memory "const eb_script *script"
+.Ft void
+.Fn eb_script_free "eb_script *script"
+.Ft int
+.Fn eb_run "const eb_script *script" "const char *io" "const char *const *args" "size_t nargs" "const eb_options *options"
+.Ft const char *
+.Fn eb_error "void"
+.Ss Python
+.Bd -literal
+import expectb
+script = expectb.Script(text, max_match_memory=65536, variables=None,
+                        overrides="allow")
+ok = script.run(io, args, read_size=None, timeout=10.0, max_retries=None,
+                log_user=True, verbose=False, interact=False,
+                mem_alloc="any")
+.Ed
+.Ss Rust
+.Bd -literal
+use libexpectb::{io, parse, Ending, Expectb};
+.Ed
 .Sh DESCRIPTION
-Libexpect is a Rust crate implementing actions required to implement the
-expectb(1) utility.
-However, because it exposes the definitions expectb
-uses, it can be extended beyond the specific user implementation expectb
-provides.
-.\".Sh EXAMPLES
-.\"
-.Sh SEE ALSO
+.Nm
+is the library
 .Xr expectb 1
-.\"
-.Sh RETURN VALUE
-.\"
-.\".Sh ENVIRONMENT
-.\"
-.\".Sh BUGS
-.\"
-.Sh FUTURE ENHANCEMENTS
-See expectb(1)
-.\".Sh FILES
-.\"/etc/protocols
-.\"
-.Sh AUTHOR
-.An David VomLehn
-.\"
-.\".Sh REPORTING BUGS
-.\"
+is built on.
+It runs expectb scripts, which hold a conversation over an I/O object,
+following
+.Xr expect 1 .
+A program parses a script once and runs it as often as it likes, each
+time on an I/O object written as on expectb's command line, such as
+.Ql socket:inet,stream,tcp
+with the argument
+.Ql 127.0.0.1:9999 ,
+or
+.Ql tty:115200:8n1
+with
+.Ql /dev/ttyUSB0 .
+Scripts and I/O objects are described in
+.Xr expectb 1 .
+.Pp
+The library is written in Rust.
+C and C++ use it through one header,
+.In expectb.h ,
+whose declarations compile as both C11 and C++; for C++ the same header
+adds classes over them.
+Python uses it through the
+.Li expectb
+package.
+Every language gets the same operations, and the same results.
+.Ss Running a script
+.Bl -tag -width Ds
+.It Parsing
+The whole script is parsed, and every error found, before anything runs.
+The memory its expect and match commands need is worked out as it is
+parsed; a script that needs more than
+.Fa max_match_memory
+bytes is an error giving the amount needed.
+.It Variables
+A program gives a script what it needs to know, such as a host to log in
+to, as variables: each a name, which the script writes with a
+.Ql $
+in front, and a value of the same kinds a variable the script sets itself
+holds.
+The script starts as if it had set them, in a block around its own, so a
+script that sets one overrides it.
+.Xr expect 1
+gives a script its command line as
+.Va $argv ;
+expectb scripts have no built-in arguments, and get them this way
+instead.
+.It Overriding
+Binding a name in a block inside one where it is already bound, as a
+variable given to the script is, overrides it until the inner block
+ends.
+That is allowed; the parse options can instead make it a warning, given
+with the parsed script, or an error.
+.It Running
+The I/O object is opened, the script is run on it, and the I/O object is
+closed when the script ends.
+A script succeeds when it runs to its end, or runs
+.Ic exit success ;
+.Ic exit failure
+gives a result of its own, not an error.
+An
+.Ic exit
+never ends the calling program.
+.It Options
+The settings are those of expectb's command line options: the read size
+.Pq Fl m ,
+the timeout
+.Pq Fl t ,
+the most reads one command may issue
+.Pq Fl r ,
+whether what is read is copied to standard output
+.Pq Ic log_user ,
+whether each command is printed on standard error
+.Pq Fl v ,
+and whether the terminal is connected to the I/O object once the script
+has run to its end
+.Pq Fl Fl interact .
+The defaults are expectb's, which are
+.Xr expect 1 Ns 's :
+a ten-second timeout and no limit on reads.
+.El
+.Ss C
+.Fn eb_options_init
+sets an
+.Vt eb_options
+to the defaults; its fields are
+.Va read_size
+(0 for the I/O object's default),
+.Va timeout
+(seconds, negative for none),
+.Va max_retries
+(negative for none),
+.Va log_user ,
+.Va verbose ,
+.Va interact
+and
+.Va mem_alloc .
+.Pp
+.Fn eb_script_parse
+parses a script;
+.Fa max_match_memory
+is 0 for expectb's default of 64K, or negative for no limit.
+.Fn eb_script_parse_with
+parses one with
+.Fa options ,
+or the defaults if it is
+.Dv NULL ,
+that starts with the
+.Fa count
+.Fa variables .
+.Fn eb_parse_options_init
+sets an
+.Vt eb_parse_options
+to the defaults; its fields are
+.Va max_match_memory ,
+as above, and
+.Va overrides :
+.Dv EB_OVERRIDES_ALLOW ,
+the default,
+.Dv EB_OVERRIDES_WARN
+or
+.Dv EB_OVERRIDES_ERROR .
+An
+.Vt eb_variable
+has a
+.Va name ,
+with or without its
+.Ql $ ,
+and an
+.Vt eb_value ,
+whose
+.Va kind
+is
+.Dv EB_VALUE_BYTES ,
+with
+.Va bytes
+and
+.Va len ;
+.Dv EB_VALUE_NUMBER ,
+with
+.Va number ;
+.Dv EB_VALUE_NONE ;
+or
+.Dv EB_VALUE_NOMATCH ,
+.Dv EB_VALUE_TIMEOUT
+or
+.Dv EB_VALUE_EOF ,
+with the bytes received before.
+The values are copied.
+.Fn eb_script_warnings
+gives the warnings parsing gave, one to a line, or an empty string.
+.Fn eb_script_match_memory
+gives the memory the script's matching needs, and
+.Fn eb_script_free
+frees it.
+.Pp
+.Fn eb_run
+runs a script on the I/O object
+.Fa io ,
+with its
+.Fa nargs
+arguments
+.Fa args ,
+and
+.Fa options ,
+or the defaults if
+.Fa options
+is
+.Dv NULL .
+A script may be run any number of times, and is unchanged by running.
+.Pp
+.Fn eb_error
+gives the message of the latest error on the calling thread, valid until
+the next call on that thread that fails.
+No Rust panic unwinds into C: a panic inside the library is reported as
+an error.
+.Ss C++
+The same header gives, in the namespace
+.Li expectb ,
+the class
+.Vt Script ,
+which parses a script when it is made, optionally with a vector of
+.Vt Variable
+and an
+.Vt eb_parse_options ,
+frees it when it is destroyed, and has
+.Fn run
+and
+.Fn warnings ;
+.Vt Variable ,
+made with
+.Fn Variable::bytes ,
+.Fn Variable::number
+or
+.Fn Variable::none ;
+.Vt Options ,
+an
+.Vt eb_options
+with the defaults; and
+.Vt Error ,
+derived from
+.Vt std::runtime_error ,
+thrown with the message of any error.
+.Bd -literal -offset indent
+expectb::Script script("expect \e"login: \e"; send \e"admin\er\e";");
+bool ok = script.run("socket:inet,stream,tcp", {"device:23"});
+.Ed
+.Ss Python
+.Vt expectb.Script
+parses a script, raising
+.Vt expectb.Error
+if it doesn't parse;
+.Fa max_match_memory
+is
+.Dv None
+for no limit.
+.Fa variables
+is a dict from each variable's name to its value: bytes or a str, as
+bytes; an int or a float, as a number; or
+.Dv None .
+.Fa overrides
+is
+.Qq allow ,
+.Qq warn
+or
+.Qq error .
+Its
+.Va match_memory
+attribute is the memory its matching needs,
+.Va warnings
+the warnings parsing gave, and its
+.Fn run
+method runs it, returning
+.Dv True
+or
+.Dv False
+and raising
+.Vt expectb.Error
+for any other error.
+.Fn run
+holds the global interpreter lock while the script runs.
+.Ss Rust
+.Fn libexpectb::parse::compile_with_limit
+parses a script into its commands, and
+.Fn libexpectb::parse::compile_with_options
+parses one with a
+.Vt CompileOptions ,
+holding the memory limit and an
+.Vt Overrides ,
+and variables, each a name and a
+.Vt libexpectb::value::Value ,
+the type a script's own variables hold, patterns included, giving a
+.Vt Compiled
+with the commands, the memory budget and the warnings;
+.Fn libexpectb::io::open
+opens an I/O object, and
+.Fn Expectb::new
+then
+.Fn execute
+runs them, returning an
+.Vt Ending :
+.Dv Completed ,
+or
+.Dv Exited
+with the status of an
+.Ic exit .
+.Pp
+.Fn Expectb::new
+takes a
+.Vt libexpectb::alloc::MemAlloc ,
+and returns a
+.Vt Result .
+With
+.Dv MemAlloc::ParsingOnly ,
+nothing may be allocated once the script starts running, as expectb's
+.Fl Fl mem-alloc Ns = Ns Cm parsing-only
+says: it fails, naming them, if the I/O object or any command can't run
+without allocating.
+The run is then checked against the counts of
+.Vt libexpectb::alloc::Counting ,
+which a program installs as its global allocator:
+.Bd -literal -offset indent
+#[global_allocator]
+static ALLOCATOR: libexpectb::alloc::Counting =
+    libexpectb::alloc::Counting;
+.Ed
+.Pp
+A command that allocates stops the run with
+.Dv ExpectbExecutorError::Allocated ,
+naming it and its line, and a checked run without the allocator fails
+with
+.Dv NotCounting
+before its first command.
+.Fn Expectb::new_nocheck
+makes an
+.Vt Expectb
+whose run isn't checked, for a program that doesn't install the
+allocator.
+.Fn Expectb::write_memory_report
+writes the counts, as the
+.Ic memory
+command does.
+In C, C++ and Python the policy is
+.Va mem_alloc :
+.Dv EB_MEM_ALLOC_ANY
+or
+.Dv EB_MEM_ALLOC_PARSING_ONLY
+in
+.Vt eb_options ,
+and
+.Qq any
+or
+.Qq parsing-only
+for
+.Fn run ;
+those runs are made with
+.Fn new_nocheck ,
+since such programs don't install the allocator.
+.Sh RETURN VALUES
+.Fn eb_script_parse
+returns
+.Dv NULL
+on an error.
+.Fn eb_run
+returns
+.Dv EB_OK
+if the script succeeded,
+.Dv EB_FAILURE
+if it ran
+.Ic exit failure ,
+and
+.Dv EB_ERROR
+if the I/O object couldn't be opened or a command failed.
+After an error,
+.Fn eb_error
+gives its message.
+.Sh EXAMPLES
+In C:
+.Bd -literal -offset indent
+const char *args[] = { "127.0.0.1:9999" };
+eb_script *script =
+	eb_script_parse("send \e"hello\er\en\e"; expect \e"HELLO\e";", 0);
+int status;
+
+if (!script) {
+	fprintf(stderr, "%s\en", eb_error());
+	return -1;
+}
+status = eb_run(script, "socket:inet,dgram,udp", args, 1, NULL);
+if (status == EB_ERROR)
+	fprintf(stderr, "%s\en", eb_error());
+eb_script_free(script);
+.Ed
+.Pp
+Giving a script a variable, in C:
+.Bd -literal -offset indent
+eb_variable host = { "host", { EB_VALUE_BYTES, "router1", 7, 0 } };
+eb_script *script = eb_script_parse_with(
+	"expect \e"login: \e"; send $host \e"\er\e";", NULL, &host, 1);
+.Ed
+.Pp
+In Python:
+.Bd -literal -offset indent
+import expectb
+
+login = expectb.Script('expect "login: "; send $user "\er";',
+                       variables={"user": "admin"})
+
+script = expectb.Script('send "hello\er\en"; expect "HELLO";')
+try:
+    ok = script.run("socket:inet,dgram,udp", ["127.0.0.1:9999"])
+except expectb.Error as e:
+    print(e)
+.Ed
+.Sh SEE ALSO
+.Xr expect 1 ,
+.Xr expectb 1
 .Sh HISTORY
-Libexpectb is based on concepts from the expect(1) command.
-.\"
+.Nm
+is based on concepts from the
+.Xr expect 1
+command.
+.Sh AUTHORS
+.An David VomLehn
 .Sh COPYRIGHT
 Copyright 2024-2026 David VomLehn.
 Licensed under either of the Apache License, Version 2.0, or the MIT
 license, at your option.
+.Sh BUGS
+Functions a program gives scripts to call, with the
+.Ic call
+statement, and statements built in the program rather than parsed from
+text, are designed, in the expectb design documents, but not yet
+implemented.

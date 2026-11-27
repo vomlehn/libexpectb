@@ -16,6 +16,9 @@ pub enum Inst {
     Byte(ByteAtom),
     /// Consume any byte
     Any,
+    /// Wait for the end of the input that has arrived: go on if a read
+    /// ends here, and fail if another byte comes
+    End,
     /// Go on at both instructions, preferring the first
     Split(u32, u32),
     /// Go on at the instruction
@@ -145,7 +148,9 @@ impl Program {
 fn size(pattern: &Pattern) -> u64 {
     match pattern {
         Pattern::Literal(atoms) => atoms.len() as u64,
-        Pattern::Any => 1,
+        Pattern::Any | Pattern::End => 1,
+        // Filled in when the command runs, and compiled then
+        Pattern::Name(_) => 0,
         Pattern::Concat(parts) => parts
             .iter()
             .fold(0u64, |total, part| total.saturating_add(size(part))),
@@ -233,6 +238,12 @@ impl Compiler {
             }
             Pattern::Any => {
                 self.push(Inst::Any);
+            }
+            Pattern::End => {
+                self.push(Inst::End);
+            }
+            Pattern::Name(name) => {
+                panic!("internal error: {} wasn't filled in", name)
             }
             Pattern::Concat(parts) => {
                 for part in parts {

@@ -1,0 +1,20 @@
+#!/bin/sh
+# Build the expectb Python package's extension module and run the tests
+# against it. The package is put together in a directory of this script's
+# own, which is removed when it exits.
+
+set -eu
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+TARGET=$HERE/../../target/debug
+
+cargo build -q -p libexpectb-python
+
+PKG=$(mktemp -d "${TMPDIR:-/tmp}/libexpectb-python-pkg-XXXXXX")
+trap 'rm -rf "$PKG"' EXIT
+mkdir "$PKG/expectb"
+cp "$HERE/expectb/__init__.py" "$PKG/expectb/"
+cp "$TARGET/libexpectb_native.so" "$PKG/expectb/expectb_native.abi3.so"
+
+cd "$PKG"
+PYTHONPATH=$PKG python3 -m unittest discover -s "$HERE/tests" -t "$HERE/tests" -v

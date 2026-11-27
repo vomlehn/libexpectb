@@ -5,6 +5,9 @@
 //! quantifiers of Perl. docs/matching.md gives the reasons for the design
 //! and expectb(1) describes how patterns match.
 
+use crate::resolve::Resolver;
+use crate::value::{NameRef, NameType, Value};
+use crate::{Expectb, ExpectbExecutorError};
 use std::fmt;
 
 /// One byte position in a hex string: the set of input bytes it matches.
@@ -91,6 +94,11 @@ pub enum Pattern {
     Literal(Vec<ByteAtom>),
     /// `.`, any one byte
     Any,
+    /// `$`, the end of the input that has arrived so far, as in expect(1)
+    End,
+    /// A name: the bytes it holds, matched exactly, or the pattern it
+    /// holds. It is filled in when the command runs.
+    Name(NameRef),
     /// Each part in turn
     Concat(Vec<Pattern>),
     /// One of the alternatives, the earliest preferred
@@ -172,105 +180,165 @@ impl Pattern {
         matches!(self, Pattern::Concat(parts) if parts.is_empty())
     }
 
-    /// Say whether the pattern can match at least one byte.
+    /// Say whether the pattern uses names, so that it must be filled in
+    /// with their values each time its command runs.
     ///
     /// # Returns
     ///
-    /// True if some match of the pattern is not empty.
-    fn can_consume(&self) -> bool {
+    /// True if it uses a name.
+    pub fn has_names(&self) -> bool {
         match self {
-            Pattern::Literal(atoms) => !atoms.is_empty(),
-            Pattern::Any => true,
+            Pattern::Name(_) => true,
             Pattern::Concat(parts) | Pattern::Alt(parts) => {
-                parts.iter().any(|p| p.can_consume())
-            }
-            Pattern::Group(sub) => sub.can_consume(),
-            Pattern::Repeat { sub, max, .. } => {
-                *max != Some(0) && sub.can_consume()
-            }
-        }
-    }
-
-    /// Say whether every byte that comes along can be matched by the
-    /// pattern until the pattern is complete, so that no input can make
-    /// a match of it fail.
-    ///
-    /// # Returns
-    ///
-    /// True if the pattern can't fail partway.
-    fn never_fails(&self) -> bool {
-        match self {
-            Pattern::Literal(atoms) => atoms.iter().all(|a| a.matches_all()),
-            Pattern::Any => true,
-            Pattern::Concat(parts) => parts.iter().all(|p| p.never_fails()),
-            Pattern::Alt(parts) => {
-                parts.iter().any(|p| p.never_fails())
-                    || self.single_bytes().map_or(false, |set| {
-                        set.iter().all(|word| *word == u64::MAX)
-                    })
+                parts.iter().any(Pattern::has_names)
             }
             Pattern::Group(sub) | Pattern::Repeat { sub, .. } => {
-                sub.never_fails()
+                sub.has_names()
             }
+            _ => false,
         }
     }
 
-    /// Find the bytes matched by a pattern that always matches exactly
-    /// one byte, such as `[30-39]`, `.` or `( [00-7f] | [80-ff] )`.
+    /// Resolve the names a pattern uses.
     ///
-    /// # Returns
+    /// # Arguments
     ///
-    /// The set of bytes, one bit for each, or None if the pattern isn't
-    /// always one byte long.
-    fn single_bytes(&self) -> Option<[u64; 4]> {
+    /// * `r` - The resolver
+    pub fn resolve(&mut self, r: &mut Resolver) {
         match self {
-            Pattern::Literal(atoms) if atoms.len() == 1 => {
-                let mut set = [0u64; 4];
-                for byte in 0..=255u8 {
-                    if atoms[0].matches(byte) {
-                        set[byte as usize / 64] |= 1 << (byte % 64);
-                    }
-                }
-                Some(set)
+            Pattern::Name(name) => {
+                r.lookup(name);
             }
-            Pattern::Any => Some([u64::MAX; 4]),
-            Pattern::Group(sub) => sub.single_bytes(),
-            Pattern::Alt(parts) => {
-                let mut set = [0u64; 4];
-                for part in parts {
-                    let part_set = part.single_bytes()?;
-                    for (word, part_word) in set.iter_mut().zip(part_set) {
-                        *word |= part_word;
-                    }
-                }
-                Some(set)
-            }
-            _ => None,
-        }
-    }
-
-    /// Say whether the pattern has a greedy repetition with no upper limit
-    /// whose body can match every byte, such as `.*`. Once a match gets
-    /// that far, the repetition's thread can never fail, so the command
-    /// can only finish by being cut short.
-    ///
-    /// # Returns
-    ///
-    /// True if the pattern can only finish by being cut short.
-    pub fn waits_for_cut_short(&self) -> bool {
-        match self {
-            Pattern::Literal(_) | Pattern::Any => false,
             Pattern::Concat(parts) | Pattern::Alt(parts) => {
-                parts.iter().any(|p| p.waits_for_cut_short())
+                for part in parts {
+                    part.resolve(r);
+                }
             }
-            Pattern::Group(sub) => sub.waits_for_cut_short(),
-            Pattern::Repeat { sub, max, lazy, .. } => {
-                (max.is_none()
-                    && !lazy
-                    && sub.can_consume()
-                    && sub.never_fails())
-                    || sub.waits_for_cut_short()
+            Pattern::Group(sub) | Pattern::Repeat { sub, .. } => sub.resolve(r),
+            _ => {}
+        }
+    }
+
+    /// Give the longest match a pattern can have, once its names are
+    /// resolved.
+    ///
+    /// # Arguments
+    ///
+    /// * `r` - The resolver, which knows how long names' values can be
+    ///
+    /// # Returns
+    ///
+    /// The number of bytes, or None if there is no limit or it can't be
+    /// known.
+    pub fn max_len(&self, r: &Resolver) -> Option<u64> {
+        match self {
+            Pattern::Literal(atoms) => Some(atoms.len() as u64),
+            Pattern::Any => Some(1),
+            Pattern::End => Some(0),
+            Pattern::Name(name) if name.slot == usize::MAX => None,
+            Pattern::Name(name) => r.slot(name.slot).max_len,
+            Pattern::Concat(parts) => {
+                parts.iter().try_fold(0u64, |total, p| {
+                    Some(total.saturating_add(p.max_len(r)?))
+                })
             }
+            Pattern::Alt(parts) => parts
+                .iter()
+                .try_fold(0u64, |most, p| Some(most.max(p.max_len(r)?))),
+            Pattern::Group(sub) => sub.max_len(r),
+            Pattern::Repeat { sub, max, .. } => {
+                let sub = sub.max_len(r)?;
+                match max {
+                    None if sub == 0 => Some(0),
+                    None => None,
+                    Some(max) => Some(sub.saturating_mul(*max as u64)),
+                }
+            }
+        }
+    }
+
+    /// Fill in the names a pattern uses with their values: bytes become
+    /// literals, and a pattern is put in place.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    ///
+    /// # Returns
+    ///
+    /// The pattern with no names.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a name holds a value that isn't bytes or a
+    /// pattern.
+    pub fn substitute(
+        &self,
+        expectb: &Expectb,
+    ) -> Result<Pattern, ExpectbExecutorError> {
+        Ok(match self {
+            Pattern::Name(name) => match name.get(expectb) {
+                Value::Bytes(bytes) => Pattern::bytes(bytes),
+                Value::Pattern(p) => Pattern::Group(Box::new(p.clone())),
+                other => {
+                    return Err(ExpectbExecutorError::NotBytes(
+                        name.to_string(),
+                        other.kind_word().to_string(),
+                    ))
+                }
+            },
+            Pattern::Concat(parts) => Pattern::Concat(
+                parts
+                    .iter()
+                    .map(|p| p.substitute(expectb))
+                    .collect::<Result<_, _>>()?,
+            ),
+            Pattern::Alt(parts) => Pattern::Alt(
+                parts
+                    .iter()
+                    .map(|p| p.substitute(expectb))
+                    .collect::<Result<_, _>>()?,
+            ),
+            Pattern::Group(sub) => {
+                Pattern::Group(Box::new(sub.substitute(expectb)?))
+            }
+            Pattern::Repeat {
+                sub,
+                min,
+                max,
+                lazy,
+            } => Pattern::Repeat {
+                sub: Box::new(sub.substitute(expectb)?),
+                min: *min,
+                max: *max,
+                lazy: *lazy,
+            },
+            other => other.clone(),
+        })
+    }
+
+    /// Say whether a name holds a pattern, once resolved, for the type
+    /// checks of the resolver.
+    ///
+    /// # Arguments
+    ///
+    /// * `r` - The resolver
+    ///
+    /// # Returns
+    ///
+    /// True if some name in the pattern holds a pattern.
+    pub fn uses_pattern_names(&self, r: &Resolver) -> bool {
+        match self {
+            Pattern::Name(name) if name.slot != usize::MAX => {
+                r.slot(name.slot).ty == NameType::Pattern
+            }
+            Pattern::Concat(parts) | Pattern::Alt(parts) => {
+                parts.iter().any(|p| p.uses_pattern_names(r))
+            }
+            Pattern::Group(sub) | Pattern::Repeat { sub, .. } => {
+                sub.uses_pattern_names(r)
+            }
+            _ => false,
         }
     }
 }
@@ -286,6 +354,8 @@ impl fmt::Display for Pattern {
                 write!(f, "[{}]", atoms.join(" "))
             }
             Pattern::Any => write!(f, "."),
+            Pattern::End => write!(f, "$"),
+            Pattern::Name(name) => write!(f, "{}", name),
             Pattern::Concat(parts) if parts.is_empty() => write!(f, "[]"),
             Pattern::Concat(parts) => {
                 let parts: Vec<String> =
@@ -397,36 +467,5 @@ mod tests {
             "[02] ( [6f 6b] | [e0:f0] ) .{2} .*? [30-39]{1,3} [03]{2,}"
         );
         assert_eq!(Pattern::empty().to_string(), "[]");
-    }
-
-    #[test]
-    fn test_waits_for_cut_short() {
-        let any_star = repeat(Pattern::Any, 0, None, false);
-        assert!(any_star.waits_for_cut_short());
-        // Anything after it doesn't help
-        assert!(
-            Pattern::concat(vec![any_star.clone(), Pattern::bytes(b"x")])
-                .waits_for_cut_short()
-        );
-        // Lazy, bounded or stoppable repetitions are fine
-        assert!(!repeat(Pattern::Any, 0, None, true).waits_for_cut_short());
-        assert!(!repeat(Pattern::Any, 0, Some(9), false).waits_for_cut_short());
-        let digits =
-            Pattern::Literal(vec![ByteAtom::Range { lo: 0x30, hi: 0x39 }]);
-        assert!(!repeat(digits, 1, None, false).waits_for_cut_short());
-        // Masks and alternatives that cover every byte
-        let all = Pattern::Literal(vec![ByteAtom::Mask { value: 0, mask: 0 }]);
-        assert!(repeat(all, 1, None, false).waits_for_cut_short());
-        let range = |lo, hi| Pattern::Literal(vec![ByteAtom::Range { lo, hi }]);
-        let halves = Pattern::Group(Box::new(Pattern::Alt(vec![
-            range(0, 0x7f),
-            range(0x80, 0xff),
-        ])));
-        assert!(repeat(halves, 2, None, false).waits_for_cut_short());
-        let gap = Pattern::Alt(vec![range(0, 0x7f), range(0x81, 0xff)]);
-        assert!(!repeat(gap, 0, None, false).waits_for_cut_short());
-        // A repetition of nothing never consumes anything
-        let nothing = repeat(Pattern::empty(), 0, None, false);
-        assert!(!nothing.waits_for_cut_short());
     }
 }

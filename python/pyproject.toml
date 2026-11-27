@@ -1,0 +1,20 @@
+# The expectb Python package: the extension module built from this crate,
+# expectb.expectb_native, with expectb/__init__.py around it. Build a wheel
+# with "maturin build --release"; it uses Python's stable ABI, so one wheel
+# serves every Python from 3.10 on.
+
+[build-system]
+requires = ["maturin>=1.0,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "expectb"
+version = "0.1.0"
+description = "Run expectb scripts, which hold byte-level conversations over sockets, serial lines and other I/O"
+requires-python = ">=3.10"
+license = "MIT OR Apache-2.0"
+authors = [{ name = "David VomLehn" }]
+
+[tool.maturin]
+module-name = "expectb.expectb_native"
+python-source = "."
