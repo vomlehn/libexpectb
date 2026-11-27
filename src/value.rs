@@ -8,6 +8,7 @@
 use crate::pattern::Pattern;
 use crate::{Expectb, ExpectbExecutorError};
 use std::fmt;
+use std::rc::Rc;
 
 /// A value a name can hold.
 #[derive(Clone, Debug, PartialEq)]
@@ -24,8 +25,9 @@ pub enum Value {
     Number(f64),
     /// No value, as config gives for a setting with no limit
     NoneValue,
-    /// A pattern, bound with `pattern`
-    Pattern(Pattern),
+    /// A pattern, bound with `pattern`, shared so that binding it again
+    /// copies nothing
+    Pattern(Rc<Pattern>),
 }
 
 impl Value {
@@ -119,7 +121,8 @@ impl Value {
     }
 }
 
-/// Write bytes as a hex string, as `[61 62]`, or `[]` when empty.
+/// Write bytes as a hex string, as `hex [61 62]`, or `hex []` when empty,
+/// as a script writes them.
 ///
 /// # Arguments
 ///
@@ -130,7 +133,7 @@ impl Value {
 ///
 /// Returns an error if the writing fails.
 pub(crate) fn fmt_hex(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
-    write!(f, "[")?;
+    write!(f, "hex [")?;
     for (i, byte) in bytes.iter().enumerate() {
         if i > 0 {
             write!(f, " ")?;
@@ -317,6 +320,176 @@ impl ValueExpr {
         }
     }
 
+    /// Compare with another value, as == does, without copying either:
+    /// a value of several pieces is bytes, the pieces joined, and must be
+    /// all bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `other`   - The other value
+    /// * `expectb` - The running script
+    ///
+    /// # Returns
+    ///
+    /// Whether they are equal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming a piece that isn't bytes, in a value of
+    /// several pieces.
+    pub(crate) fn equals_expr(
+        &self,
+        other: &ValueExpr,
+        expectb: &Expectb,
+    ) -> Result<bool, ExpectbExecutorError> {
+        if let Some(equal) = self.single_equals(other, expectb) {
+            return Ok(equal);
+        }
+        let left = self.bytes_view(expectb)?;
+        let right = other.bytes_view(expectb)?;
+        Ok(left
+            && right
+            && concat_equal(self.slices(expectb), other.slices(expectb)))
+    }
+
+    /// Check that the value can be taken as bytes, as a value of several
+    /// pieces must be.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    ///
+    /// # Returns
+    ///
+    /// True if it is bytes; false for a single piece of another kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming a piece that isn't bytes, in a value of
+    /// several pieces.
+    fn bytes_view(
+        &self,
+        expectb: &Expectb,
+    ) -> Result<bool, ExpectbExecutorError> {
+        if let [piece] = self.pieces.as_slice() {
+            return Ok(piece_bytes(piece, expectb).is_some());
+        }
+        self.check_bytes(expectb)?;
+        Ok(true)
+    }
+
+    /// Check that every piece is bytes, as joining them needs.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the first piece that isn't bytes.
+    pub(crate) fn check_bytes(
+        &self,
+        expectb: &Expectb,
+    ) -> Result<(), ExpectbExecutorError> {
+        for piece in &self.pieces {
+            if piece_bytes(piece, expectb).is_none() {
+                return Err(ExpectbExecutorError::NotBytes(
+                    piece_name(piece),
+                    piece_value(piece, expectb)
+                        .clone_value()
+                        .kind_word()
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Give the bytes of each piece, an empty slice for one that isn't
+    /// bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    ///
+    /// # Returns
+    ///
+    /// The slices, in order.
+    pub(crate) fn slices<'a>(
+        &'a self,
+        expectb: &'a Expectb,
+    ) -> impl Iterator<Item = &'a [u8]> + 'a {
+        self.pieces
+            .iter()
+            .map(move |piece| piece_bytes(piece, expectb).unwrap_or(&[]))
+    }
+
+    /// Write the value as print shows it, without joining it: a single
+    /// piece as its value, several pieces as the hex of their bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    /// * `out`     - Where to write
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing fails. The pieces must have been
+    /// checked first.
+    fn write_shown(
+        &self,
+        expectb: &Expectb,
+        out: &mut dyn std::io::Write,
+    ) -> std::io::Result<()> {
+        if let [piece] = self.pieces.as_slice() {
+            return match piece_value(piece, expectb) {
+                PieceValue::Literal(b) => write_hex(out, std::iter::once(b)),
+                PieceValue::Borrowed(v) => write!(out, "{}", v),
+                PieceValue::Owned(v) => write!(out, "{}", v),
+            };
+        }
+        write_hex(out, self.slices(expectb))
+    }
+
+    /// Write the value's bytes as they are, as text() does, without
+    /// joining it: a single piece of a kind other than bytes as its word,
+    /// a space, then its bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    /// * `out`     - Where to write
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing fails. The pieces must have been
+    /// checked first.
+    fn write_text(
+        &self,
+        expectb: &Expectb,
+        out: &mut dyn std::io::Write,
+    ) -> std::io::Result<()> {
+        if let [piece] = self.pieces.as_slice() {
+            let value = match piece_value(piece, expectb) {
+                PieceValue::Literal(b) => return out.write_all(b),
+                PieceValue::Borrowed(v) => v,
+                PieceValue::Owned(v) => return write!(out, "{}", v),
+            };
+            return match value {
+                Value::Bytes(b) => out.write_all(b),
+                Value::NoMatch(b) | Value::Timeout(b) | Value::Eof(b) => {
+                    write!(out, "{} ", value.kind_word())?;
+                    out.write_all(b)
+                }
+                other => write!(out, "{}", other),
+            };
+        }
+        for slice in self.slices(expectb) {
+            out.write_all(slice)?;
+        }
+        Ok(())
+    }
+
     /// Say whether the value is a single piece, which comparing doesn't
     /// copy.
     ///
@@ -372,6 +545,7 @@ impl ValueExpr {
         expectb: &mut Expectb,
         slot: usize,
     ) -> Result<(), ExpectbExecutorError> {
+        let truncated = self.any_truncated(expectb);
         if let [piece] = self.pieces.as_slice() {
             // Bytes written in the script go straight in; a value with no
             // bytes is stored as it is, as copying it allocates nothing
@@ -403,9 +577,30 @@ impl ValueExpr {
                 let bytes = expectb.take_value_bytes(slot);
                 expectb.set_value(slot, kind.wrap(bytes));
             }
+            expectb.set_truncated(slot, truncated);
             return Ok(());
         }
-        expectb.store_joined(slot, |expectb, out| self.join_into(expectb, out))
+        expectb
+            .store_joined(slot, |expectb, out| self.join_into(expectb, out))?;
+        expectb.set_truncated(slot, truncated);
+        Ok(())
+    }
+
+    /// Say whether any name the value uses holds a value that lost its
+    /// oldest bytes, so that a value made from it is marked too.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    ///
+    /// # Returns
+    ///
+    /// True if one does.
+    fn any_truncated(&self, expectb: &Expectb) -> bool {
+        self.pieces.iter().any(|piece| match piece {
+            Piece::Name(name) => expectb.is_truncated(name.slot),
+            _ => false,
+        })
     }
 
     /// Join the value's pieces, which must all be bytes, onto a buffer.
@@ -573,6 +768,95 @@ impl PieceValue<'_> {
     }
 }
 
+/// Compare two sequences of slices as if each were joined.
+///
+/// # Arguments
+///
+/// * `a` - The first
+/// * `b` - The second
+///
+/// # Returns
+///
+/// True if their bytes are the same.
+fn concat_equal<'a>(
+    mut a: impl Iterator<Item = &'a [u8]>,
+    mut b: impl Iterator<Item = &'a [u8]>,
+) -> bool {
+    let (mut x, mut y): (&[u8], &[u8]) = (&[], &[]);
+    loop {
+        while x.is_empty() {
+            match a.next() {
+                Some(next) => x = next,
+                None => break,
+            }
+        }
+        while y.is_empty() {
+            match b.next() {
+                Some(next) => y = next,
+                None => break,
+            }
+        }
+        match (x.is_empty(), y.is_empty()) {
+            (true, true) => return true,
+            (true, false) | (false, true) => return false,
+            (false, false) => {}
+        }
+        let n = x.len().min(y.len());
+        if x[..n] != y[..n] {
+            return false;
+        }
+        x = &x[n..];
+        y = &y[n..];
+    }
+}
+
+/// Write slices of bytes as one hex string, as `hex [61 62]`.
+///
+/// # Arguments
+///
+/// * `out`    - Where to write
+/// * `slices` - The bytes
+///
+/// # Errors
+///
+/// Returns an error if writing fails.
+fn write_hex<'a>(
+    out: &mut dyn std::io::Write,
+    slices: impl Iterator<Item = &'a [u8]>,
+) -> std::io::Result<()> {
+    out.write_all(b"hex [")?;
+    let mut first = true;
+    for byte in slices.flatten() {
+        match first {
+            true => write!(out, "{:02x}", byte)?,
+            false => write!(out, " {:02x}", byte)?,
+        }
+        first = false;
+    }
+    out.write_all(b"]")
+}
+
+/// Give a piece's bytes, if it is bytes.
+///
+/// # Arguments
+///
+/// * `piece`   - The piece
+/// * `expectb` - The running script
+///
+/// # Returns
+///
+/// The bytes, or None for a piece of another kind.
+fn piece_bytes<'a>(piece: &'a Piece, expectb: &'a Expectb) -> Option<&'a [u8]> {
+    match piece {
+        Piece::Literal(b) => Some(b),
+        Piece::Name(name) => match name.get(expectb) {
+            Value::Bytes(b) => Some(b),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Give a piece's value.
 ///
 /// # Arguments
@@ -683,6 +967,58 @@ impl PrintExpr {
             }
         }
         names
+    }
+
+    /// Check that every value printed can be worked out, so that nothing
+    /// is printed if one can't.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming a piece that isn't bytes, in a value of
+    /// several pieces.
+    pub(crate) fn check(
+        &self,
+        expectb: &Expectb,
+    ) -> Result<(), ExpectbExecutorError> {
+        for piece in &self.pieces {
+            if let PrintPiece::Value(v) | PrintPiece::AsText(v) = piece {
+                if !v.is_single() {
+                    v.check_bytes(expectb)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Write what is printed, a piece at a time, so that nothing is
+    /// joined or copied.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    /// * `out`     - Where to write
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing fails. check() must have been called
+    /// first.
+    pub(crate) fn write_to(
+        &self,
+        expectb: &Expectb,
+        out: &mut dyn std::io::Write,
+    ) -> std::io::Result<()> {
+        for piece in &self.pieces {
+            match piece {
+                PrintPiece::Text(text) => out.write_all(text.as_bytes())?,
+                PrintPiece::Value(v) => v.write_shown(expectb, out)?,
+                PrintPiece::AsText(v) => v.write_text(expectb, out)?,
+            }
+        }
+        Ok(())
     }
 
     /// Work out the bytes to print.

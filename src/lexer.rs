@@ -42,6 +42,8 @@ pub enum Tok<'input> {
     Dash(&'input str),
     Dollar(&'input str),
     Dot(&'input str),
+    /// `^`, which anchors a pattern at the first unconsumed byte
+    Caret(&'input str),
     Else(&'input str),
     Env(&'input str),
     Eof(&'input str),
@@ -57,8 +59,10 @@ pub enum Tok<'input> {
     ExpectAfter(&'input str),
     ExpectBefore(&'input str),
     False(&'input str),
-    HexByte(&'input str),
-    HexStringStart(&'input str),
+    /// The digits of one byte in a byte string, and the base they are in
+    Digits(&'input str, u32),
+    /// hex, dec or bin, and the [ after it, that start a byte string
+    BytesStart(&'input str),
     Id(&'input str),
     If(&'input str),
     Integer(&'input str),
@@ -97,6 +101,7 @@ pub enum Tok<'input> {
     Try(&'input str),
     Unbounded(&'input str),
     Within(&'input str),
+    Max(&'input str),
     Control(&'input str),
     Memory(&'input str),
     Io(&'input str),
@@ -105,20 +110,32 @@ pub enum Tok<'input> {
 }
 
 impl<'input> Tok<'input> {
-    // Return the value of a HexByte token, which must have one or two hex
-    // digits. The location is used for reporting errors.
-    pub fn hex_byte_value(
+    /// Give the value of a Digits token, which must fit in a byte.
+    ///
+    /// # Arguments
+    ///
+    /// * `loc` - Where it is, for errors
+    ///
+    /// # Returns
+    ///
+    /// The byte.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidByte` if it doesn't fit in a byte.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the token isn't Digits.
+    pub fn byte_value(
         &self,
         loc: TokLoc<'input>,
     ) -> Result<u8, LexicalError<'input>> {
         match self {
-            Tok::HexByte(token) if token.len() <= 2 => {
-                u8::from_str_radix(token, 16)
-                    .map_err(|_| LexicalError::InvalidByte(token, loc))
-            }
-            Tok::HexByte(token) => Err(LexicalError::InvalidByte(token, loc)),
+            Tok::Digits(token, radix) => u8::from_str_radix(token, *radix)
+                .map_err(|_| LexicalError::InvalidByte(token, loc)),
             _ => {
-                panic!("internal error: hex_byte_value() called on {:?}", self)
+                panic!("internal error: byte_value() called on {:?}", self)
             }
         }
     }
@@ -286,6 +303,7 @@ impl<'input> fmt::Display for Tok<'input> {
             | Tok::True(token)
             | Tok::Unbounded(token)
             | Tok::Within(token)
+            | Tok::Max(token)
             | Tok::Control(token)
             | Tok::Memory(token)
             | Tok::Io(token)
@@ -294,6 +312,7 @@ impl<'input> fmt::Display for Tok<'input> {
             | Tok::Dash(token)
             | Tok::Dollar(token)
             | Tok::Dot(token)
+            | Tok::Caret(token)
             | Tok::Eprint(token)
             | Tok::Eprintln(token)
             | Tok::Equals(token)
@@ -304,8 +323,8 @@ impl<'input> fmt::Display for Tok<'input> {
             | Tok::Expect(token)
             | Tok::ExpectAfter(token)
             | Tok::ExpectBefore(token)
-            | Tok::HexByte(token)
-            | Tok::HexStringStart(token)
+            | Tok::Digits(token, _)
+            | Tok::BytesStart(token)
             | Tok::Id(token)
             | Tok::LBrace(token)
             | Tok::Loop(token)
@@ -353,7 +372,10 @@ pub enum LexicalError<'input> {
     InvalidInput(&'input str, TokLoc<'input>),
     #[error("Invalid keyword: {0}{1}")]
     InvalidKeyword(&'input str, TokLoc<'input>),
-    #[error("{1}Invalid byte \"{0}\", must be one or two hex digits")]
+    #[error(
+        "{1}Invalid byte \"{0}\", which must fit in a byte: up to ff in hex [...], \
+         255 in dec [...] or 11111111 in bin [...]"
+    )]
     InvalidByte(&'input str, TokLoc<'input>),
     #[error("{1}Invalid escape sequence in \"{0}\", must be \\r, \\n or \\\\")]
     InvalidEscape(&'input str, TokLoc<'input>),
@@ -498,8 +520,10 @@ impl<'input> Default for TokLoc<'input> {
 // * prev_char  The character read before the current one, used to track
 //              line and column numbers
 //
-// * in_hex     True between the [ and ] of a hex string, where the input is
-//              hex bytes and colons rather than keywords and numbers
+// * in_bytes   The base of the byte string being read, between the [ and ]
+//              of hex [...], dec [...] or bin [...], where the input is
+//              bytes, colons and dashes rather than keywords and numbers;
+//              None outside one
 //
 // * state:     The state of the lexical analyzer
 //
@@ -509,7 +533,7 @@ pub struct Lexer<'input> {
     chars: CharIndices<'input>,
     cur_char: Option<Option<char>>,
     prev_char: Option<char>,
-    in_hex: bool,
+    in_bytes: Option<u32>,
     cur_loc: TokLoc<'input>,
     start_loc: TokLoc<'input>,
 }
@@ -521,7 +545,7 @@ impl<'input> Lexer<'input> {
             chars: input.char_indices(),
             cur_char: Some(None),
             prev_char: None,
-            in_hex: false,
+            in_bytes: None,
             cur_loc: cur_loc.clone(),
             start_loc: cur_loc,
         }
@@ -904,6 +928,39 @@ impl<'input> Lexer<'input> {
         self.keyword_cont()
     }
 
+    /// Start a byte string, once its base, hex, dec or bin, has been read:
+    /// the [ must follow, perhaps after spaces.
+    ///
+    /// # Arguments
+    ///
+    /// * `radix` - The base: 16, 10 or 2
+    ///
+    /// # Returns
+    ///
+    /// The BytesStart token, or an error if no [ follows.
+    fn bytes_start(&mut self, radix: u32) -> LexerItem<'input> {
+        let (token, loc) = (self.token(), self.tok_loc());
+        while matches!(self.cur_char(), Some(' ') | Some('\t')) {
+            self.discard_char();
+        }
+        match self.cur_char() {
+            Some('[') => {
+                self.discard_char();
+                self.in_bytes = Some(radix);
+                LexerItem {
+                    res: Ok((Tok::BytesStart(token), loc)),
+                }
+            }
+            _ => LexerItem {
+                res: Err(LexicalError::Invalid(
+                    "hex, dec and bin start a byte string, and are followed \
+                     by [",
+                    loc,
+                )),
+            },
+        }
+    }
+
     // Parse a keyword. We are passed the first character of the keyword,
     // which is known to be a valid keyword character. The current character
     // may or may not be a valid keyword characters and could be EOF.
@@ -932,6 +989,15 @@ impl<'input> Lexer<'input> {
     }
 
     fn lookup_keyword(&mut self, cmd: &str) -> LexerItem<'input> {
+        let radix = match cmd {
+            "hex" => Some(16),
+            "dec" => Some(10),
+            "bin" => Some(2),
+            _ => None,
+        };
+        if let Some(radix) = radix {
+            return self.bytes_start(radix);
+        }
         let tok = match cmd {
             "expect_tty" => Tok::ExpectTty(self.token()),
             "expect_tty_secret" => Tok::ExpectTtySecret(self.token()),
@@ -951,6 +1017,7 @@ impl<'input> Lexer<'input> {
             "true" => Tok::True(self.token()),
             "unbounded" => Tok::Unbounded(self.token()),
             "within" => Tok::Within(self.token()),
+            "max" => Tok::Max(self.token()),
             "control" => Tok::Control(self.token()),
             "memory" => Tok::Memory(self.token()),
             "io" => Tok::Io(self.token()),
@@ -1012,26 +1079,45 @@ impl<'input> Lexer<'input> {
         }
     }
 
-    // Parse a sequence of hex digits inside a hex string. The first digit was
-    // just read by next_char(). The parser decides whether the value fits in
-    // a byte.
-    fn hex_byte(&mut self) -> LexerItem<'input> {
+    /// Read the digits of one byte inside a byte string. The first digit
+    /// was just read by next_char(). The parser decides whether the value
+    /// fits in a byte.
+    ///
+    /// # Arguments
+    ///
+    /// * `radix` - The base: 16, 10 or 2
+    ///
+    /// # Returns
+    ///
+    /// The Digits token.
+    fn byte_digits(&mut self, radix: u32) -> LexerItem<'input> {
         self.start();
 
         loop {
             match self.cur_char() {
-                Some(c) if c.is_ascii_hexdigit() => self.discard_char(),
+                Some(c) if c.is_digit(radix) => self.discard_char(),
                 _ => {
                     return LexerItem {
-                        res: Ok((Tok::HexByte(self.token()), self.tok_loc())),
+                        res: Ok((
+                            Tok::Digits(self.token(), radix),
+                            self.tok_loc(),
+                        )),
                     }
                 }
             }
         }
     }
 
-    // Get the next token inside a hex string, i.e. between [ and ]
-    fn next_hex(&mut self) -> Option<ParserItem<'input>> {
+    /// Get the next token inside a byte string, between its [ and ].
+    ///
+    /// # Arguments
+    ///
+    /// * `radix` - The base of its bytes: 16, 10 or 2
+    ///
+    /// # Returns
+    ///
+    /// The token, or None at the end of the input.
+    fn next_bytes(&mut self, radix: u32) -> Option<ParserItem<'input>> {
         loop {
             match self.next_char() {
                 None => return None, // EOF, the parser reports the missing ]
@@ -1049,14 +1135,14 @@ impl<'input> Lexer<'input> {
                     }));
                 }
                 Some(']') => {
-                    self.in_hex = false;
+                    self.in_bytes = None;
                     let (token, tok_loc) = self.single_char_token();
                     return Some(ParserItem::from(LexerItem {
                         res: Ok((Tok::RBracket(token), tok_loc)),
                     }));
                 }
-                Some(c) if c.is_ascii_hexdigit() => {
-                    return Some(ParserItem::from(self.hex_byte()))
+                Some(c) if c.is_digit(radix) => {
+                    return Some(ParserItem::from(self.byte_digits(radix)))
                 }
                 Some(_) => {
                     self.start();
@@ -1117,8 +1203,8 @@ impl<'input> Iterator for Lexer<'input> {
 
     //fn next(&mut self) -> Option<Self::Item> {
     fn next<'a>(&mut self) -> Option<Self::Item> {
-        if self.in_hex {
-            return self.next_hex();
+        if let Some(radix) = self.in_bytes {
+            return self.next_bytes(radix);
         }
 
         loop {
@@ -1202,6 +1288,12 @@ impl<'input> Iterator for Lexer<'input> {
                     let (token, tok_loc) = self.single_char_token();
                     return Some(ParserItem::from(LexerItem {
                         res: Ok((Tok::Comma(token), tok_loc)),
+                    }));
+                }
+                Some('^') => {
+                    let (token, tok_loc) = self.single_char_token();
+                    return Some(ParserItem::from(LexerItem {
+                        res: Ok((Tok::Caret(token), tok_loc)),
                     }));
                 }
                 // A $ followed by a letter or _ starts a name, and by { an
@@ -1297,10 +1389,13 @@ impl<'input> Iterator for Lexer<'input> {
                 Some(' ') | Some('\t') => self.skip_whitespace(),
                 Some('#') => self.comment(),
                 Some('[') => {
-                    self.in_hex = true;
-                    let (token, tok_loc) = self.single_char_token();
+                    let (_, tok_loc) = self.single_char_token();
                     return Some(ParserItem::from(LexerItem {
-                        res: Ok((Tok::HexStringStart(token), tok_loc)),
+                        res: Err(LexicalError::Invalid(
+                            "a byte string says its base: hex [...], dec \
+                             [...] or bin [...]",
+                            tok_loc,
+                        )),
                     }));
                 }
                 Some('a'..='z') | Some('A'..='Z') | Some('_') => {
@@ -1604,13 +1699,13 @@ mod test {
     fn test_lexer_all_tokens() {
         let input = "# This is a test of the lexer\n".to_owned()
             + "\t# This was indented with a tab\n"
-            + "send [0123 ff 1 0] [aa];\n"
-            + "expect [f0:f0 0f : 0f ];\n"
+            + "send hex [0123 ff 1 0] hex [aa];\n"
+            + "expect hex [f0:f0 0f : 0f ];\n"
             + "sleep 0.1;\n"
             + "loop {\n"
             + "    match {\n"
-            + "    try [a:f] { break; }\n"
-            + "    try [12:7f ab] {\n"
+            + "    try hex [a:f] { break; }\n"
+            + "    try hex [12:7f ab] {\n"
             + "        println \"string\";\n"
             + "        print \"one\" \" two\" \"\\n\";\n"
             + "        exit success;\n"
@@ -1634,13 +1729,13 @@ mod test {
 
     #[test]
     fn test_lexer_hex_string_brackets() {
-        let input = "send [];";
+        let input = "send hex [];";
         let lexer = Lexer::new(&input);
         let expected = [
             (Tok::Send("send"), 0, 1),
-            (Tok::HexStringStart("["), 5, 6),
-            (Tok::RBracket("]"), 6, 7),
-            (Tok::Semicolon(";"), 7, 8),
+            (Tok::BytesStart("hex"), 5, 6),
+            (Tok::RBracket("]"), 10, 11),
+            (Tok::Semicolon(";"), 11, 12),
         ];
         let mut i = 0;
         for actual in lexer {
@@ -1667,18 +1762,18 @@ mod test {
 
     #[test]
     fn test_lexer_hex_bytes() {
-        let input = "expect [f0:F0 a\n 0123];";
+        let input = "expect hex [f0:F0 a\n 0123];";
         let lexer = Lexer::new(&input);
         let expected = [
             (Tok::Expect("expect"), 0, 1, 1),
-            (Tok::HexStringStart("["), 7, 1, 8),
-            (Tok::HexByte("f0"), 8, 1, 9),
-            (Tok::Colon(":"), 10, 1, 11),
-            (Tok::HexByte("F0"), 11, 1, 12),
-            (Tok::HexByte("a"), 14, 1, 15),
-            (Tok::HexByte("0123"), 17, 2, 2),
-            (Tok::RBracket("]"), 21, 2, 6),
-            (Tok::Semicolon(";"), 22, 2, 7),
+            (Tok::BytesStart("hex"), 7, 1, 8),
+            (Tok::Digits("f0", 16), 12, 1, 13),
+            (Tok::Colon(":"), 14, 1, 15),
+            (Tok::Digits("F0", 16), 15, 1, 16),
+            (Tok::Digits("a", 16), 18, 1, 19),
+            (Tok::Digits("0123", 16), 21, 2, 2),
+            (Tok::RBracket("]"), 25, 2, 6),
+            (Tok::Semicolon(";"), 26, 2, 7),
         ];
         let mut i = 0;
         for actual in lexer {
@@ -1705,23 +1800,63 @@ mod test {
 
     #[test]
     fn test_lexer_hex_invalid() {
-        let input = "[zz:ff]";
+        let input = "hex [zz:ff]";
         let tokens: Vec<_> = Lexer::new(&input).collect();
         println!("tokens {:?}", tokens);
         assert_eq!(tokens.len(), 5);
-        assert!(matches!(tokens[0], Ok((_, Tok::HexStringStart("["), _))));
+        assert!(matches!(tokens[0], Ok((_, Tok::BytesStart("hex"), _))));
         assert!(matches!(
             tokens[1],
             Err(super::LexicalError::InvalidInput("zz", _))
         ));
         assert!(matches!(tokens[2], Ok((_, Tok::Colon(":"), _))));
-        assert!(matches!(tokens[3], Ok((_, Tok::HexByte("ff"), _))));
+        assert!(matches!(tokens[3], Ok((_, Tok::Digits("ff", 16), _))));
         assert!(matches!(tokens[4], Ok((_, Tok::RBracket("]"), _))));
     }
 
     #[test]
+    fn test_lexer_byte_bases() {
+        // Each base takes only its own digits, and a bare [ is an error
+        let tokens: Vec<_> = Lexer::new("dec [10 255] bin[0101 1]")
+            .map(|t| t.unwrap().1)
+            .collect();
+        assert_eq!(
+            tokens,
+            vec![
+                Tok::BytesStart("dec"),
+                Tok::Digits("10", 10),
+                Tok::Digits("255", 10),
+                Tok::RBracket("]"),
+                Tok::BytesStart("bin"),
+                Tok::Digits("0101", 2),
+                Tok::Digits("1", 2),
+                Tok::RBracket("]"),
+            ]
+        );
+        let tokens: Vec<_> = Lexer::new("dec [1a]").collect();
+        assert!(tokens.iter().any(|t| t.is_err()));
+        let tokens: Vec<_> = Lexer::new("bin [2]").collect();
+        assert!(tokens.iter().any(|t| t.is_err()));
+        let tokens: Vec<_> = Lexer::new("[01]").collect();
+        assert!(matches!(tokens[0], Err(super::LexicalError::Invalid(_, _))));
+        let tokens: Vec<_> = Lexer::new("hex 01").collect();
+        assert!(matches!(tokens[0], Err(super::LexicalError::Invalid(_, _))));
+        assert_eq!(
+            Tok::Digits("255", 10).byte_value(Default::default()),
+            Ok(255)
+        );
+        assert!(Tok::Digits("256", 10)
+            .byte_value(Default::default())
+            .is_err());
+        assert_eq!(
+            Tok::Digits("11111111", 2).byte_value(Default::default()),
+            Ok(255)
+        );
+    }
+
+    #[test]
     fn test_lexer_pattern_tokens() {
-        let input = "( | ) . * *? + +? ? ?? {2} {2,}? { [30-39] .5 +1";
+        let input = "( | ) . * *? + +? ? ?? {2} {2,}? { hex [30-39] .5 +1";
         let tokens: Vec<Tok> =
             Lexer::new(&input).map(|t| t.unwrap().1).collect();
         assert_eq!(
@@ -1740,10 +1875,10 @@ mod test {
                 Tok::Repeat("{2}"),
                 Tok::RepeatLazy("{2,}?"),
                 Tok::LBrace("{"),
-                Tok::HexStringStart("["),
-                Tok::HexByte("30"),
+                Tok::BytesStart("hex"),
+                Tok::Digits("30", 16),
                 Tok::Dash("-"),
-                Tok::HexByte("39"),
+                Tok::Digits("39", 16),
                 Tok::RBracket("]"),
                 Tok::Float(".5"),
                 Tok::Float("+1"),

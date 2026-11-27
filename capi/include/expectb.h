@@ -59,6 +59,13 @@ typedef struct eb_options {
 	 *  which a script whose commands or I/O object would allocate while
 	 *  it runs is refused; the run itself isn't checked */
 	int mem_alloc;
+	/** The most an expect or match keeps of what came, unless it gives
+	 *  its own max, or a negative number for no limit, as --match-max */
+	int64_t match_max;
+	/** The longest line expect_tty and expect_tty_secret take, unless
+	 *  they give their own max, or a negative number for no limit, as
+	 *  --expect-tty-max */
+	int64_t expect_tty_max;
 } eb_options;
 
 /** Memory may be allocated at any time. */

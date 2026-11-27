@@ -6,13 +6,278 @@
 use crate::functions::{ArgKind, CrcParams, Functions};
 use crate::value::{NameRef, NameType};
 
+/// The longest a value can be, in bytes, when the script is parsed: a
+/// number of bytes, plus a number of times each limit that is only known
+/// when the script is run, the default max of expect and match and the
+/// longest line expect_tty takes. Its operations give an upper bound, so
+/// the room made from it is never too little.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Size {
+    /// Bytes known when parsed
+    pub fixed: u64,
+    /// Times the default max of expect and match
+    pub per_match: u64,
+    /// Times the longest line expect_tty takes
+    pub per_tty: u64,
+}
+
+impl Size {
+    /// Make a size of a number of bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `n` - The bytes
+    ///
+    /// # Returns
+    ///
+    /// The size.
+    pub fn bytes(n: u64) -> Size {
+        Size {
+            fixed: n,
+            ..Size::default()
+        }
+    }
+
+    /// Give the size of the default max of expect and match.
+    ///
+    /// # Returns
+    ///
+    /// The size.
+    pub fn match_max() -> Size {
+        Size {
+            per_match: 1,
+            ..Size::default()
+        }
+    }
+
+    /// Give the size of the longest line expect_tty takes.
+    ///
+    /// # Returns
+    ///
+    /// The size.
+    pub fn tty_max() -> Size {
+        Size {
+            per_tty: 1,
+            ..Size::default()
+        }
+    }
+
+    /// Add two sizes, saturating rather than overflowing.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other size
+    ///
+    /// # Returns
+    ///
+    /// The sum.
+    pub fn plus(self, other: Size) -> Size {
+        Size {
+            fixed: self.fixed.saturating_add(other.fixed),
+            per_match: self.per_match.saturating_add(other.per_match),
+            per_tty: self.per_tty.saturating_add(other.per_tty),
+        }
+    }
+
+    /// Give a size at least as big as either of two.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other size
+    ///
+    /// # Returns
+    ///
+    /// The bigger of each part.
+    pub fn most(self, other: Size) -> Size {
+        Size {
+            fixed: self.fixed.max(other.fixed),
+            per_match: self.per_match.max(other.per_match),
+            per_tty: self.per_tty.max(other.per_tty),
+        }
+    }
+
+    /// Multiply a size, saturating rather than overflowing.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The multiplier
+    ///
+    /// # Returns
+    ///
+    /// The product.
+    pub fn times(self, k: u64) -> Size {
+        Size {
+            fixed: self.fixed.saturating_mul(k),
+            per_match: self.per_match.saturating_mul(k),
+            per_tty: self.per_tty.saturating_mul(k),
+        }
+    }
+
+    /// Give a size no bigger than a number of bytes, nor than this one.
+    ///
+    /// # Arguments
+    ///
+    /// * `n` - The bytes
+    ///
+    /// # Returns
+    ///
+    /// The size: this one if it is known when parsed and smaller, else n.
+    pub fn at_most(self, n: u64) -> Size {
+        match self.is_fixed() && self.fixed < n {
+            true => self,
+            false => Size::bytes(n),
+        }
+    }
+
+    /// Say whether the size is known when the script is parsed.
+    ///
+    /// # Returns
+    ///
+    /// True if it doesn't depend on a limit given when it runs.
+    pub fn is_fixed(&self) -> bool {
+        self.per_match == 0 && self.per_tty == 0
+    }
+
+    /// Work out the size, once the limits are known.
+    ///
+    /// # Arguments
+    ///
+    /// * `match_max` - The default max of expect and match, or None for
+    ///                 no limit
+    /// * `tty_max`   - The longest line expect_tty takes, or None for no
+    ///                 limit
+    ///
+    /// # Returns
+    ///
+    /// The bytes, saturating, or None if it uses a limit that is none.
+    pub fn eval(
+        &self,
+        match_max: Option<u64>,
+        tty_max: Option<u64>,
+    ) -> Option<u64> {
+        let part = |per: u64, limit: Option<u64>| match per {
+            0 => Some(0),
+            per => limit.map(|l| l.saturating_mul(per)),
+        };
+        Some(
+            self.fixed
+                .saturating_add(part(self.per_match, match_max)?)
+                .saturating_add(part(self.per_tty, tty_max)?),
+        )
+    }
+}
+
+/// Add two sizes that may have no limit.
+///
+/// # Arguments
+///
+/// * `a` - A size, or None for no limit
+/// * `b` - Another
+///
+/// # Returns
+///
+/// Their sum, or None if either has no limit.
+pub fn plus(a: Option<Size>, b: Option<Size>) -> Option<Size> {
+    Some(a?.plus(b?))
+}
+
+/// Give a size at least as big as either of two that may have no limit.
+///
+/// # Arguments
+///
+/// * `a` - A size, or None for no limit
+/// * `b` - Another
+///
+/// # Returns
+///
+/// The bigger, or None if either has no limit.
+pub fn most(a: Option<Size>, b: Option<Size>) -> Option<Size> {
+    Some(a?.most(b?))
+}
+
 /// What the resolver knows of a slot.
 #[derive(Clone, Copy, Debug)]
 pub struct SlotInfo {
     /// What it holds
     pub ty: NameType,
-    /// The longest value it can hold, in bytes, if that is known
-    pub max_len: Option<u64>,
+    /// The longest value it can hold, if that is known
+    pub max_len: Option<Size>,
+    /// The most instructions its value compiles into when a pattern uses
+    /// it, if that is known: one a byte for bytes
+    pub insts: Option<Size>,
+}
+
+/// The room the matcher and the program compiled while a script runs need,
+/// worked out by the resolver.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ProgramRoom {
+    /// The most instructions
+    pub insts: Size,
+    /// The most horns
+    pub horns: u64,
+}
+
+impl ProgramRoom {
+    /// Widen to take another program.
+    ///
+    /// # Arguments
+    ///
+    /// * `insts` - Its instructions
+    /// * `horns` - Its horns
+    fn widen(&mut self, insts: Size, horns: u64) {
+        self.insts = self.insts.most(insts);
+        self.horns = self.horns.max(horns);
+    }
+}
+
+/// What the resolver works out about the memory a script needs while it
+/// runs, so that it can all be allocated first, once the limits given
+/// when it runs are known.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RunRoom {
+    /// The program compiled while the script runs, for a pattern that
+    /// uses names or a command that expect_before or expect_after add to
+    pub program: ProgramRoom,
+    /// The most bytes an expect or match keeps of what came, for its
+    /// value or a capture
+    pub capture: Size,
+    /// The most bytes kept by a command whose match has no longest
+    /// length, which drops the oldest beyond its max, and so needs room
+    /// for twice that, to drop them a block at a time
+    pub truncating: Size,
+    /// The most bytes peek gives back to the input
+    pub peek: Size,
+    /// The longest result of a call
+    pub call_out: Size,
+    /// The longest value of several pieces given as each argument of a
+    /// call, by argument
+    pub call_args: Vec<Size>,
+    /// The line of the first command that keeps up to the default max of
+    /// expect and match, which must then be a number for room to be made
+    pub uses_match_max: Option<usize>,
+    /// The line of the first expect_tty or expect_tty_secret that takes
+    /// up to the default longest line, which must then be a number
+    pub uses_tty_max: Option<usize>,
+    /// What makes the script as a whole allocate while it runs, as
+    /// --mem-alloc=parsing-only reports it
+    pub notes: Vec<String>,
+}
+
+impl RunRoom {
+    /// Record a size, and the line of the first that uses each limit.
+    ///
+    /// # Arguments
+    ///
+    /// * `size` - The size
+    /// * `line` - Where it is
+    fn uses(&mut self, size: Size, line: usize) {
+        if size.per_match > 0 && self.uses_match_max.is_none() {
+            self.uses_match_max = Some(line);
+        }
+        if size.per_tty > 0 && self.uses_tty_max.is_none() {
+            self.uses_tty_max = Some(line);
+        }
+    }
 }
 
 /// A function as a call finds it: in the table, or declared by the script.
@@ -69,15 +334,32 @@ pub struct Resolver<'f> {
     warnings: Vec<String>,
     /// The most bytes a command joins in the scratch buffer, as a send of
     /// several pieces does
-    scratch_size: u64,
-    /// The number of calls of received() with no argument found, which
-    /// want what an expect or match took in
-    received_calls: usize,
+    scratch_size: Size,
     /// The control actions found: each one's I/O types, action and line
     controls: Vec<(Vec<String>, String, usize)>,
     /// How many clauses of expect, match, expect_before or expect_after
     /// enclose the current command, where expect continue may be used
     clauses: usize,
+    /// What the run needs, worked out so far
+    room: RunRoom,
+    /// The largest program of any expect or match
+    own_programs: ProgramRoom,
+    /// The largest program a command whose pattern uses names compiles
+    dynamic_programs: ProgramRoom,
+    /// The largest of what expect_before adds, if there is one
+    before: Option<ProgramRoom>,
+    /// The largest of what expect_after adds, if there is one
+    after: Option<ProgramRoom>,
+    /// What every expect and match would keep, if expect_before or
+    /// expect_after makes them keep what came: the most bytes, the most
+    /// that drops the oldest, or None if one has no limit
+    possible: Option<(Size, Size)>,
+    /// The line of an expect_before or expect_after whose clauses bind a
+    /// name to what came, or whose tries capture
+    extras_keep: Option<usize>,
+    /// The line of the first expect or match that would keep everything
+    /// that came, with max unbounded and no longest match
+    keeps_all: Option<usize>,
 }
 
 impl<'f> Resolver<'f> {
@@ -103,10 +385,255 @@ impl<'f> Resolver<'f> {
             overrides,
             warnings: Vec::new(),
             controls: Vec::new(),
-            received_calls: 0,
-            scratch_size: 0,
+            scratch_size: Size::default(),
             clauses: 0,
+            room: RunRoom::default(),
+            own_programs: ProgramRoom::default(),
+            dynamic_programs: ProgramRoom::default(),
+            before: None,
+            after: None,
+            possible: Some((Size::default(), Size::default())),
+            extras_keep: None,
+            keeps_all: None,
         }
+    }
+
+    /// Record the most instructions a pattern slot's value compiles into.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot`  - The slot
+    /// * `insts` - The instructions, or None if there is no limit
+    pub fn set_slot_insts(&mut self, slot: usize, insts: Option<Size>) {
+        self.slots[slot].insts = insts;
+    }
+
+    /// Set the longest value a slot can hold, once it is worked out after
+    /// the slot is bound.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot`    - The slot
+    /// * `max_len` - The longest, or None if there is no limit
+    pub fn set_slot_len(&mut self, slot: usize, max_len: Option<Size>) {
+        let info = &mut self.slots[slot];
+        info.max_len = max_len;
+        if info.ty == NameType::Value {
+            info.insts = max_len;
+        }
+    }
+
+    /// Widen what a slot can hold to take another value, as each break of
+    /// a loop gives the loop's.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot`    - The slot
+    /// * `max_len` - The longest the other value can be, or None
+    pub fn widen_slot(&mut self, slot: usize, max_len: Option<Size>) {
+        let wider = most(self.slots[slot].max_len, max_len);
+        self.set_slot_len(slot, wider);
+    }
+
+    /// Give the most instructions a name's value compiles into, once the
+    /// name is resolved.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name
+    ///
+    /// # Returns
+    ///
+    /// The instructions, or None if there is no limit or the name isn't
+    /// bound.
+    pub fn name_insts(&self, name: &NameRef) -> Option<Size> {
+        self.slots.get(name.slot).and_then(|s| s.insts)
+    }
+
+    /// Record the program of an expect or match.
+    ///
+    /// # Arguments
+    ///
+    /// * `insts`   - Its instructions, or the most it can have, or None
+    ///               if there is no limit
+    /// * `horns`   - Its horns
+    /// * `dynamic` - True if it is compiled each time the command runs
+    /// * `line`    - Its line
+    pub fn note_program(
+        &mut self,
+        insts: Option<Size>,
+        horns: u64,
+        dynamic: bool,
+        line: usize,
+    ) {
+        if let Some(insts) = insts {
+            self.room.uses(insts, line);
+            self.own_programs.widen(insts, horns);
+            if dynamic {
+                self.dynamic_programs.widen(insts, horns);
+            }
+        }
+    }
+
+    /// Record what an expect_before or expect_after adds.
+    ///
+    /// # Arguments
+    ///
+    /// * `after` - True for expect_after
+    /// * `insts` - The most instructions its tries compile into
+    /// * `horns` - Its tries
+    /// * `line`  - Its line
+    pub fn note_extra(
+        &mut self,
+        after: bool,
+        insts: Size,
+        horns: u64,
+        line: usize,
+    ) {
+        self.room.uses(insts, line);
+        let room = match after {
+            true => &mut self.after,
+            false => &mut self.before,
+        };
+        room.get_or_insert_with(ProgramRoom::default)
+            .widen(insts, horns);
+    }
+
+    /// Record how much of what came an expect or match keeps, if it
+    /// keeps it, and would keep, if expect_before or expect_after makes
+    /// it.
+    ///
+    /// # Arguments
+    ///
+    /// * `keep`       - The most it keeps, or None if there is no limit
+    /// * `truncating` - True if it drops the oldest beyond that
+    /// * `line`       - Its line
+    /// * `kept`       - True if it keeps what came for itself
+    pub fn note_capture(
+        &mut self,
+        keep: Option<Size>,
+        truncating: bool,
+        line: usize,
+        kept: bool,
+    ) {
+        let Some(keep) = keep else {
+            self.possible = None;
+            if self.keeps_all.is_none() {
+                self.keeps_all = Some(line);
+            }
+            return;
+        };
+        let trunc = match truncating {
+            true => keep,
+            false => Size::default(),
+        };
+        if let Some((most, most_trunc)) = &mut self.possible {
+            *most = most.most(keep);
+            *most_trunc = most_trunc.most(trunc);
+        }
+        if kept {
+            self.room.uses(keep, line);
+            self.room.capture = self.room.capture.most(keep);
+            self.room.truncating = self.room.truncating.most(trunc);
+        }
+    }
+
+    /// Record that an expect_before or expect_after keeps what came, so
+    /// that every expect and match it is added to does.
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - Its line
+    pub fn note_extras_keep(&mut self, line: usize) {
+        if self.extras_keep.is_none() {
+            self.extras_keep = Some(line);
+        }
+    }
+
+    /// Record how much a peek gives back to the input.
+    ///
+    /// # Arguments
+    ///
+    /// * `max_len` - The longest it matches
+    /// * `line`    - Its line
+    pub fn note_peek(&mut self, max_len: Size, line: usize) {
+        self.room.uses(max_len, line);
+        self.room.peek = self.room.peek.most(max_len);
+        self.room.capture = self.room.capture.most(max_len);
+    }
+
+    /// Record what a call needs.
+    ///
+    /// # Arguments
+    ///
+    /// * `out`  - The longest result, if known
+    /// * `args` - The longest of each argument that is joined
+    /// * `line` - Its line
+    pub fn note_call(&mut self, out: Option<Size>, args: &[Size], line: usize) {
+        if let Some(out) = out {
+            self.room.uses(out, line);
+            self.room.call_out = self.room.call_out.most(out);
+        }
+        let room = &mut self.room.call_args;
+        if room.len() < args.len() {
+            room.resize(args.len(), Size::default());
+        }
+        for (have, want) in room.iter_mut().zip(args) {
+            *have = have.most(*want);
+        }
+        for want in args {
+            self.room.uses(*want, line);
+        }
+    }
+
+    /// Record a size, for the limits it uses, as a name's or a join's.
+    ///
+    /// # Arguments
+    ///
+    /// * `size` - The size
+    /// * `line` - Where it is
+    pub fn note_size(&mut self, size: Size, line: usize) {
+        self.room.uses(size, line);
+    }
+
+    /// Give what the run needs, once the whole script is resolved.
+    ///
+    /// # Returns
+    ///
+    /// The room.
+    pub fn run_room(&self) -> RunRoom {
+        let mut room = self.room.clone();
+        room.program = self.dynamic_programs;
+        if let Some(line) = self.extras_keep {
+            match self.possible {
+                Some((most, trunc)) => {
+                    room.uses(most, line);
+                    room.capture = room.capture.most(most);
+                    room.truncating = room.truncating.most(trunc);
+                }
+                None => room.notes.push(format!(
+                    "the expect_before or expect_after at line {} keeps \
+                     what came for every expect and match, but the one at \
+                     line {} keeps it all, with max unbounded",
+                    line,
+                    self.keeps_all.unwrap_or(0)
+                )),
+            }
+        }
+        // A command with expect_before's and expect_after's tries added
+        // is compiled with them when it runs
+        if self.before.is_some() || self.after.is_some() {
+            let before = self.before.unwrap_or_default();
+            let after = self.after.unwrap_or_default();
+            room.program.widen(
+                before.insts.plus(self.own_programs.insts).plus(after.insts),
+                before
+                    .horns
+                    .saturating_add(self.own_programs.horns)
+                    .saturating_add(after.horns),
+            );
+        }
+        room
     }
 
     /// Start a block.
@@ -131,8 +658,12 @@ impl<'f> Resolver<'f> {
     /// # Returns
     ///
     /// The slot.
-    pub fn new_slot(&mut self, ty: NameType, max_len: Option<u64>) -> usize {
-        self.slots.push(SlotInfo { ty, max_len });
+    pub fn new_slot(&mut self, ty: NameType, max_len: Option<Size>) -> usize {
+        let insts = match ty {
+            NameType::Value => max_len,
+            NameType::Pattern => None,
+        };
+        self.slots.push(SlotInfo { ty, max_len, insts });
         self.slots.len() - 1
     }
 
@@ -209,7 +740,7 @@ impl<'f> Resolver<'f> {
         &mut self,
         name: &mut NameRef,
         ty: NameType,
-        max_len: Option<u64>,
+        max_len: Option<Size>,
     ) {
         let slot = self.new_slot(ty, max_len);
         self.bind(name, slot);
@@ -284,7 +815,7 @@ impl<'f> Resolver<'f> {
     /// # Returns
     ///
     /// The sizes, by slot.
-    pub fn slot_sizes(&self) -> Vec<Option<u64>> {
+    pub fn slot_sizes(&self) -> Vec<Option<Size>> {
         self.slots
             .iter()
             .map(|s| match s.ty {
@@ -390,10 +921,7 @@ impl<'f> Resolver<'f> {
         name: &str,
         line: usize,
         kinds: &[ArgKind],
-    ) -> Option<(FunctionRef, Option<u64>)> {
-        if name == "received" && kinds.is_empty() {
-            self.received_calls += 1;
-        }
+    ) -> Option<(FunctionRef, Option<Size>)> {
         let declared = self
             .crcs
             .iter()
@@ -405,14 +933,14 @@ impl<'f> Resolver<'f> {
                 vec![ArgKind::Value, ArgKind::Word],
                 2,
                 FunctionRef::Crc(params),
-                Some(params.bytes() as u64),
+                Some(Size::bytes(params.bytes() as u64)),
             ),
             None => match self.functions.get(name) {
                 Some(f) => (
                     f.args.clone(),
                     f.min_args,
                     FunctionRef::Table(name.to_string()),
-                    f.max_len.map(|n| n as u64),
+                    f.max_len.map(|n| Size::bytes(n as u64)),
                 ),
                 None => {
                     self.error(line, &format!("unknown function \"{}\"", name));
@@ -506,8 +1034,8 @@ impl<'f> Resolver<'f> {
     /// # Arguments
     ///
     /// * `bytes` - The most it joins
-    pub fn note_scratch(&mut self, bytes: u64) {
-        self.scratch_size = self.scratch_size.max(bytes);
+    pub fn note_scratch(&mut self, bytes: Size) {
+        self.scratch_size = self.scratch_size.most(bytes);
     }
 
     /// Give the most bytes any command joins in the scratch buffer.
@@ -515,18 +1043,8 @@ impl<'f> Resolver<'f> {
     /// # Returns
     ///
     /// The number.
-    pub fn scratch_size(&self) -> u64 {
+    pub fn scratch_size(&self) -> Size {
         self.scratch_size
-    }
-
-    /// Give the number of calls of received() with no argument found so
-    /// far, so that a match can tell whether its clauses have one.
-    ///
-    /// # Returns
-    ///
-    /// The number.
-    pub fn received_calls(&self) -> usize {
-        self.received_calls
     }
 
     /// Give the control actions found.

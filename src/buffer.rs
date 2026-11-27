@@ -83,8 +83,9 @@ impl Buffer {
 
     /// Put bytes back in front of the unused ones, so that they are looked
     /// at again: what a command that peeks matched. Bytes still in the
-    /// buffer before its head are reused; others, from earlier reads, make
-    /// it grow to hold them, as an unbounded capture grows.
+    /// buffer before its head are reused; others, from earlier reads, are
+    /// put in the room past a read that reserve() made, and only if there
+    /// isn't enough does the buffer grow, as an unbounded capture grows.
     ///
     /// # Arguments
     ///
@@ -96,13 +97,34 @@ impl Buffer {
         }
         let unused = self.tail - self.head;
         let needed = bytes.len() + unused;
-        let mut data = vec![0u8; needed.max(self.read_size)].into_boxed_slice();
-        data[..bytes.len()].copy_from_slice(bytes);
-        data[bytes.len()..needed]
-            .copy_from_slice(&self.data[self.head..self.tail]);
-        self.data = data;
+        if needed > self.data.len() {
+            let mut data =
+                vec![0u8; needed.max(self.read_size)].into_boxed_slice();
+            data[bytes.len()..needed]
+                .copy_from_slice(&self.data[self.head..self.tail]);
+            self.data = data;
+        } else {
+            self.data.copy_within(self.head..self.tail, bytes.len());
+        }
+        self.data[..bytes.len()].copy_from_slice(bytes);
         self.head = 0;
         self.tail = needed;
+    }
+
+    /// Make room past a read for bytes given back by unread(), so that
+    /// giving back this many, with a read's worth unused, allocates nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `extra` - The most bytes given back at once
+    pub fn reserve(&mut self, extra: usize) {
+        let want = self.read_size + extra;
+        if want > self.data.len() {
+            let mut data = vec![0u8; want].into_boxed_slice();
+            data[self.head..self.tail]
+                .copy_from_slice(&self.data[self.head..self.tail]);
+            self.data = data;
+        }
     }
 
     /// Give the unused bytes.

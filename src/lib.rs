@@ -5,6 +5,7 @@ use crate::cmd::{Cmd, Cmds};
 use crate::io::Io;
 use crate::matcher::{Matcher, Outcome};
 use crate::nfa::Program;
+use crate::resolve::Size;
 use nix::sys::time::TimeSpec;
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -103,10 +104,20 @@ pub struct Expectb {
     nocase: bool,
     /// The file the conversation is logged to, as expect(1)'s log_file
     /// does, and its path
-    log_file: Option<(File, String)>,
-    /// The longest line expect_tty and expect_tty_secret take, or None for no
-    /// limit
+    log_file: Option<(File, std::rc::Rc<str>)>,
+    /// The longest line expect_tty and expect_tty_secret take, as the
+    /// script was compiled with, or None for no limit
     expect_tty_max: Option<usize>,
+    /// Room for the program of a pattern that uses names, or of a command
+    /// that expect_before or expect_after add to, compiled as it runs
+    program: Program,
+    /// Room for each argument of a call that is joined
+    call_args: Vec<Value>,
+    /// Room for the result of a call
+    call_out: Vec<u8>,
+    /// What config gives for the settings that describe the run, worked
+    /// out once, before the run under MemAlloc::ParsingOnly
+    described: Option<Described>,
     /// The memory limit the script was parsed with, for config to give,
     /// or None for no limit
     max_match_memory: Option<u64>,
@@ -122,9 +133,80 @@ pub struct Expectb {
     /// The deadline the next command keeps, after expect continue with
     /// config continue_timer on
     carry_deadline: Option<Instant>,
-    /// The bytes the last expect or match took in, when it kept them, as
-    /// expect(1)'s $expect_out(buffer)
-    last_received: Vec<u8>,
+    /// For each slot, true if its value lost its oldest bytes to the most
+    /// an expect or match keeps
+    truncated: Vec<bool>,
+    /// The most an expect or match keeps of what came, unless it says
+    /// otherwise, as expect(1)'s match_max, or None for no limit
+    match_max: Option<usize>,
+    /// What the command capturing now keeps
+    capture_keep: Keep,
+    /// True once the command capturing now has a winner, whose match is
+    /// then all that is captured
+    capture_matched: bool,
+    /// True if what is captured lost bytes it should have had, the oldest,
+    /// to the window
+    capture_truncated: bool,
+    /// The bytes the command capturing now has dropped, the oldest, to
+    /// keep to its limit
+    capture_dropped: usize,
+}
+
+/// What config gives for the settings that describe the run: where the
+/// I/O object talks to, and who and where this is.
+#[derive(Clone, Debug, Default)]
+struct Described {
+    /// What the I/O object says
+    info: io::IoInfo,
+    /// This machine's host name, if it can be had
+    this_host: Option<String>,
+    /// The login name of the user running the script, if it can be had
+    this_user: Option<String>,
+}
+
+/// Writes to standard output and to the log file, if there is one,
+/// ignoring a failure to write the log, as log_user does.
+struct Tee<'a> {
+    /// Standard output
+    out: std::io::Stdout,
+    /// The log file, if there is one
+    log: Option<&'a mut File>,
+}
+
+impl std::io::Write for Tee<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let size = self.out.write(buf)?;
+        if let Some(log) = &mut self.log {
+            let _ = log.write_all(&buf[..size]);
+        }
+        Ok(size)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
+/// What an expect or match keeps of what came while it matches, worked
+/// out from its sizes and the limits once the script runs.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Keep {
+    /// The most bytes kept as they come, the newest, so that the match
+    /// and what came are among them, or None for all
+    pub window: Option<usize>,
+    /// The most bytes of a match stored, the newest, or None for all
+    pub matched: Option<usize>,
+    /// The most bytes of what came stored when nothing matched, the
+    /// newest, or None for all
+    pub came: Option<usize>,
+}
+
+/// A setting's value, borrowed.
+enum Setting<'a> {
+    /// A number, or None for no limit
+    Number(Option<f64>),
+    /// Text, or None if it isn't known
+    Text(Option<&'a [u8]>),
 }
 
 /// How to pace what is sent, as expect(1)'s send -s and send -h do. No
@@ -177,8 +259,12 @@ pub struct RunOptions {
     /// True to copy what is read to standard output as it arrives, as
     /// log_user 1, which the script may change
     pub log_user: bool,
-    /// The longest line expect_tty and expect_tty_secret take, or None
-    /// for no limit, as --expect-tty-max
+    /// The most an expect or match keeps of what came, for its value and
+    /// captures, unless it gives its own max, or None for no limit, as
+    /// --match-max and expect(1)'s match_max
+    pub match_max: Option<usize>,
+    /// The longest line expect_tty and expect_tty_secret take, unless they
+    /// give their own max, or None for no limit, as --expect-tty-max
     pub expect_tty_max: Option<usize>,
     /// When memory may be allocated, as --mem-alloc
     pub mem_alloc: alloc::MemAlloc,
@@ -190,9 +276,10 @@ pub struct RunOptions {
 }
 
 impl Default for RunOptions {
-    /// Give expectb's defaults: the I/O object's read size, no limit on
-    /// reads, a ten-second timeout, no trace, log_user on, no limit on a
-    /// line typed, and memory allocated at any time, checked.
+    /// Give expectb's defaults, which are expect(1)'s: the I/O object's
+    /// read size, no limit on reads, a ten-second timeout, no trace,
+    /// log_user on, 2000 bytes kept of what came, no limit on a line
+    /// typed, and memory allocated at any time, checked.
     fn default() -> RunOptions {
         RunOptions {
             read_size: None,
@@ -200,6 +287,7 @@ impl Default for RunOptions {
             timeout: Some(Duration::from_secs(10)),
             verbose: 0,
             log_user: true,
+            match_max: Some(DEFAULT_MATCH_MAX),
             expect_tty_max: None,
             mem_alloc: alloc::MemAlloc::Any,
             check_allocation: true,
@@ -258,6 +346,10 @@ impl BytesKind {
         }
     }
 }
+
+/// The most an expect or match keeps of what came, by default, as
+/// expect(1)'s match_max
+pub const DEFAULT_MATCH_MAX: usize = 2000;
 
 /// How a script's run ended, when no command failed.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -355,6 +447,7 @@ impl Expectb {
         );
         expectb.log_user = options.log_user;
         expectb.expect_tty_max = options.expect_tty_max;
+        expectb.match_max = options.match_max;
         expectb.max_match_memory = expectb.cmds.match_limit();
         expectb.checked = options.check_allocation;
         expectb.apply_mem_alloc(options.mem_alloc)?;
@@ -409,12 +502,21 @@ impl Expectb {
             nocase: false,
             log_file: None,
             expect_tty_max: None,
+            program: Program::default(),
+            call_args: Vec::new(),
+            call_out: Vec::new(),
+            described: None,
             max_match_memory: None,
             before: None,
             after: None,
             last_deadline: None,
             carry_deadline: None,
-            last_received: Vec::new(),
+            truncated: vec![false; slots],
+            match_max: Some(DEFAULT_MATCH_MAX),
+            capture_keep: Keep::default(),
+            capture_matched: false,
+            capture_truncated: false,
+            capture_dropped: 0,
             random: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(1, |d| d.as_nanos() as u64 | 1),
@@ -442,15 +544,31 @@ impl Expectb {
             if !self.io.runs_without_allocating() {
                 wrong.push(format!("the I/O object \"{}\"", self.io.io_type()));
             }
-            self.cmds.allocating(&mut wrong);
+            wrong.extend(
+                self.cmds
+                    .parsing_only_problems(self.match_max, self.expect_tty_max),
+            );
+            let room = self.cmds.run_room().clone();
             if !wrong.is_empty() {
                 return Err(ExpectbExecutorError::CantKeepParsingOnly(
                     wrong.join("; "),
                 ));
             }
             // Room for each name's longest value, and for joining and
-            // capturing the longest
-            let sizes = self.cmds.slot_sizes().to_vec();
+            // capturing the longest, now that the limits are known
+            let (match_max, tty_max) = (
+                self.match_max.map(|n| n as u64),
+                self.expect_tty_max.map(|n| n as u64),
+            );
+            let bytes = |size: Size| {
+                size.eval(match_max, tty_max).unwrap_or(0) as usize
+            };
+            let sizes: Vec<Option<usize>> = self
+                .cmds
+                .slot_sizes()
+                .iter()
+                .map(|size| size.map(bytes))
+                .collect();
             let largest = sizes.iter().flatten().copied().max().unwrap_or(0);
             for (slot, size) in sizes.iter().enumerate() {
                 if let Some(size) = size {
@@ -461,13 +579,31 @@ impl Expectb {
                         | Value::Eof(b) => b,
                         _ => &mut self.spare[slot],
                     };
-                    buffer.reserve(*size as usize);
+                    buffer.reserve(*size);
                 }
             }
-            self.capture.reserve(largest as usize);
+            // What a command keeps comes into a window that also holds a
+            // read past a match, and drops the oldest bytes a block at a
+            // time, so it needs room for twice that
+            let window = bytes(room.capture) + self.buffer.size();
+            self.capture.reserve(2 * window.max(largest));
+            // A line typed is read into the scratch buffer, a byte past
+            // the longest it may be before it is refused
+            let tty = self.expect_tty_max.map_or(0, |n| n + 1);
             self.scratch
-                .reserve(largest.max(self.cmds.scratch_size()) as usize);
-            self.last_received.reserve(largest as usize);
+                .reserve(largest.max(bytes(self.cmds.scratch_size())).max(tty));
+            let (insts, horns) =
+                (bytes(room.program.insts), room.program.horns as usize);
+            self.program.reserve(insts, horns);
+            self.matcher.reserve(insts, horns);
+            self.buffer.reserve(bytes(room.peek));
+            self.call_out.reserve(bytes(room.call_out));
+            self.call_args = room
+                .call_args
+                .iter()
+                .map(|n| Value::Bytes(Vec::with_capacity(bytes(*n))))
+                .collect();
+            self.described = Some(self.describe());
             // Standard input and output's buffers are made the first time
             // they are used
             let _ = std::io::stdout().lock();
@@ -600,23 +736,108 @@ impl Expectb {
         };
     }
 
-    /// Record the bytes the last expect or match took in.
-    ///
-    /// # Arguments
-    ///
-    /// * `bytes` - The bytes
-    pub(crate) fn set_last_received(&mut self, bytes: &[u8]) {
-        self.last_received.clear();
-        self.last_received.extend_from_slice(bytes);
-    }
-
-    /// Give the bytes the last expect or match took in.
+    /// Give every slot's value, for compiling a pattern that uses names.
     ///
     /// # Returns
     ///
-    /// The bytes.
-    pub(crate) fn last_received(&self) -> &[u8] {
-        &self.last_received
+    /// The values, by slot.
+    pub(crate) fn values(&self) -> &[Value] {
+        &self.values
+    }
+
+    /// Take the room for a program compiled as the script runs, to
+    /// compile into; put_program() gives it back.
+    ///
+    /// # Returns
+    ///
+    /// The program.
+    pub(crate) fn take_program(&mut self) -> Program {
+        std::mem::take(&mut self.program)
+    }
+
+    /// Give back the room take_program() took.
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - The program
+    pub(crate) fn put_program(&mut self, program: Program) {
+        self.program = program;
+    }
+
+    /// Take the scratch buffer, emptied; put_scratch() gives it back.
+    ///
+    /// # Returns
+    ///
+    /// The buffer.
+    pub(crate) fn take_scratch(&mut self) -> Vec<u8> {
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.clear();
+        scratch
+    }
+
+    /// Give back the buffer take_scratch() took.
+    ///
+    /// # Arguments
+    ///
+    /// * `scratch` - The buffer
+    pub(crate) fn put_scratch(&mut self, scratch: Vec<u8>) {
+        self.scratch = scratch;
+    }
+
+    /// Take the room for the arguments of a call that are joined;
+    /// put_call_args() gives it back.
+    ///
+    /// # Returns
+    ///
+    /// The room, a value for each argument.
+    pub(crate) fn take_call_args(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.call_args)
+    }
+
+    /// Give back the room take_call_args() took.
+    ///
+    /// # Arguments
+    ///
+    /// * `args` - The room
+    pub(crate) fn put_call_args(&mut self, args: Vec<Value>) {
+        self.call_args = args;
+    }
+
+    /// Take the room for a call's result; put_call_out() gives it back.
+    ///
+    /// # Returns
+    ///
+    /// The buffer.
+    pub(crate) fn take_call_out(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.call_out)
+    }
+
+    /// Give back the buffer take_call_out() took.
+    ///
+    /// # Arguments
+    ///
+    /// * `out` - The buffer
+    pub(crate) fn put_call_out(&mut self, out: Vec<u8>) {
+        self.call_out = out;
+    }
+
+    /// Take the table of functions, so that a function can be called with
+    /// arguments borrowed from the script; put_functions() gives it back.
+    ///
+    /// # Returns
+    ///
+    /// The table.
+    pub(crate) fn take_functions(&mut self) -> Functions {
+        std::mem::take(&mut self.functions)
+    }
+
+    /// Give back the table take_functions() took.
+    ///
+    /// # Arguments
+    ///
+    /// * `functions` - The table
+    pub(crate) fn put_functions(&mut self, functions: Functions) {
+        self.functions = functions;
     }
 
     /// Give a name's value.
@@ -639,6 +860,7 @@ impl Expectb {
     /// * `slot`  - The name's slot
     /// * `value` - The value
     pub fn set_value(&mut self, slot: usize, value: Value) {
+        self.truncated[slot] = false;
         let old = std::mem::replace(&mut self.values[slot], value);
         // A buffer the new value doesn't need is kept for the next bytes
         if self.values[slot].received().is_none() {
@@ -685,6 +907,7 @@ impl Expectb {
         let mut buffer = self.slot_buffer(slot);
         buffer.extend_from_slice(bytes);
         self.values[slot] = kind.wrap(buffer);
+        self.truncated[slot] = false;
     }
 
     /// Store what the last expect or match captured in a slot.
@@ -694,9 +917,73 @@ impl Expectb {
     /// * `slot` - The slot
     /// * `kind` - The kind of value: bytes, if it matched
     pub(crate) fn store_capture(&mut self, slot: usize, kind: BytesKind) {
+        self.store_capture_at_most(slot, kind, None);
+    }
+
+    /// Store the newest of what the last expect or match captured in a
+    /// slot, up to what the command keeps for a match, or for what came
+    /// when nothing matched, marking it truncated if bytes were dropped.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - The slot
+    /// * `kind` - The kind of value: bytes, if it matched
+    /// * `most` - The most bytes to store besides, or None
+    pub(crate) fn store_capture_at_most(
+        &mut self,
+        slot: usize,
+        kind: BytesKind,
+        most: Option<usize>,
+    ) {
+        let keep = match kind {
+            BytesKind::Bytes => self.capture_keep.matched,
+            _ => self.capture_keep.came,
+        };
+        let most = match (keep, most) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let skip =
+            most.map_or(0, |most| self.capture.len().saturating_sub(most));
         let mut buffer = self.slot_buffer(slot);
-        buffer.extend_from_slice(&self.capture);
+        buffer.extend_from_slice(&self.capture[skip..]);
         self.values[slot] = kind.wrap(buffer);
+        self.truncated[slot] = self.capture_truncated || skip > 0;
+    }
+
+    /// Say whether a slot's value lost its oldest bytes to the most an
+    /// expect or match keeps.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - The slot
+    ///
+    /// # Returns
+    ///
+    /// True if it did.
+    pub(crate) fn is_truncated(&self, slot: usize) -> bool {
+        self.truncated[slot]
+    }
+
+    /// Mark a slot's value as truncated, or not, as a copy of a value
+    /// that was is.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot`      - The slot
+    /// * `truncated` - True if it is
+    pub(crate) fn set_truncated(&mut self, slot: usize, truncated: bool) {
+        self.truncated[slot] = truncated;
+    }
+
+    /// Give the most an expect or match keeps of what came, unless it
+    /// says otherwise.
+    ///
+    /// # Returns
+    ///
+    /// The number of bytes, or None for no limit.
+    pub fn match_max(&self) -> Option<usize> {
+        self.match_max
     }
 
     /// Store a value of several pieces in a slot, joining them in the
@@ -765,12 +1052,13 @@ impl Expectb {
         old.into_bytes().unwrap_or_default()
     }
 
-    /// Stop capturing, keeping what was captured, and give received()
-    /// it.
+    /// Stop capturing: what is captured is the winner's match, or, if
+    /// nothing matched, what came, the newest within the window.
     pub(crate) fn end_capture(&mut self) {
         self.capturing = false;
-        self.last_received.clear();
-        self.last_received.extend_from_slice(&self.capture);
+        if !self.capture_matched {
+            self.capture_truncated = self.capture_dropped > 0;
+        }
     }
 
     /// Give the table of functions, to call one.
@@ -805,18 +1093,36 @@ impl Expectb {
         &mut self,
         path: Option<&str>,
     ) -> Result<(), ExpectbExecutorError> {
+        self.open_log_file(path.map(std::rc::Rc::from))
+    }
+
+    /// Start or stop logging the conversation to a file, as config
+    /// log_file does, sharing the path rather than copying it. Opening
+    /// the file allocates nothing, for a path of the usual length.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The file, or None to stop logging
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file can't be opened.
+    pub(crate) fn open_log_file(
+        &mut self,
+        path: Option<std::rc::Rc<str>>,
+    ) -> Result<(), ExpectbExecutorError> {
         self.log_file = match path {
             None => None,
-            Some(path) => Some((
-                std::fs::OpenOptions::new()
+            Some(path) => {
+                let file = std::fs::OpenOptions::new()
                     .append(true)
                     .create(true)
-                    .open(path)
+                    .open(&*path)
                     .map_err(|e| {
                         ExpectbExecutorError::OpenFailed(path.to_string(), e)
-                    })?,
-                path.to_string(),
-            )),
+                    })?;
+                Some((file, path))
+            }
         };
         Ok(())
     }
@@ -841,35 +1147,127 @@ impl Expectb {
     /// The value, or None if there is no such setting.
     pub fn setting(&self, name: &str) -> Option<Value> {
         let number = |n: Option<f64>| n.map_or(Value::NoneValue, Value::Number);
-        let text = |t: Option<String>| {
-            t.map_or(Value::NoneValue, |t| Value::Bytes(t.into_bytes()))
+        let described;
+        let described = match &self.described {
+            Some(d) => d,
+            None => {
+                described = self.describe();
+                &described
+            }
         };
-        // Describing the I/O object copies its addresses, so it is only
-        // done for the settings that need it
-        let info = || self.io.describe();
+        Some(match self.setting_text(name, described)? {
+            Setting::Number(n) => number(n),
+            Setting::Text(t) => {
+                t.map_or(Value::NoneValue, |t| Value::Bytes(t.to_vec()))
+            }
+        })
+    }
+
+    /// Work out what config gives for the settings that describe the
+    /// run: what the I/O object says, and the host and user. Copying the
+    /// I/O object's addresses allocates, so it is done before the run
+    /// under MemAlloc::ParsingOnly, and only when asked otherwise.
+    ///
+    /// # Returns
+    ///
+    /// What they are.
+    fn describe(&self) -> Described {
+        Described {
+            info: self.io.describe(),
+            this_host: this_host(),
+            this_user: this_user(),
+        }
+    }
+
+    /// Give a setting, without copying it.
+    ///
+    /// # Arguments
+    ///
+    /// * `name`      - The setting
+    /// * `described` - The settings that describe the run
+    ///
+    /// # Returns
+    ///
+    /// The setting, or None if there is no such setting.
+    fn setting_text<'a>(
+        &'a self,
+        name: &str,
+        described: &'a Described,
+    ) -> Option<Setting<'a>> {
+        let text = |t: Option<&'a str>| Setting::Text(t.map(str::as_bytes));
+        let info = &described.info;
         Some(match name {
-            "timeout" => number(
+            "timeout" => Setting::Number(
                 self.timeout
                     .map(|t| t.tv_sec() as f64 + t.tv_nsec() as f64 / 1e9),
             ),
-            "max_retries" => number(self.max_retries.map(f64::from)),
-            "log_user" => Value::Number(self.log_user as u8 as f64),
-            "nocase" => Value::Number(self.nocase as u8 as f64),
-            "continue_timer" => Value::Number(self.keep_timer as u8 as f64),
-            "read_size" => Value::Number(self.buffer.size() as f64),
-            "max_match_memory" => {
-                number(self.max_match_memory.map(|n| n as f64))
+            "max_retries" => Setting::Number(self.max_retries.map(f64::from)),
+            "log_user" => Setting::Number(Some(self.log_user as u8 as f64)),
+            "nocase" => Setting::Number(Some(self.nocase as u8 as f64)),
+            "continue_timer" => {
+                Setting::Number(Some(self.keep_timer as u8 as f64))
             }
-            "expect_tty_max" => number(self.expect_tty_max.map(|n| n as f64)),
-            "log_file" => text(self.log_file.as_ref().map(|(_, p)| p.clone())),
-            "host" => text(info().peer_host.or_else(this_host)),
-            "user" => text(this_user()),
-            "peer_host" => text(info().peer_host),
-            "peer_port" => number(info().peer_port.map(f64::from)),
-            "local_host" => text(info().local_host),
-            "local_port" => number(info().local_port.map(f64::from)),
+            "read_size" => Setting::Number(Some(self.buffer.size() as f64)),
+            "max_match_memory" => {
+                Setting::Number(self.max_match_memory.map(|n| n as f64))
+            }
+            "expect_tty_max" => {
+                Setting::Number(self.expect_tty_max.map(|n| n as f64))
+            }
+            "match_max" => Setting::Number(self.match_max.map(|n| n as f64)),
+            "log_file" => text(self.log_file.as_ref().map(|(_, p)| &**p)),
+            "host" => text(
+                info.peer_host.as_deref().or(described.this_host.as_deref()),
+            ),
+            "user" => text(described.this_user.as_deref()),
+            "peer_host" => text(info.peer_host.as_deref()),
+            "peer_port" => Setting::Number(info.peer_port.map(f64::from)),
+            "local_host" => text(info.local_host.as_deref()),
+            "local_port" => Setting::Number(info.local_port.map(f64::from)),
             _ => return None,
         })
+    }
+
+    /// Store a setting's value in a slot, for `$x = config name;`, reusing
+    /// the slot's buffer for text, so that nothing is allocated if it has
+    /// room.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - The slot
+    /// * `name` - The setting
+    ///
+    /// # Returns
+    ///
+    /// False if there is no such setting.
+    pub(crate) fn store_setting(&mut self, slot: usize, name: &str) -> bool {
+        if self.described.is_none() {
+            self.described = Some(self.describe());
+        }
+        let described = self.described.take().unwrap_or_default();
+        let mut buffer = std::mem::take(&mut self.scratch);
+        buffer.clear();
+        // The value, or None for text, which is put in the buffer
+        let value = match self.setting_text(name, &described) {
+            None => None,
+            Some(Setting::Number(n)) => {
+                Some(Some(n.map_or(Value::NoneValue, Value::Number)))
+            }
+            Some(Setting::Text(None)) => Some(Some(Value::NoneValue)),
+            Some(Setting::Text(Some(text))) => {
+                buffer.extend_from_slice(text);
+                Some(None)
+            }
+        };
+        let found = value.is_some();
+        match value {
+            None => {}
+            Some(Some(value)) => self.set_value(slot, value),
+            Some(None) => self.store_bytes(slot, BytesKind::Bytes, &buffer),
+        }
+        self.scratch = buffer;
+        self.described = Some(described);
+        found
     }
 
     /// Send bytes to the I/O object: all at once, or slowly or like a
@@ -1070,6 +1468,34 @@ impl Expectb {
         Ok(())
     }
 
+    /// Write output the script prints to standard output, and to the log
+    /// file if there is one, a piece at a time, as a writer gives it.
+    ///
+    /// # Arguments
+    ///
+    /// * `write` - Writes the output, given the script and where to
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing to standard output fails.
+    pub(crate) fn print_stdout_with(
+        &mut self,
+        write: impl FnOnce(&Expectb, &mut dyn std::io::Write) -> std::io::Result<()>,
+    ) -> Result<(), ExpectbExecutorError> {
+        use std::io::Write;
+        let mut log = self.log_file.take();
+        let result = {
+            let mut out = Tee {
+                out: std::io::stdout(),
+                log: log.as_mut().map(|(file, _)| file),
+            };
+            write(self, &mut out).and_then(|_| out.flush())
+        };
+        self.log_file = log;
+        result?;
+        Ok(())
+    }
+
     /// Write bytes to the log file, if there is one. A failure to write is
     /// ignored, as it is for log_user: the log isn't the conversation.
     ///
@@ -1083,21 +1509,66 @@ impl Expectb {
         }
     }
 
-    /// Start capturing what the next command matches.
-    pub(crate) fn start_capture(&mut self) {
+    /// Start capturing what the next command takes in.
+    ///
+    /// # Arguments
+    ///
+    /// * `keep` - What it keeps
+    pub(crate) fn start_capture(&mut self, keep: Keep) {
         self.capture.clear();
         self.capturing = true;
+        self.capture_keep = keep;
+        self.capture_matched = false;
+        self.capture_truncated = false;
+        self.capture_dropped = 0;
     }
 
-    /// Stop capturing, and give what was captured: the winner's match, or
-    /// the bytes consumed if nothing matched.
+    /// Give the size of a read, for the window of what is captured, which
+    /// must also hold the bytes read after a match, until they are given
+    /// back.
     ///
     /// # Returns
     ///
-    /// The bytes.
-    pub(crate) fn take_capture(&mut self) -> Vec<u8> {
-        self.capturing = false;
-        std::mem::take(&mut self.capture)
+    /// The number of bytes.
+    pub(crate) fn window_slack(&self) -> usize {
+        self.buffer.size()
+    }
+
+    /// Work out a size the resolver gave in terms of the limits, now that
+    /// they are known.
+    ///
+    /// # Arguments
+    ///
+    /// * `size` - The size
+    ///
+    /// # Returns
+    ///
+    /// The number of bytes, or None if it uses a limit that is none.
+    pub(crate) fn size_bytes(&self, size: Size) -> Option<usize> {
+        size.eval(
+            self.match_max.map(|n| n as u64),
+            self.expect_tty_max.map(|n| n as u64),
+        )
+        .map(|n| n as usize)
+    }
+
+    /// Add a byte to what is captured, dropping the oldest a block at a
+    /// time once there are twice the limit, so that the buffer needs no
+    /// more room than that.
+    ///
+    /// # Arguments
+    ///
+    /// * `byte` - The byte
+    fn capture_byte(&mut self, byte: u8) {
+        if let Some(limit) = self.capture_keep.window {
+            if self.capture.len() >= 2 * limit.max(1) {
+                let extra = self.capture.len() - limit;
+                self.capture.copy_within(extra.., 0);
+                self.capture.truncate(limit);
+                self.capture_dropped += extra;
+            }
+        }
+        self.capture.push(byte);
     }
 
     /// Say whether the last command cut short was cut short by the end of
@@ -1234,6 +1705,7 @@ impl Expectb {
     ///
     /// * `prog`    - The command's program
     /// * `options` - How it matches
+    /// * `keep`    - What it keeps, for peek's own capture
     ///
     /// # Returns
     ///
@@ -1246,18 +1718,20 @@ impl Expectb {
         &mut self,
         prog: &Program,
         options: &cmd::MatchOptions,
+        keep: Keep,
     ) -> Result<Outcome, ExpectbExecutorError> {
         // peek needs the match's bytes to give them back
         let own_capture = options.peek && !self.capturing;
         if own_capture {
-            self.start_capture();
+            self.start_capture(keep);
         }
         let outcome = self.match_input(prog, options.within);
         if options.peek && matches!(&outcome, Ok(o) if o.winner.is_some()) {
             self.buffer.unread(&self.capture);
         }
         if own_capture {
-            self.take_capture();
+            // The buffer is kept for the next capture
+            self.capturing = false;
         }
         outcome
     }
@@ -1314,7 +1788,7 @@ impl Expectb {
                         if self.matcher.step(prog, matched) {
                             self.buffer.advance();
                             if self.capturing {
-                                self.capture.push(byte);
+                                self.capture_byte(byte);
                             }
                         }
                     }
@@ -1391,9 +1865,25 @@ impl Expectb {
                 .matcher
                 .match_len(horn)
                 .expect("internal error: the winner has no match");
+            let start = self
+                .matcher
+                .match_start(horn)
+                .expect("internal error: the winner has no start");
             self.buffer.rewind((self.matcher.consumed() - end) as usize);
             if self.capturing {
-                self.capture.truncate(end as usize);
+                // What is captured becomes the match itself, as
+                // expect(1)'s $expect_out(0,string); what was dropped was
+                // at the start
+                let dropped = self.capture_dropped as u64;
+                // Part of the match was dropped if it started before
+                // what is left
+                self.capture_truncated = start < dropped;
+                let end = end.saturating_sub(dropped) as usize;
+                let start = (start.saturating_sub(dropped) as usize).min(end);
+                self.capture.truncate(end);
+                self.capture.copy_within(start.., 0);
+                self.capture.truncate(end - start);
+                self.capture_matched = true;
             }
         }
         outcome
@@ -1440,7 +1930,7 @@ impl Expectb {
 pub(crate) fn hex_string(bytes: &[u8]) -> String {
     let bytes: Vec<String> =
         bytes.iter().map(|byte| format!("{:02x}", byte)).collect();
-    format!("[{}]", bytes.join(" "))
+    format!("hex [{}]", bytes.join(" "))
 }
 
 #[derive(Error, Debug)]
@@ -1746,10 +2236,10 @@ mod tests {
         let variables = [
             ("host", Value::Bytes(b"h1".to_vec())),
             ("$n", Value::Number(2.0)),
-            ("p", Value::Pattern(pattern)),
+            ("p", Value::Pattern(std::rc::Rc::new(pattern))),
         ];
         let script = "expect $p; send $host; \
-                      if $n == 2 { send [21]; } \
+                      if $n == 2 { send hex [21]; } \
                       $host = \"h2\"; send $host;";
         let compiled =
             compile_with_options(script, &options, &variables).unwrap();
@@ -1918,8 +2408,8 @@ mod tests {
 
         // Each command that would allocate is named, inside blocks too
         let compiled = crate::parse::compile(
-            "send \"a\";\n$x = call timestamp();\nloop { call timestamp(); \
-             break; }\n$y = \"b\" $x;",
+            "send \"a\";\n$x = expect max unbounded .*;\nloop { call received($x); \
+             break; }\n$t = call timestamp();",
         )
         .unwrap();
         let mut wrong = Vec::new();
@@ -1932,13 +2422,14 @@ mod tests {
         // are known, are stored in the name's own buffer; $y can't be, as
         // an unbounded capture has no longest length
         let compiled =
-            crate::parse::compile("$a = \"a\"; $b = $a $a [00];").unwrap();
+            crate::parse::compile("$a = \"a\"; $b = $a $a hex [00];").unwrap();
         let mut wrong = Vec::new();
         compiled.allocating(&mut wrong);
         assert!(wrong.is_empty(), "{:?}", wrong);
-        let compiled =
-            crate::parse::compile("$x = unbounded expect .*; $y = \"b\" $x;")
-                .unwrap();
+        let compiled = crate::parse::compile(
+            "$x = expect max unbounded .*; $y = \"b\" $x;",
+        )
+        .unwrap();
         let mut wrong = Vec::new();
         compiled.allocating(&mut wrong);
         assert_eq!(
@@ -1992,13 +2483,17 @@ mod tests {
 
     #[test]
     fn test_expect_mismatch() {
-        let expr = expect_expr(&[(0x48, 0xff), (0x69, 0xff)]);
+        // Anchored, so that it fails at once
+        let expr = Pattern::Concat(vec![
+            Pattern::Start,
+            expect_expr(&[(0x48, 0xff), (0x69, 0xff)]),
+        ]);
         let cmds = cmds(vec![Box::new(Expect::new(expr)), send(&[0xaa])]);
 
         let (result, output) = run(cmds, vec![Some(b"Hx")]);
         match result {
             Err(ExpectbExecutorError::ExpectMismatch(expected, received)) => {
-                assert_eq!(expected, "[48 69]");
+                assert_eq!(expected, "^ hex [48 69]");
                 assert_eq!(received, b"Hx".to_vec());
             }
             _ => panic!("Unexpected result {:?}", result),
@@ -2014,7 +2509,7 @@ mod tests {
         let (result, _) = run(cmds, vec![Some(b"H"), None]);
         match result {
             Err(ExpectbExecutorError::ExpectTimeout(expected, received)) => {
-                assert_eq!(expected, "[48 69]");
+                assert_eq!(expected, "hex [48 69]");
                 assert_eq!(received, b"H".to_vec());
             }
             _ => panic!("Unexpected result {:?}", result),
@@ -2033,6 +2528,8 @@ mod tests {
             ),
         ];
 
+        let otherwise =
+            otherwise.map(|cmds| crate::cmd::Clause::new(None, cmds));
         cmds(vec![Box::new(Match::new(tries, otherwise)), send(&[0xff])])
     }
 
@@ -2097,10 +2594,10 @@ mod tests {
 
         assert_eq!(
             cmds.to_string(),
-            "match { try [00] { send [a0]; } try [0a:0f] { send [b0]; } \
-            try [01 02] { send [c0]; } \
+            "match { try hex [00] { send hex [a0]; } try hex [0a:0f] { send hex [b0]; } \
+            try hex [01 02] { send hex [c0]; } \
             otherwise { println \"no \\\\ match\\r\\n\"; exit failure; } } \
-            send [ff]; loop { print \"x\"; break; } loop {}"
+            send hex [ff]; loop { print \"x\"; break; } loop {}"
         );
     }
 
@@ -2113,13 +2610,17 @@ mod tests {
 
     #[test]
     fn test_error_display() {
-        let expr = expect_expr(&[(0x48, 0xff), (0x69, 0xff)]);
+        // Anchored, so that it fails at once
+        let expr = Pattern::Concat(vec![
+            Pattern::Start,
+            expect_expr(&[(0x48, 0xff), (0x69, 0xff)]),
+        ]);
         let cmds = cmds(vec![Box::new(Expect::new(expr))]);
 
         let (result, _) = run(cmds, vec![Some(b"Hx")]);
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Expected [48 69] but received [48 78]"
+            "Expected ^ hex [48 69] but received hex [48 78]"
         );
     }
 

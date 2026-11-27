@@ -39,7 +39,7 @@ script = expectb.Script(text, max_match_memory=65536, variables=None,
                         overrides="allow")
 ok = script.run(io, args, read_size=None, timeout=10.0, max_retries=None,
                 log_user=True, verbose=False, interact=False,
-                mem_alloc="any")
+                mem_alloc="any", match_max=2000, expect_tty_max=None)
 .Ed
 .Ss Rust
 .Bd -literal
@@ -142,9 +142,19 @@ to the defaults; its fields are
 (negative for none),
 .Va log_user ,
 .Va verbose ,
-.Va interact
+.Va interact ,
+.Va mem_alloc ,
+.Va match_max
+(the most an
+.Ic expect
+or
+.Ic match
+keeps of what came, 2000 unless set, negative for no limit)
 and
-.Va mem_alloc .
+.Va expect_tty_max
+(the longest line
+.Ic expect_tty
+takes, negative for none, the default).
 .Pp
 .Fn eb_script_parse
 parses a script;
@@ -307,8 +317,14 @@ opens an I/O object, and
 .Fn Expectb::new
 makes them ready to run on it, with a
 .Vt libexpectb::RunOptions ,
-whose fields are the settings of expectb's command line options and
-whose
+whose fields are the settings of expectb's command line options, among
+them
+.Va match_max ,
+2000 by default as in
+.Xr expect 1 ,
+and
+.Va expect_tty_max ,
+and whose
 .Fn default
 gives expectb's defaults; then
 .Fn execute
@@ -329,7 +345,16 @@ With
 nothing may be allocated once the script starts running, as expectb's
 .Fl Fl mem-alloc Ns = Ns Cm parsing-only
 says: it fails, naming them, if the I/O object or any command can't run
-without allocating.
+without allocating, or if something relies on
+.Va match_max
+or
+.Va expect_tty_max
+when it is
+.Dv None .
+Room for each name's longest value is worked out when the script is
+parsed, in terms of those two limits, and made by
+.Fn Expectb::new
+once they are known.
 The run is then checked against the counts of
 .Vt libexpectb::alloc::Counting ,
 which a program installs as its global allocator:

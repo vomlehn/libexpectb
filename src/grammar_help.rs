@@ -1,6 +1,6 @@
 //! Helpers for the actions of the grammar, in parser.lalrpop.
 
-use crate::cmd::{Cmd, Cmds, ExpectExtra, Extra, Try};
+use crate::cmd::{Clause, Cmd, Cmds, ExpectExtra, Extra, Try};
 use crate::lexer::{LexicalError, Tok, TokLoc};
 use crate::parsing_error::ParsingError;
 use crate::pattern::Pattern;
@@ -100,11 +100,12 @@ pub fn print_expr(pieces: Vec<PrintPiece>) -> PrintExpr {
 /// A clause of expect_before or expect_after.
 pub enum ExtraClause {
     /// A try: its capture, if any, its pattern and its commands
-    Try(Result<(Option<(NameRef, bool)>, Pattern, Cmds), ParsingError>),
-    /// What to do on a timeout
-    Timeout(Result<Cmds, ParsingError>),
-    /// What to do at the end of the input
-    Eof(Result<Cmds, ParsingError>),
+    Try(Result<(Option<NameRef>, Pattern, Cmds), ParsingError>),
+    /// What to do on a timeout, and the name its value is bound to
+    Timeout(Option<NameRef>, Result<Cmds, ParsingError>),
+    /// What to do at the end of the input, and the name its value is
+    /// bound to
+    Eof(Option<NameRef>, Result<Cmds, ParsingError>),
 }
 
 /// The type the grammar's commands are.
@@ -115,6 +116,7 @@ type CmdResult = Result<Box<dyn Cmd>, ParsingError>;
 ///
 /// # Arguments
 ///
+/// * `line`    - The line of the statement
 /// * `after`   - True for expect_after
 /// * `clauses` - The clauses, with where each is
 ///
@@ -126,6 +128,7 @@ type CmdResult = Result<Box<dyn Cmd>, ParsingError>;
 ///
 /// Returns an error if timeout or eof is given twice.
 pub fn extra_cmd<'input>(
+    line: usize,
     after: bool,
     clauses: Vec<(TokLoc<'input>, ExtraClause)>,
 ) -> Result<
@@ -149,21 +152,21 @@ pub fn extra_cmd<'input>(
                 }
                 Err(e) => return Ok(Err(e)),
             },
-            ExtraClause::Timeout(cmds) => {
+            ExtraClause::Timeout(name, cmds) => {
                 if timeout.is_some() {
                     return Err(twice());
                 }
                 match cmds {
-                    Ok(cmds) => timeout = Some(cmds),
+                    Ok(cmds) => timeout = Some(Clause::new(name, cmds)),
                     Err(e) => return Ok(Err(e)),
                 }
             }
-            ExtraClause::Eof(cmds) => {
+            ExtraClause::Eof(name, cmds) => {
                 if eof.is_some() {
                     return Err(twice());
                 }
                 match cmds {
-                    Ok(cmds) => eof = Some(cmds),
+                    Ok(cmds) => eof = Some(Clause::new(name, cmds)),
                     Err(e) => return Ok(Err(e)),
                 }
             }
@@ -172,5 +175,6 @@ pub fn extra_cmd<'input>(
     Ok(Ok(Box::new(ExpectExtra::new(
         after,
         Extra::new(tries, timeout, eof),
+        line,
     ))))
 }

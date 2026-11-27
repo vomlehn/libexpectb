@@ -84,7 +84,7 @@ int main(void)
 	check(strstr(eb_error(), "Parse error") != NULL, "parse error message");
 
 	/* A script that matches the input and sends a reply */
-	script = eb_script_parse("expect \"hello\" [0d 0a]; send \"ok\";", 0);
+	script = eb_script_parse("expect \"hello\" hex [0d 0a]; send \"ok\";", 0);
 	check(script != NULL, "good script parses");
 	check(eb_script_match_memory(script) > 0, "match memory");
 	eb_options_init(&options);
@@ -146,7 +146,7 @@ int main(void)
 
 	/* Under EB_MEM_ALLOC_PARSING_ONLY, a script that would allocate is
 	 * refused, naming the command, and one that wouldn't runs */
-	script = eb_script_parse("$x = call timestamp();", 0);
+	script = eb_script_parse("$x = expect max unbounded .*;", 0);
 	options.mem_alloc = EB_MEM_ALLOC_PARSING_ONLY;
 	check(eb_run(script, "file", args, 2, &options) == EB_ERROR &&
 	      strstr(eb_error(), "assignment to $x") != NULL,

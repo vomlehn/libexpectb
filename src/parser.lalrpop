@@ -13,7 +13,7 @@ use crate::parsing_error::ParsingError;
 use lalrpop_util::ParseError;
 use crate::cmd::{Assign, Break, Call, CallArg, CallExpr, Cmd, Cmds, Cond,
     Config, CrcDecl, Exit, ExitStatus, ExpectContinue, Expect, If, Loop,
-    MatchOptions, Control, ControlArg, Memory as MemoryCmd,
+    MatchOptions, MatchOpt, Limit, Clause, Control, ControlArg, Memory as MemoryCmd,
     PrintCmd, PrintTo, Send, Setting, Sleep, Source};
 use crate::functions::CrcParams;
 use crate::value::{NameRef, Piece, PrintExpr, PrintPiece, Value, ValueExpr};
@@ -206,14 +206,16 @@ ExpectContinueCmd: Result<Box<dyn Cmd>, ParsingError> = {
 
 // expect_before and expect_after: tries, and timeout and eof clauses
 ExpectExtraCmd: Result<Box<dyn Cmd>, ParsingError> = {
-    ExpectBefore LBrace <clauses:ExtraClause*> RBrace=>? extra_cmd(false, clauses),
-    ExpectAfter LBrace <clauses:ExtraClause*> RBrace=>? extra_cmd(true, clauses),
+    <loc:@L> ExpectBefore LBrace <clauses:ExtraClause*> RBrace=>?
+        extra_cmd(loc.lineno(), false, clauses),
+    <loc:@L> ExpectAfter LBrace <clauses:ExtraClause*> RBrace=>?
+        extra_cmd(loc.lineno(), true, clauses),
 }
 
 ExtraClause: (TokLoc<'input>, ExtraClause) = {
     <loc:@L> <t:TryClause>=>(loc, ExtraClause::Try(t)),
-    <loc:@L> Timeout <cmds:Block>=>(loc, ExtraClause::Timeout(cmds)),
-    <loc:@L> Eof <cmds:Block>=>(loc, ExtraClause::Eof(cmds)),
+    <loc:@L> Timeout <name:BoundName?> <cmds:Block>=>(loc, ExtraClause::Timeout(name, cmds)),
+    <loc:@L> Eof <name:BoundName?> <cmds:Block>=>(loc, ExtraClause::Eof(name, cmds)),
 }
 
 BreakCmd: Result<Box<dyn Cmd>, ParsingError> = {
@@ -254,18 +256,17 @@ AssignCmd: Result<Box<dyn Cmd>, ParsingError> = {
 // Where an assignment's value comes from
 Source: Result<Source, ParsingError> = {
     <value:ValueExpr> Semicolon=>Ok(Source::Value(value)),
-    <loc:@L> <unbounded:Unbounded?> Expect <options:MatchOpts> <pattern:ExpectExpr> Semicolon=>{
+    <loc:@L> Expect <options:MatchOpts> <pattern:ExpectExpr> Semicolon=>{
         let fits = budget.borrow_mut().admit("expect", loc.lineno(), &[&pattern]);
         let pattern = if fits { pattern } else { Pattern::empty() };
-        let options = MatchOptions { unbounded: unbounded.is_some(), line: loc.lineno(), ..options };
-        Ok(Source::Expect(Expect::new(pattern).with_options(options), unbounded.is_some()))
+        let options = MatchOptions { line: loc.lineno(), ..options };
+        Ok(Source::Expect(Expect::new(pattern).with_options(options)))
     },
-    <loc:@L> <unbounded:Unbounded?> Match <options:MatchOpts> LBrace <tries:TryClauses> <ends:MatchEnds> RBrace=>{
-        let options = MatchOptions { unbounded: unbounded.is_some(), line: loc.lineno(), ..options };
+    <loc:@L> Match <options:MatchOpts> LBrace <tries:TryClauses> <ends:MatchEnds> RBrace=>{
+        let options = MatchOptions { line: loc.lineno(), ..options };
         let (timeout, eof, otherwise) = ends?;
         Ok(Source::Match(match_cmd(budget, loc, tries?, otherwise)
-                             .with_ends(timeout, eof).with_options(options),
-                         unbounded.is_some()))
+                             .with_ends(timeout, eof).with_options(options)))
     },
     Loop <cmds:Block>=>Ok(Source::Loop(Loop::new(cmds?))),
     <call:CallExpr> Semicolon=>Ok(Source::Call(call)),
@@ -285,12 +286,12 @@ Source: Result<Source, ParsingError> = {
             }),
         }
     },
-    <u:Unbounded?> ExpectTty <prompt:Prompt> Semicolon=>
-        Ok(Source::Ask(false, u.is_some(), prompt)),
-    <u:Unbounded?> ExpectTtySecret <prompt:Prompt> Semicolon=>
-        Ok(Source::Ask(true, u.is_some(), prompt)),
+    ExpectTty <max:MaxOpt?> <prompt:Prompt> Semicolon=>
+        Ok(Source::Ask(false, max.unwrap_or_default(), prompt)),
+    ExpectTtySecret <max:MaxOpt?> <prompt:Prompt> Semicolon=>
+        Ok(Source::Ask(true, max.unwrap_or_default(), prompt)),
     Config <name:ConfigName> Semicolon=>Ok(Source::ConfigGet(name.to_string())),
-    PatternKw <pattern:ExpectExpr> Semicolon=>Ok(Source::Pattern(pattern)),
+    PatternKw <pattern:ExpectExpr> Semicolon=>Ok(Source::Pattern(std::rc::Rc::new(pattern))),
 }
 
 // call f(...);, whose result isn't kept
@@ -362,7 +363,7 @@ ValueExpr: ValueExpr = {
 }
 
 ValuePiece: Piece = {
-    HexStringStart <bytes:SendByte*> RBracket=>Piece::Literal(bytes),
+    BytesStart <bytes:SendByte*> RBracket=>Piece::Literal(bytes),
     <loc:@L> <text_string:TextString>=>? {
         let bytes = text_string.text_string_bytes(loc)
             .map_err(|error| ParseError::User { error })?;
@@ -460,52 +461,80 @@ CrcValue: u128 = {
 }
 
 ExpectCmd: Result<Box<dyn Cmd>, ParsingError> = {
-    <loc:@L> <unbounded:Unbounded?> Expect <options:MatchOpts> <pattern:ExpectExpr> Semicolon=>{
+    <loc:@L> Expect <options:MatchOpts> <pattern:ExpectExpr> Semicolon=>{
         let fits = budget.borrow_mut().admit("expect", loc.lineno(), &[&pattern]);
         // A script over its limit fails once parsed, so don't compile
         let pattern = if fits { pattern } else { Pattern::empty() };
-        let options = MatchOptions { unbounded: unbounded.is_some(), line: loc.lineno(), ..options };
+        let options = MatchOptions { line: loc.lineno(), ..options };
         Ok(Box::new(Expect::new(pattern).with_options(options)))
     }
 }
 
 // How an expect or match matches: within, its own timeout in seconds, as
-// expect(1)'s -timeout, and peek, leaving what matched, as -notransfer;
-// each at most once, in either order
+// expect(1)'s -timeout; peek, leaving what matched, as -notransfer; and
+// max, the most it keeps of what came, as expect(1)'s match_max; each at
+// most once, in any order
 MatchOpts: MatchOptions = {
     <opts:MatchOpt*>=>? {
         let mut options = MatchOptions::default();
-        for (within, loc) in opts {
-            match within {
-                Some(_) if options.within.is_some() => return Err(ParseError::User {
-                    error: LexicalError::Invalid("within is given twice", loc),
-                }),
-                Some(seconds) => options.within = Some(seconds),
-                None if options.peek => return Err(ParseError::User {
-                    error: LexicalError::Invalid("peek is given twice", loc),
-                }),
-                None => options.peek = true,
+        let mut max_given = false;
+        for (opt, loc) in opts {
+            let twice = |what| Err(ParseError::User {
+                error: LexicalError::Invalid(what, loc),
+            });
+            match opt {
+                MatchOpt::Within(_) if options.within.is_some() =>
+                    return twice("within is given twice"),
+                MatchOpt::Within(seconds) => options.within = Some(seconds),
+                MatchOpt::Peek if options.peek => return twice("peek is given twice"),
+                MatchOpt::Peek => options.peek = true,
+                MatchOpt::Max(_) if max_given => return twice("max is given twice"),
+                MatchOpt::Max(limit) => {
+                    max_given = true;
+                    options.max = limit;
+                }
             }
         }
         Ok(options)
     }
 }
 
-// One option: within and its seconds, or peek, with where it is
-MatchOpt: (Option<Duration>, TokLoc<'input>) = {
+// max and the most bytes, or unbounded
+MaxOpt: Limit = {
+    <loc:@L> Max <n:Float>=>? {
+        let n = match n { Tok::Float(n)=>n, _=>unreachable!() };
+        match n.parse::<u64>() {
+            Ok(n) if n > 0 => Ok(Limit::Bytes(n)),
+            _ => Err(ParseError::User {
+                error: LexicalError::Invalid(
+                    "max takes a positive whole number of bytes, or unbounded", loc),
+            }),
+        }
+    },
+    Max Unbounded=>Limit::Unbounded,
+}
+
+// One option, with where it is
+MatchOpt: (MatchOpt, TokLoc<'input>) = {
+    <loc:@L> <max:MaxOpt>=>(MatchOpt::Max(max), loc),
+    <loc:@L> <within:WithinOpt>=>(MatchOpt::Within(within), loc),
+    <loc:@L> Peek=>(MatchOpt::Peek, loc),
+}
+
+// within and its seconds
+WithinOpt: Duration = {
     <loc:@L> Within <seconds:Float>=>? {
         let seconds = match seconds { Tok::Float(s)=>s, _=>unreachable!() };
         match seconds.parse::<f64>().ok()
             .and_then(|s| Duration::try_from_secs_f64(s).ok())
             .filter(|d| !d.is_zero()) {
-            Some(duration)=>Ok((Some(duration), loc)),
+            Some(duration)=>Ok(duration),
             None=>Err(ParseError::User {
                 error: LexicalError::Invalid(
                     "within takes a positive number of seconds", loc),
             }),
         }
     },
-    <loc:@L> Peek=>(None, loc),
 }
 
 // A pattern: one or more alternatives separated by |. Only a pattern with
@@ -570,7 +599,7 @@ Quantifier: (u32, Option<u32>, bool) = {
 }
 
 Atom: Pattern = {
-    HexStringStart <atoms:ExpectByte*> RBracket=>Pattern::Literal(atoms),
+    BytesStart <atoms:ExpectByte*> RBracket=>Pattern::Literal(atoms),
 
     <loc:@L> <text_string:TextString>=>? {
         let bytes = text_string.text_string_bytes(loc)
@@ -581,6 +610,8 @@ Atom: Pattern = {
     Dot=>Pattern::Any,
 
     Dollar=>Pattern::End,
+
+    Caret=>Pattern::Start,
 
     <loc:@L> <name:Name>=>Pattern::Name(name_ref(name, loc)),
 
@@ -597,22 +628,22 @@ Atom: Pattern = {
 // A byte to match: hh, hh:mm, where input bytes are ANDed with the mask
 // before being compared, or lo-hi, a range of bytes
 ExpectByte: ByteAtom = {
-    <loc:@L> <byte:HexByte>=>? {
-        let byte = byte.hex_byte_value(loc)
+    <loc:@L> <byte:Digits>=>? {
+        let byte = byte.byte_value(loc)
             .map_err(|error| ParseError::User { error })?;
         Ok(ByteAtom::byte(byte))
     },
-    <loc:@L> <byte:HexByte> Colon <mask_loc:@L> <mask:HexByte>=>? {
-        let value = byte.hex_byte_value(loc)
+    <loc:@L> <byte:Digits> Colon <mask_loc:@L> <mask:Digits>=>? {
+        let value = byte.byte_value(loc)
             .map_err(|error| ParseError::User { error })?;
-        let mask = mask.hex_byte_value(mask_loc)
+        let mask = mask.byte_value(mask_loc)
             .map_err(|error| ParseError::User { error })?;
         Ok(ByteAtom::Mask { value, mask })
     },
-    <loc:@L> <lo:HexByte> Dash <hi_loc:@L> <hi:HexByte>=>? {
-        let lo = lo.hex_byte_value(loc)
+    <loc:@L> <lo:Digits> Dash <hi_loc:@L> <hi:Digits>=>? {
+        let lo = lo.byte_value(loc)
             .map_err(|error| ParseError::User { error })?;
-        let hi = hi.hex_byte_value(hi_loc)
+        let hi = hi.byte_value(hi_loc)
             .map_err(|error| ParseError::User { error })?;
         if lo > hi {
             return Err(ParseError::User {
@@ -633,8 +664,8 @@ LoopCmd: Result<Box<dyn Cmd>, ParsingError> = {
 }
 
 MatchCmd: Result<Box<dyn Cmd>, ParsingError> = {
-    <loc:@L> <unbounded:Unbounded?> Match <options:MatchOpts> LBrace <tries:TryClauses> <ends:MatchEnds> RBrace=>{
-        let options = MatchOptions { unbounded: unbounded.is_some(), line: loc.lineno(), ..options };
+    <loc:@L> Match <options:MatchOpts> LBrace <tries:TryClauses> <ends:MatchEnds> RBrace=>{
+        let options = MatchOptions { line: loc.lineno(), ..options };
         let (timeout, eof, otherwise) = ends?;
         Ok(Box::new(match_cmd(budget, loc, tries?, otherwise)
                         .with_ends(timeout, eof).with_options(options)))
@@ -644,10 +675,10 @@ MatchCmd: Result<Box<dyn Cmd>, ParsingError> = {
 // A match's clauses for when no try wins: timeout, eof and otherwise, as
 // expect(1)'s timeout, eof and default patterns, each at most once, in
 // any order
-MatchEnds: Result<(Option<Cmds>, Option<Cmds>, Option<Cmds>), ParsingError> = {
+MatchEnds: Result<(Option<Clause>, Option<Clause>, Option<Clause>), ParsingError> = {
     <ends:MatchEnd*>=>? {
         let (mut timeout, mut eof, mut otherwise) = (None, None, None);
-        for (loc, word, cmds) in ends {
+        for (loc, word, name, cmds) in ends {
             let cmds = match cmds {
                 Ok(cmds)=>cmds,
                 Err(e)=>return Ok(Err(e)),
@@ -660,21 +691,27 @@ MatchEnds: Result<(Option<Cmds>, Option<Cmds>, Option<Cmds>), ParsingError> = {
             if slot.is_some() {
                 return Err(ParseError::User { error: LexicalError::Invalid(twice, loc) });
             }
-            *slot = Some(cmds);
+            *slot = Some(Clause::new(name, cmds));
         }
         Ok(Ok((timeout, eof, otherwise)))
     }
 }
 
-// One of them, with where it is
-MatchEnd: (TokLoc<'input>, &'static str, Result<Cmds, ParsingError>) = {
-    <loc:@L> Timeout <cmds:Block>=>(loc, "timeout", cmds),
-    <loc:@L> Eof <cmds:Block>=>(loc, "eof", cmds),
-    <loc:@L> <cmds:OtherwiseClause>=>(loc, "otherwise", cmds),
+// One of them, with where it is and the name its value is bound to
+MatchEnd: (TokLoc<'input>, &'static str, Option<NameRef>, Result<Cmds, ParsingError>) = {
+    <loc:@L> Timeout <name:BoundName?> <cmds:Block>=>(loc, "timeout", name, cmds),
+    <loc:@L> Eof <name:BoundName?> <cmds:Block>=>(loc, "eof", name, cmds),
+    <loc:@L> Otherwise <name:BoundName?> <cmds:Block>=>(loc, "otherwise", name, cmds),
+}
+
+// The name a clause binds the command's value to: what came, with the
+// kind timeout, eof or nomatch
+BoundName: NameRef = {
+    <loc:@L> <name:Name>=>name_ref(name, loc),
 }
 
 // The pattern of each try and the commands to execute if it wins
-TryClauses: Result<Vec<(Option<(NameRef, bool)>, Pattern, Cmds)>, ParsingError> = {
+TryClauses: Result<Vec<(Option<NameRef>, Pattern, Cmds)>, ParsingError> = {
     <try_clauses:TryClause+>=>{
         let mut clauses = Vec::new();
 
@@ -686,22 +723,13 @@ TryClauses: Result<Vec<(Option<(NameRef, bool)>, Pattern, Cmds)>, ParsingError> 
     }
 }
 
-TryClause: Result<(Option<(NameRef, bool)>, Pattern, Cmds), ParsingError> = {
+TryClause: Result<(Option<NameRef>, Pattern, Cmds), ParsingError> = {
     Try <pattern:ExpectExpr> LBrace <cmds:Commands> RBrace=>{
         Ok((None, pattern, cmds?))
     },
-    Try <loc:@L> <name:Name> Equals <unbounded:Unbounded?> <pattern:ExpectExpr> LBrace <cmds:Commands> RBrace=>{
-        Ok((Some((name_ref(name, loc), unbounded.is_some())), pattern, cmds?))
+    Try <loc:@L> <name:Name> Equals <pattern:ExpectExpr> LBrace <cmds:Commands> RBrace=>{
+        Ok((Some(name_ref(name, loc)), pattern, cmds?))
     },
-}
-
-OtherwiseClause: Result<Cmds, ParsingError> = {
-    Otherwise LBrace <cmds:Commands> RBrace=>{
-        match cmds {
-            Err(e)=>Err(e),
-            Ok(cmds)=>Ok(cmds),
-        }
-    }
 }
 
 PrintCmd: Result<Box<dyn Cmd>, ParsingError> = {
@@ -734,7 +762,7 @@ PrintPiece: PrintPiece = {
             .expect("internal error: text strings are not UTF-8")))
     },
     <loc:@L> <name:Name>=>PrintPiece::Value(ValueExpr::new(vec![Piece::Name(name_ref(name, loc))])),
-    HexStringStart <bytes:SendByte*> RBracket=>
+    BytesStart <bytes:SendByte*> RBracket=>
         PrintPiece::Value(ValueExpr::new(vec![Piece::Literal(bytes)])),
     Text LParen <value:ValueExpr> RParen=>PrintPiece::AsText(value),
 }
@@ -781,7 +809,7 @@ ControlArgument: ControlArg = {
         _=>unreachable!(),
     },
     <w:Id>=>match w { Tok::Id(w)=>ControlArg::Word(w.to_string()), _=>unreachable!() },
-    HexStringStart <bytes:SendByte*> RBracket=>ControlArg::Bytes(bytes),
+    BytesStart <bytes:SendByte*> RBracket=>ControlArg::Bytes(bytes),
     <loc:@L> <text_string:TextString>=>? {
         text_string.text_string_bytes(loc)
             .map(ControlArg::Bytes)
@@ -790,8 +818,8 @@ ControlArgument: ControlArg = {
 }
 
 SendByte: u8 = {
-    <loc:@L> <byte:HexByte>=>? {
-        byte.hex_byte_value(loc).map_err(|error| ParseError::User { error })
+    <loc:@L> <byte:Digits>=>? {
+        byte.byte_value(loc).map_err(|error| ParseError::User { error })
     }
 }
 
@@ -840,7 +868,7 @@ ConfigCmd: Result<Box<dyn Cmd>, ParsingError> = {
             "log_file"=>match values.as_slice() {
                 [ConfigValue::NoneValue]=>Setting::LogFile(None),
                 [ConfigValue::Text(path)]=>Setting::LogFile(Some(
-                    String::from_utf8_lossy(path).to_string())),
+                    String::from_utf8_lossy(path).into())),
                 _=>return Err(invalid("a file name, or none")),
             },
             _=>return Err(ParseError::User {
@@ -910,6 +938,7 @@ extern {
         Dash=>Tok::Dash(_),
         Dollar=>Tok::Dollar(_),
         Dot=>Tok::Dot(_),
+        Caret=>Tok::Caret(_),
         Else=>Tok::Else(_),
         Env=>Tok::Env(_),
         Eof=>Tok::Eof(_),
@@ -926,8 +955,8 @@ extern {
         ExpectBefore=>Tok::ExpectBefore(_),
         False=>Tok::False(_),
         Integer=>Tok::Integer(_),
-        HexByte=>Tok::HexByte(_),
-        HexStringStart=>Tok::HexStringStart(_),
+        Digits=>Tok::Digits(_, _),
+        BytesStart=>Tok::BytesStart(_),
         Id=>Tok::Id(_),
         If=>Tok::If(_),
         LBrace=>Tok::LBrace(_),
@@ -965,6 +994,7 @@ extern {
         Try=>Tok::Try(_),
         Unbounded=>Tok::Unbounded(_),
         Within=>Tok::Within(_),
+        Max=>Tok::Max(_),
         Control=>Tok::Control(_),
         Memory=>Tok::Memory(_),
         Io=>Tok::Io(_),

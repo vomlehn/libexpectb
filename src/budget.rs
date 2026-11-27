@@ -6,7 +6,7 @@
 //! that needs too much is rejected without allocating what it asks for,
 //! and the error can still give the full amount the script needs.
 
-use crate::cmd::{Cmds, Match, Try};
+use crate::cmd::{Clause, Cmds, Match, Try};
 use crate::lexer::TokLoc;
 use crate::matcher::MatchSizing;
 use crate::nfa::Program;
@@ -32,8 +32,8 @@ use std::cell::RefCell;
 pub fn match_cmd(
     budget: &RefCell<Budget>,
     loc: TokLoc,
-    tries: Vec<(Option<(NameRef, bool)>, Pattern, Cmds)>,
-    otherwise: Option<Cmds>,
+    tries: Vec<(Option<NameRef>, Pattern, Cmds)>,
+    otherwise: Option<Clause>,
 ) -> Match {
     let horns: Vec<&Pattern> =
         tries.iter().map(|(_, pattern, _)| pattern).collect();

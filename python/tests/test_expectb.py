@@ -30,7 +30,7 @@ class TestExpectb(unittest.TestCase):
 
     def test_run(self):
         """A script matches the input and writes its reply."""
-        script = expectb.Script('expect "hello" [0d 0a]; send "ok";')
+        script = expectb.Script('expect "hello" hex [0d 0a]; send "ok";')
         self.assertGreater(script.match_memory, 0)
         self.assertTrue(
             script.run("file", [self.input, self.output], log_user=False))
@@ -68,7 +68,7 @@ class TestExpectb(unittest.TestCase):
     def test_mem_alloc(self):
         """Under parsing-only, a script that would allocate is refused."""
         with self.assertRaisesRegex(expectb.Error, "assignment to \\$x"):
-            expectb.Script('$x = call timestamp();').run(
+            expectb.Script('$x = expect max unbounded .*;').run(
                 "file", [self.input, self.output], mem_alloc="parsing-only")
         self.assertTrue(expectb.Script('send "ok";').run(
             "file", [self.input, self.output], log_user=False,
@@ -83,7 +83,7 @@ class TestExpectb(unittest.TestCase):
 
     def test_errors(self):
         """An I/O object that can't be opened raises expectb.Error."""
-        script = expectb.Script("send [00];")
+        script = expectb.Script("send hex [00];")
         with self.assertRaisesRegex(expectb.Error, "Unknown I/O type"):
             script.run("serial", [self.input])
         with self.assertRaisesRegex(expectb.Error, "timeout"):

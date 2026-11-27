@@ -161,21 +161,28 @@ impl Script {
     ///
     /// # Arguments
     ///
-    /// * `io`          - The I/O type and its attributes, as
-    ///                   "socket:inet,stream,tcp"
-    /// * `args`        - The I/O object's arguments, as ["127.0.0.1:9999"]
-    /// * `read_size`   - The size of a read, or None for the I/O object's
-    /// * `timeout`     - The seconds one expect or match waits, or None
-    /// * `max_retries` - The most reads one expect or match may issue, or
-    ///                   None
-    /// * `log_user`    - True to copy what is read to standard output
-    /// * `verbose`     - True to print each command on standard error
-    /// * `interact`    - True to connect the terminal to the I/O object
-    ///                   once the script has run to its end
-    /// * `mem_alloc`   - When memory may be allocated: "any", or
-    ///                   "parsing-only", under which a script whose
-    ///                   commands or I/O object would allocate while it runs
-    ///                   is refused; the run itself isn't checked
+    /// * `io`             - The I/O type and its attributes, as
+    ///                      "socket:inet,stream,tcp"
+    /// * `args`           - The I/O object's arguments, as
+    ///                      ["127.0.0.1:9999"]
+    /// * `read_size`      - The size of a read, or None for the I/O
+    ///                      object's default
+    /// * `timeout`        - The seconds one expect or match waits, or None
+    /// * `max_retries`    - The most reads one expect or match may issue,
+    ///                      or None
+    /// * `log_user`       - True to copy what is read to standard output
+    /// * `verbose`        - True to print each command on standard error
+    /// * `interact`       - True to connect the terminal to the I/O object
+    ///                      once the script has run to its end
+    /// * `mem_alloc`      - When memory may be allocated: "any", or
+    ///                      "parsing-only", under which a script whose
+    ///                      commands or I/O object would allocate while it
+    ///                      runs is refused; the run itself isn't checked
+    /// * `match_max`      - The most an expect or match keeps of what came,
+    ///                      unless it gives its own max, or None for no
+    ///                      limit
+    /// * `expect_tty_max` - The longest line expect_tty takes, unless it
+    ///                      gives its own max, or None for no limit
     ///
     /// # Returns
     ///
@@ -188,7 +195,9 @@ impl Script {
     #[pyo3(signature = (io, args, *, read_size = None, timeout = Some(10.0),
                         max_retries = None, log_user = true,
                         verbose = false, interact = false,
-                        mem_alloc = "any"))]
+                        mem_alloc = "any",
+                        match_max = Some(libexpectb::DEFAULT_MATCH_MAX),
+                        expect_tty_max = None))]
     #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
@@ -201,6 +210,8 @@ impl Script {
         verbose: bool,
         interact: bool,
         mem_alloc: &str,
+        match_max: Option<usize>,
+        expect_tty_max: Option<usize>,
     ) -> PyResult<bool> {
         let timeout = match timeout {
             None => None,
@@ -233,7 +244,8 @@ impl Script {
             timeout,
             verbose: verbose as u8,
             log_user,
-            expect_tty_max: None,
+            match_max,
+            expect_tty_max,
             mem_alloc,
             // Python doesn't use the counting allocator, so the run isn't
             // checked

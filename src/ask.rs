@@ -25,28 +25,27 @@ impl Drop for EchoOff {
 }
 
 /// Ask the person at the terminal for a line: print the prompt on
-/// /dev/tty and read a line from it.
+/// /dev/tty and read a line from it. Nothing is allocated if the buffer
+/// has room for the line.
 ///
 /// # Arguments
 ///
-/// * `prompt` - What to print first
+/// * `prompt` - Writes what to print first
 /// * `secret` - True to turn echo off while the line is typed, and print a
 ///              newline after it
 /// * `max`    - The longest line taken, or None for no limit
-///
-/// # Returns
-///
-/// The line, without its newline.
+/// * `line`   - Where the line goes, without its newline
 ///
 /// # Errors
 ///
-/// Returns an error if there is no terminal, the input ends first, or the
-/// line is longer than `max`.
+/// Returns an error if there is no terminal, the prompt can't be written,
+/// the input ends first, or the line is longer than `max`.
 pub fn expect_tty(
-    prompt: &[u8],
+    prompt: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
     secret: bool,
     max: Option<usize>,
-) -> Result<Vec<u8>, ExpectbExecutorError> {
+    line: &mut Vec<u8>,
+) -> Result<(), ExpectbExecutorError> {
     let mut tty = OpenOptions::new()
         .read(true)
         .write(true)
@@ -58,7 +57,7 @@ pub fn expect_tty(
                 e
             ))
         })?;
-    tty.write_all(prompt)?;
+    prompt(&mut tty)?;
     tty.flush()?;
 
     let _echo = if secret {
@@ -72,7 +71,7 @@ pub fn expect_tty(
         None
     };
 
-    let mut line = Vec::new();
+    line.clear();
     let mut byte = [0u8; 1];
     loop {
         match tty.read(&mut byte)? {
@@ -100,7 +99,7 @@ pub fn expect_tty(
     if secret {
         tty.write_all(b"\n")?;
     }
-    Ok(line)
+    Ok(())
 }
 
 /// Tell the person at the terminal something: write it to /dev/tty, so
@@ -109,20 +108,22 @@ pub fn expect_tty(
 ///
 /// # Arguments
 ///
-/// * `text` - What to write
+/// * `text` - Writes what to write
 ///
 /// # Errors
 ///
 /// Returns an error if the writing fails.
-pub fn send_tty(text: &[u8]) -> Result<(), ExpectbExecutorError> {
+pub fn send_tty(
+    text: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+) -> Result<(), ExpectbExecutorError> {
     match OpenOptions::new().write(true).open("/dev/tty") {
         Ok(mut tty) => {
-            tty.write_all(text)?;
+            text(&mut tty)?;
             tty.flush()?;
         }
         Err(_) => {
             let mut err = std::io::stderr();
-            err.write_all(text)?;
+            text(&mut err)?;
             err.flush()?;
         }
     }

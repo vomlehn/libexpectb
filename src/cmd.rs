@@ -2,16 +2,16 @@
 //! displayed in script syntax, resolved once the script is parsed, so
 //! that its names are bound to slots and its calls checked, and executed.
 
-use crate::functions::{crc_body, Arg, ArgKind, Context, CrcParams};
+use crate::functions::{crc_call, Arg, ArgKind, Context, CrcParams, MAX_ARGS};
 use crate::matcher::{MatchSizing, Outcome};
 use crate::nfa::Program;
 use crate::pattern::Pattern;
-use crate::resolve::{FunctionRef, Resolver};
+use crate::resolve::{self, FunctionRef, Resolver, RunRoom, Size};
 use crate::send::SendExpr;
 use crate::value::{
     NameRef, NameType, Piece, PrintExpr, PrintPiece, Value, ValueExpr,
 };
-use crate::{BytesKind, Expectb, ExpectbExecutorError};
+use crate::{BytesKind, Expectb, ExpectbExecutorError, Keep};
 use std::fmt;
 use std::io::{stderr, Write};
 use std::rc::Rc;
@@ -36,13 +36,16 @@ pub struct Cmds {
     places: Vec<(usize, String)>,
     /// The longest value each slot can hold, if known, set on the
     /// script's outermost block when its names are resolved
-    slot_sizes: Vec<Option<u64>>,
+    slot_sizes: Vec<Option<Size>>,
     /// The most bytes a command joins in the scratch buffer, set with
     /// slot_sizes
-    scratch_size: u64,
+    scratch_size: Size,
     /// The limit on the matcher's memory the script was compiled with,
     /// for config to give
     match_limit: Option<u64>,
+    /// What the run needs besides the names' buffers, set with
+    /// slot_sizes
+    run_room: RunRoom,
 }
 
 impl Cmds {
@@ -59,8 +62,9 @@ impl Cmds {
             controls: Vec::new(),
             places: Vec::new(),
             slot_sizes: Vec::new(),
-            scratch_size: 0,
+            scratch_size: Size::default(),
             match_limit: None,
+            run_room: RunRoom::default(),
         }
     }
 
@@ -186,7 +190,7 @@ impl Cmds {
     /// # Returns
     ///
     /// The sizes, by slot.
-    pub fn slot_sizes(&self) -> &[Option<u64>] {
+    pub fn slot_sizes(&self) -> &[Option<Size>] {
         &self.slot_sizes
     }
 
@@ -215,7 +219,7 @@ impl Cmds {
     /// # Returns
     ///
     /// The number.
-    pub fn scratch_size(&self) -> u64 {
+    pub fn scratch_size(&self) -> Size {
         self.scratch_size
     }
 
@@ -260,19 +264,26 @@ impl Cmds {
     ) {
         for (name, value) in variables {
             let mut value = value.clone();
+            let mut insts = None;
             let (ty, max_len) = match &mut value {
                 Value::Pattern(p) => {
                     // It can use the variables given before it
+                    let p = Rc::make_mut(p);
                     p.resolve(r);
+                    insts = pattern_insts(r, p);
                     (NameType::Pattern, p.max_len(r))
                 }
                 Value::Number(_) | Value::NoneValue => (NameType::Value, None),
-                other => {
-                    (NameType::Value, other.received().map(|b| b.len() as u64))
-                }
+                other => (
+                    NameType::Value,
+                    other.received().map(|b| Size::bytes(b.len() as u64)),
+                ),
             };
             let mut name = NameRef::new(name, 0);
             r.bind_new(&mut name, ty, max_len);
+            if ty == NameType::Pattern {
+                r.set_slot_insts(name.slot, insts);
+            }
             self.initial.push((name.slot, value));
         }
         r.push();
@@ -282,6 +293,57 @@ impl Cmds {
         self.controls = r.controls().to_vec();
         self.slot_sizes = r.slot_sizes();
         self.scratch_size = r.scratch_size();
+        self.run_room = r.run_room();
+    }
+
+    /// Find what would keep a run from keeping to
+    /// --mem-alloc=parsing-only: each command, with its line, that would
+    /// allocate while the script runs, what makes the script as a whole
+    /// allocate, and what relies on a default limit that has none.
+    ///
+    /// # Arguments
+    ///
+    /// * `match_max`      - The default most an expect or match keeps, or
+    ///                      None for no limit
+    /// * `expect_tty_max` - The default longest line expect_tty takes, or
+    ///                      None for no limit
+    ///
+    /// # Returns
+    ///
+    /// What would allocate, each said in words; nothing if all is well.
+    pub fn parsing_only_problems(
+        &self,
+        match_max: Option<usize>,
+        expect_tty_max: Option<usize>,
+    ) -> Vec<String> {
+        let mut wrong = Vec::new();
+        self.allocating(&mut wrong);
+        let room = &self.run_room;
+        wrong.extend(room.notes.iter().cloned());
+        if let (Some(line), None) = (room.uses_match_max, match_max) {
+            wrong.push(format!(
+                "the expect or match at line {} keeps up to the default max \
+                 of what came, which has no limit",
+                line
+            ));
+        }
+        if let (Some(line), None) = (room.uses_tty_max, expect_tty_max) {
+            wrong.push(format!(
+                "the expect_tty at line {} takes a line up to the default \
+                 longest, which has no limit",
+                line
+            ));
+        }
+        wrong
+    }
+
+    /// Give what the run needs besides the names' buffers.
+    ///
+    /// # Returns
+    ///
+    /// The room.
+    pub fn run_room(&self) -> &RunRoom {
+        &self.run_room
     }
 
     /// Work out what the matcher needs for these commands and every
@@ -317,7 +379,6 @@ fn keyword(cmd: &dyn Cmd) -> String {
         Some(word) if word.starts_with('$') => {
             format!("assignment to {}", word)
         }
-        Some("unbounded") => words.next().unwrap_or("command").to_string(),
         Some(word) => word.trim_end_matches(';').to_string(),
         None => "command".to_string(),
     }
@@ -340,6 +401,7 @@ impl Clone for Cmds {
             slot_sizes: self.slot_sizes.clone(),
             scratch_size: self.scratch_size,
             match_limit: self.match_limit,
+            run_room: self.run_room.clone(),
         }
     }
 }
@@ -371,19 +433,6 @@ fn fmt_block(f: &mut fmt::Formatter<'_>, cmds: &Cmds) -> fmt::Result {
         0 => write!(f, "{{}}"),
         _ => write!(f, "{{ {} }}", cmds),
     }
-}
-
-/// Resolve the commands of a clause, in a block of their own, where
-/// expect continue may be used.
-///
-/// # Arguments
-///
-/// * `r`    - The resolver
-/// * `cmds` - The commands
-fn resolve_clause(r: &mut Resolver, cmds: &mut Cmds) {
-    r.enter_clause();
-    resolve_block(r, cmds);
-    r.leave_clause();
 }
 
 /// Resolve a block of commands in a block of its own.
@@ -481,18 +530,15 @@ fn program_sizing(prog: &Program) -> MatchSizing {
 /// # Returns
 ///
 /// The longest the value can be, if known.
-fn resolve_value(r: &mut Resolver, value: &mut ValueExpr) -> Option<u64> {
-    let mut total = Some(0u64);
+fn resolve_value(r: &mut Resolver, value: &mut ValueExpr) -> Option<Size> {
+    let mut total = Some(Size::default());
     for piece in &mut value.pieces {
         let len = match piece {
-            Piece::Literal(bytes) => Some(bytes.len() as u64),
+            Piece::Literal(bytes) => Some(Size::bytes(bytes.len() as u64)),
             Piece::Name(name) => r.lookup_value(name).and_then(|i| i.max_len),
-            _ => Some(0),
+            _ => Some(Size::default()),
         };
-        total = match (total, len) {
-            (Some(t), Some(l)) => Some(t.saturating_add(l)),
-            _ => None,
-        };
+        total = resolve::plus(total, len);
     }
     total
 }
@@ -516,40 +562,6 @@ fn resolve_print(r: &mut Resolver, print: &mut PrintExpr) {
     }
 }
 
-/// Check that a pattern whose match is captured has a longest match, or
-/// that the capture is marked unbounded.
-///
-/// # Arguments
-///
-/// * `r`         - The resolver
-/// * `pattern`   - The pattern
-/// * `unbounded` - True if the capture is marked unbounded
-/// * `line`      - The line of the capture
-///
-/// # Returns
-///
-/// The longest the capture can be, if known.
-fn check_capture(
-    r: &mut Resolver,
-    pattern: &Pattern,
-    unbounded: bool,
-    line: usize,
-) -> Option<u64> {
-    let max = pattern.max_len(r);
-    if max.is_none() && !unbounded {
-        r.error(
-            line,
-            &format!(
-                "the pattern {} has no longest match, so capturing it needs \
-                 unbounded, or bound the pattern, as with .{{0,200}}? in \
-                 place of .*?",
-                pattern
-            ),
-        );
-    }
-    max
-}
-
 /// Leave a loop, or end the script outside one, giving the loop a value
 /// if it is assigned.
 #[derive(Clone, Debug)]
@@ -560,6 +572,8 @@ pub struct Break {
     line: usize,
     /// The slot of the loop's value, once resolved
     target: Option<usize>,
+    /// True once resolved if the value has a longest length
+    bounded: bool,
 }
 
 impl Break {
@@ -573,6 +587,7 @@ impl Break {
             value: None,
             line: 0,
             target: None,
+            bounded: false,
         }
     }
 
@@ -591,6 +606,7 @@ impl Break {
             value,
             line,
             target: None,
+            bounded: false,
         }
     }
 }
@@ -612,8 +628,10 @@ impl fmt::Display for Break {
 
 impl Cmd for Break {
     /// A break with no value only leaves the loop
+    /// No value, or one with a longest length, stored in the loop's
+    /// buffer
     fn runs_without_allocating(&self) -> bool {
-        self.value.is_none()
+        self.value.is_none() || self.bounded
     }
 
     fn execute(
@@ -621,15 +639,19 @@ impl Cmd for Break {
         expectb: &mut Expectb,
     ) -> Result<bool, ExpectbExecutorError> {
         if let (Some(value), Some(slot)) = (&self.value, self.target) {
-            let value = value.eval(expectb)?;
-            expectb.set_value(slot, value);
+            value.store(expectb, slot)?;
         }
         Ok(true)
     }
 
     fn resolve(&mut self, r: &mut Resolver) {
+        let mut max_len = None;
         if let Some(value) = &mut self.value {
-            resolve_value(r, value);
+            max_len = resolve_value(r, value);
+            self.bounded = max_len.is_some();
+        }
+        if let (Some(Some(slot)), Some(_)) = (r.innermost_loop(), &self.value) {
+            r.widen_slot(slot, max_len);
         }
         match (r.innermost_loop(), &self.value) {
             (None, Some(_)) => {
@@ -742,38 +764,123 @@ impl Compiled {
     }
 }
 
-/// Give the program for some patterns: the one compiled when the script
-/// was parsed, or one compiled now, with names filled in.
+/// Give the most instructions a pattern compiles into once the names it
+/// uses are filled in.
 ///
 /// # Arguments
 ///
-/// * `expectb`  - The running script
-/// * `program`  - The program compiled when parsed, if there is one
-/// * `patterns` - The patterns
+/// * `r`       - The resolver
+/// * `pattern` - The pattern
 ///
 /// # Returns
 ///
-/// The program, which is borrowed or made now.
+/// The instructions, or None if a name's value has no limit.
+fn pattern_insts(r: &Resolver, pattern: &Pattern) -> Option<Size> {
+    crate::nfa::size_bound(pattern, &|name| r.name_insts(name))
+}
+
+/// Give the most instructions horns compile into, with their names
+/// filled in.
+///
+/// # Arguments
+///
+/// * `r`        - The resolver
+/// * `patterns` - The horns' patterns
+///
+/// # Returns
+///
+/// The instructions, or None if a name's value has no limit.
+fn horns_insts<'p>(
+    r: &Resolver,
+    mut patterns: impl Iterator<Item = &'p Pattern>,
+) -> Option<Size> {
+    patterns.try_fold(Size::default(), |total, p| {
+        Some(total.plus(pattern_insts(r, p)?).plus(Size::bytes(1)))
+    })
+}
+
+/// Match with a program: the one compiled when the script was parsed, or
+/// one compiled now, with names filled in, in the room made for it before
+/// the run.
+///
+/// # Arguments
+///
+/// * `expectb` - The running script
+/// * `program` - The program compiled when parsed, if there is one
+/// * `count`   - The number of horns
+/// * `horn`    - Gives each horn's pattern, by index
+/// * `options` - How the command matches
+/// * `keep`    - What it keeps
+///
+/// # Returns
+///
+/// The outcome.
 ///
 /// # Errors
 ///
-/// Returns an error if a name holds a value that can't be matched.
-fn program_now<'a>(
+/// Returns an error if a name holds a value that can't be matched, or a
+/// read fails.
+fn match_with<'p>(
     expectb: &mut Expectb,
-    program: &'a Option<Program>,
-    patterns: &[&Pattern],
-) -> Result<std::borrow::Cow<'a, Program>, ExpectbExecutorError> {
+    program: &Option<Program>,
+    count: usize,
+    horn: impl Fn(usize) -> &'p Pattern,
+    options: &MatchOptions,
+    keep: Keep,
+) -> Result<Outcome, ExpectbExecutorError> {
     if let Some(program) = program {
-        return Ok(std::borrow::Cow::Borrowed(program));
+        return expectb.run_matcher(program, options, keep);
     }
-    let filled = patterns
-        .iter()
-        .map(|p| p.substitute(expectb))
-        .collect::<Result<Vec<_>, _>>()?;
-    let refs: Vec<&Pattern> = filled.iter().collect();
-    let program = Program::compile(&refs);
-    expectb.make_room(&program);
-    Ok(std::borrow::Cow::Owned(program))
+    let mut compiled = expectb.take_program();
+    let result = compiled
+        .compile_into(count, horn, expectb.values())
+        .and_then(|_| {
+            expectb.make_room(&compiled);
+            expectb.run_matcher(&compiled, options, keep)
+        });
+    expectb.put_program(compiled);
+    result
+}
+
+/// The horns a command matches with: expect_before's, its own, then
+/// expect_after's, without copying them.
+struct Horns<'a> {
+    /// expect_before's tries
+    before: &'a [Try],
+    /// The command's own tries
+    own: &'a [Try],
+    /// expect_after's tries
+    after: &'a [Try],
+}
+
+impl<'a> Horns<'a> {
+    /// Give the number of horns.
+    ///
+    /// # Returns
+    ///
+    /// The number.
+    fn len(&self) -> usize {
+        self.before.len() + self.own.len() + self.after.len()
+    }
+
+    /// Give a horn.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - Its index
+    ///
+    /// # Returns
+    ///
+    /// The try.
+    fn at(&self, i: usize) -> &'a Try {
+        let own = self.before.len();
+        let after = own + self.own.len();
+        match i {
+            i if i < own => &self.before[i],
+            i if i < after => &self.own[i - own],
+            i => &self.after[i - after],
+        }
+    }
 }
 
 /// Give the kind of value an expect or match that nothing matched has:
@@ -795,8 +902,136 @@ fn unmatched_kind(expectb: &Expectb, outcome: &Outcome) -> BytesKind {
     }
 }
 
+/// The most an expect or match keeps of what came, for its value and its
+/// captures, as expect(1)'s match_max.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Limit {
+    /// The default, given when the script is run, which applies to a
+    /// pattern with no longest match
+    #[default]
+    Default,
+    /// At most this many bytes, the newest
+    Bytes(u64),
+    /// Everything
+    Unbounded,
+}
+
+impl Limit {
+    /// Work out what a command keeps of what came, as the resolver sees
+    /// it.
+    ///
+    /// # Arguments
+    ///
+    /// * `max_len` - The longest match of its pattern, or None if there
+    ///               is no limit
+    ///
+    /// # Returns
+    ///
+    /// The most it keeps, or None if there is no limit, and whether it
+    /// may drop the oldest bytes to keep to it.
+    fn keep(&self, max_len: Option<Size>) -> (Option<Size>, bool) {
+        match (self, max_len) {
+            (Limit::Bytes(n), Some(len)) => {
+                let fits = len.is_fixed() && len.fixed <= *n;
+                (Some(len.at_most(*n)), !fits)
+            }
+            (Limit::Bytes(n), None) => (Some(Size::bytes(*n)), true),
+            (_, Some(len)) => (Some(len), false),
+            (Limit::Default, None) => (Some(Size::match_max()), true),
+            (Limit::Unbounded, None) => (None, false),
+        }
+    }
+
+    /// Work out what a command keeps of what came when nothing matched,
+    /// as the resolver sees it: as much as could have come, for a pattern
+    /// anchored with `^` that has a longest match, or else the limit, as
+    /// a pattern is searched for and anything may come before it.
+    ///
+    /// # Arguments
+    ///
+    /// * `max_len`  - The longest match of its pattern, if known
+    /// * `anchored` - True if every horn is anchored with `^`
+    ///
+    /// # Returns
+    ///
+    /// The most it keeps, or None if there is no limit.
+    fn came(&self, max_len: Option<Size>, anchored: bool) -> Option<Size> {
+        match (anchored, max_len, self) {
+            (true, Some(len), _) => Some(len),
+            (_, _, Limit::Default) => Some(Size::match_max()),
+            (_, _, Limit::Bytes(n)) => Some(Size::bytes(*n)),
+            (_, _, Limit::Unbounded) => None,
+        }
+    }
+
+    /// Work out the sizes a command needs for what it keeps: its value,
+    /// the most of a match or of what came, and the window it keeps what
+    /// comes in, which must hold the longest match or what came.
+    ///
+    /// # Arguments
+    ///
+    /// * `max_len`  - The longest match of its pattern, if known
+    /// * `anchored` - True if every horn is anchored with `^`
+    ///
+    /// # Returns
+    ///
+    /// The most its value can be, and the window, each None if there is
+    /// no limit.
+    fn sizes(
+        &self,
+        max_len: Option<Size>,
+        anchored: bool,
+    ) -> (Option<Size>, Option<Size>) {
+        let (matched, _) = self.keep(max_len);
+        let came = self.came(max_len, anchored);
+        let value = resolve::most(matched, came);
+        let window = resolve::most(max_len.or(matched), came);
+        (value, window)
+    }
+
+    /// Give the most bytes kept while the script runs.
+    ///
+    /// # Arguments
+    ///
+    /// * `default` - The default, or None for no limit
+    ///
+    /// # Returns
+    ///
+    /// The number, or None for no limit.
+    fn bytes(&self, default: Option<usize>) -> Option<usize> {
+        match self {
+            Limit::Default => default,
+            Limit::Bytes(n) => Some(*n as usize),
+            Limit::Unbounded => None,
+        }
+    }
+}
+
+impl fmt::Display for Limit {
+    /// Write the limit as in a script, followed by a space, or nothing for
+    /// the default.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Limit::Default => Ok(()),
+            Limit::Bytes(n) => write!(f, "max {} ", n),
+            Limit::Unbounded => write!(f, "max unbounded "),
+        }
+    }
+}
+
+/// One option of an expect or match, as the parser reads it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MatchOpt {
+    /// within and its seconds
+    Within(Duration),
+    /// peek
+    Peek,
+    /// max and the limit
+    Max(Limit),
+}
+
 /// How an expect or match matches, as expect(1)'s -timeout and
-/// -notransfer say: written `within seconds` and `peek` after the
+/// -notransfer say: written `within seconds`, `peek` and `max n` after the
 /// command's keyword.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MatchOptions {
@@ -804,29 +1039,80 @@ pub struct MatchOptions {
     pub within: Option<Duration>,
     /// True to leave what matched unconsumed, so the next command sees it
     pub peek: bool,
-    /// True if the command is marked unbounded, so that peek may keep a
-    /// match with no longest length
-    pub unbounded: bool,
+    /// The most it keeps of what came
+    pub max: Limit,
     /// The line of the command, for errors
     pub line: usize,
 }
 
 impl MatchOptions {
-    /// Check, once names are resolved, that what peek keeps is bounded,
-    /// as a capture must be, unless the command is marked unbounded.
+    /// Check, once names are resolved, that what peek gives back is
+    /// bounded, as it must all be kept, unless the command has max
+    /// unbounded.
     ///
     /// # Arguments
     ///
     /// * `r`       - The resolver
     /// * `max_len` - The longest the command's match can be, if known
-    fn check(&self, r: &mut Resolver, max_len: Option<u64>) {
-        if self.peek && max_len.is_none() && !self.unbounded {
+    fn check(&self, r: &mut Resolver, max_len: Option<Size>) {
+        if self.peek && max_len.is_none() && self.max != Limit::Unbounded {
             r.error(
                 self.line,
-                "this pattern has no longest match, so peek, which keeps \
-                 what it matched, needs unbounded, or bound the pattern, as \
-                 with .{0,200}? in place of .*?",
+                "this pattern has no longest match, so peek, which gives \
+                 back all it matched, needs max unbounded, or bound the \
+                 pattern, as with .{0,200}? in place of .*?",
             );
+        }
+    }
+
+    /// Work out what the command keeps while the script runs: the window
+    /// it keeps what comes in, the most of a match it stores, and the
+    /// most of what came when nothing matched.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb`  - The running script
+    /// * `max_len`  - The longest match of its horns, if known
+    /// * `anchored` - True if every horn is anchored with `^`
+    ///
+    /// # Returns
+    ///
+    /// What it keeps.
+    fn keep(
+        &self,
+        expectb: &Expectb,
+        max_len: Option<Size>,
+        anchored: bool,
+    ) -> Keep {
+        let limit = self.max.bytes(expectb.match_max());
+        let len = max_len.and_then(|size| expectb.size_bytes(size));
+        let matched = match (self.peek, self.max, len) {
+            // What peek gives back must all be kept
+            (true, _, _) => None,
+            (_, Limit::Bytes(n), _) => Some(n as usize),
+            (_, _, Some(_)) => None,
+            (_, _, None) => limit,
+        };
+        let bounded_anchored = anchored && len.is_some();
+        let came = match bounded_anchored {
+            true => None,
+            false => limit,
+        };
+        let match_need = len.or(matched);
+        let came_need = match bounded_anchored {
+            true => len,
+            false => came,
+        };
+        // The window also holds the bytes read after a match, until they
+        // are given back, at most a read
+        let window = match (match_need, came_need) {
+            (Some(a), Some(b)) => Some(a.max(b) + expectb.window_slack()),
+            _ => None,
+        };
+        Keep {
+            window,
+            matched,
+            came,
         }
     }
 }
@@ -840,17 +1126,126 @@ impl fmt::Display for MatchOptions {
         if self.peek {
             write!(f, "peek ")?;
         }
-        Ok(())
+        write!(f, "{}", self.max)
+    }
+}
+
+/// A clause of a match, expect_before or expect_after for when no try
+/// wins, timeout, eof or otherwise: its commands, and the name, if any,
+/// the command's value is bound to for them, what came with the kind
+/// timeout, eof or nomatch.
+#[derive(Clone)]
+pub struct Clause {
+    /// The name, if any
+    name: Option<NameRef>,
+    /// The commands
+    cmds: Cmds,
+    /// True if the name keeps at most the default max, as a clause of
+    /// expect_before or expect_after does, since it runs in whichever
+    /// command it is added to
+    to_default: bool,
+}
+
+impl Clause {
+    /// Make a clause.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name the value is bound to, if any
+    /// * `cmds` - The commands
+    ///
+    /// # Returns
+    ///
+    /// The clause.
+    pub fn new(name: Option<NameRef>, cmds: Cmds) -> Clause {
+        Clause {
+            name,
+            cmds,
+            to_default: false,
+        }
+    }
+
+    /// Resolve the clause: its name and commands in a block of their own,
+    /// where expect continue may be used.
+    ///
+    /// # Arguments
+    ///
+    /// * `r`    - The resolver
+    /// * `keep` - The most the command keeps of what came, for the name
+    fn resolve(&mut self, r: &mut Resolver, keep: Option<Size>) {
+        r.push();
+        if let Some(name) = &mut self.name {
+            r.bind_new(name, NameType::Value, keep);
+        }
+        r.enter_clause();
+        self.cmds.resolve(r);
+        r.leave_clause();
+        r.pop();
+    }
+
+    /// Run the clause, binding its name, if any, to what came.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    /// * `kind`    - The kind of value: timeout, eof or nomatch
+    ///
+    /// # Returns
+    ///
+    /// True if a break left the block.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of a command that fails.
+    fn execute(
+        &self,
+        expectb: &mut Expectb,
+        kind: BytesKind,
+    ) -> Result<bool, ExpectbExecutorError> {
+        if let Some(name) = &self.name {
+            let most = match self.to_default {
+                true => expectb.match_max(),
+                false => None,
+            };
+            expectb.store_capture_at_most(name.slot, kind, most);
+        }
+        self.cmds.execute(expectb)
+    }
+}
+
+impl fmt::Display for Clause {
+    /// Write the clause after its keyword: the name, if any, and the
+    /// block.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(name) = &self.name {
+            write!(f, "{} ", name)?;
+        }
+        fmt_block(f, &self.cmds)
     }
 }
 
 /// Wait for input matching a pattern and consume it.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Expect {
     /// The pattern and its program
     compiled: Compiled,
     /// How it matches
     options: MatchOptions,
+    /// The pattern as a try, for matching with what expect_before and
+    /// expect_after add, made once so that matching copies nothing
+    own: Vec<Try>,
+    /// The most instructions the pattern compiles into, once resolved, if
+    /// that is known
+    insts: Option<Size>,
+    /// The longest match, once resolved, if that is known
+    max_len: Option<Size>,
+    /// True if the pattern is anchored with `^`, once resolved
+    anchored: bool,
+    /// The window it keeps what comes in, when it keeps it, once
+    /// resolved, if that is known
+    window: Option<Size>,
+    /// True if it keeps what came, for its value or peek
+    kept: bool,
 }
 
 impl Expect {
@@ -865,9 +1260,63 @@ impl Expect {
     /// The command.
     pub fn new(pattern: Pattern) -> Expect {
         Expect {
+            own: vec![Try::new(pattern.clone(), Cmds::new())],
             compiled: Compiled::new(pattern),
             options: MatchOptions::default(),
+            insts: None,
+            max_len: None,
+            anchored: false,
+            window: None,
+            kept: false,
         }
+    }
+
+    /// Work out what the command keeps while the script runs.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    ///
+    /// # Returns
+    ///
+    /// What it keeps.
+    fn keep(&self, expectb: &Expectb) -> Keep {
+        self.options.keep(expectb, self.max_len, self.anchored)
+    }
+
+    /// Resolve the pattern's names and record what matching it needs.
+    ///
+    /// # Arguments
+    ///
+    /// * `r`        - The resolver
+    /// * `assigned` - True if its value is assigned to a name, so that it
+    ///                keeps what came
+    ///
+    /// # Returns
+    ///
+    /// The most it keeps of what came, if known.
+    fn resolve_expect(
+        &mut self,
+        r: &mut Resolver,
+        assigned: bool,
+    ) -> Option<Size> {
+        let line = self.options.line;
+        self.compiled.pattern.resolve(r);
+        self.own[0].pattern = self.compiled.pattern.clone();
+        self.insts = horns_insts(r, std::iter::once(&self.compiled.pattern));
+        r.note_program(self.insts, 1, self.compiled.program.is_none(), line);
+        let max_len = self.compiled.pattern.max_len(r);
+        self.max_len = max_len;
+        self.options.check(r, max_len);
+        if let (true, Some(max)) = (self.options.peek, max_len) {
+            r.note_peek(max, line);
+        }
+        self.anchored = self.compiled.pattern.anchored();
+        let (value, window) = self.options.max.sizes(max_len, self.anchored);
+        self.window = window;
+        self.kept = assigned || self.options.peek;
+        r.note_capture(window, true, line, assigned);
+        value
     }
 
     /// Give the command options.
@@ -909,13 +1358,16 @@ impl Expect {
         expectb: &mut Expectb,
         slot: usize,
     ) -> Result<(), ExpectbExecutorError> {
-        let program = program_now(
+        let keep = self.keep(expectb);
+        expectb.start_capture(keep);
+        let outcome = match_with(
             expectb,
             &self.compiled.program,
-            &[&self.compiled.pattern],
-        )?;
-        expectb.start_capture();
-        let outcome = expectb.run_matcher(&program, &self.options);
+            1,
+            |_| &self.compiled.pattern,
+            &self.options,
+            keep,
+        );
         expectb.end_capture();
         let outcome = outcome?;
         let kind = match outcome.winner {
@@ -934,10 +1386,12 @@ impl fmt::Display for Expect {
 }
 
 impl Cmd for Expect {
-    /// A pattern compiled when parsed is matched in the matcher's own
-    /// memory; peek keeps what matched
+    /// A pattern whose program has a known size, compiled when parsed or
+    /// in room made before the run; peek of a match with a longest length
     fn runs_without_allocating(&self) -> bool {
-        self.compiled.program.is_some() && !self.options.peek
+        self.insts.is_some()
+            && (!self.kept || self.window.is_some())
+            && (!self.options.peek || self.max_len.is_some())
     }
 
     /// Wait for input matching the pattern and consume it. It is an error
@@ -950,15 +1404,15 @@ impl Cmd for Expect {
         // their tries and its own pattern, as in expect(1)
         let (before, after) = expectb.extras();
         if before.is_some() || after.is_some() {
-            let own = [Try::new(self.compiled.pattern.clone(), Cmds::new())];
             loop {
                 match run_clauses(
                     expectb,
-                    &own,
+                    &self.own,
                     &None,
                     Ends::default(),
                     None,
                     &self.options,
+                    (self.max_len, self.anchored),
                 ) {
                     Err(ExpectbExecutorError::Continue(keep)) => {
                         expectb.continue_timer(keep)
@@ -972,12 +1426,15 @@ impl Cmd for Expect {
             }
         }
 
-        let program = program_now(
+        let keep = self.keep(expectb);
+        let outcome = match_with(
             expectb,
             &self.compiled.program,
-            &[&self.compiled.pattern],
+            1,
+            |_| &self.compiled.pattern,
+            &self.options,
+            keep,
         )?;
-        let outcome = expectb.run_matcher(&program, &self.options)?;
         match outcome.winner {
             Some(_) => Ok(false),
             None => Err(self.failure(expectb, &outcome)),
@@ -985,9 +1442,7 @@ impl Cmd for Expect {
     }
 
     fn resolve(&mut self, r: &mut Resolver) {
-        self.compiled.pattern.resolve(r);
-        let max_len = self.compiled.pattern.max_len(r);
-        self.options.check(r, max_len);
+        self.resolve_expect(r, false);
     }
 
     fn match_sizing(&self) -> MatchSizing {
@@ -1076,9 +1531,10 @@ impl fmt::Display for Loop {
 }
 
 impl Cmd for Loop {
-    /// A loop with no value; its commands answer for themselves
+    /// Its commands, and its breaks, which store its value, answer for
+    /// themselves
     fn runs_without_allocating(&self) -> bool {
-        self.value_slot.is_none()
+        true
     }
 
     fn blocks(&self) -> Vec<&Cmds> {
@@ -1108,11 +1564,9 @@ impl Cmd for Loop {
 pub struct Try {
     /// The name what it matched is bound to, if it captures
     capture: Option<NameRef>,
-    /// True if the capture may grow without limit
-    unbounded: bool,
-    /// True if the capture's longest length is known, once resolved, so
+    /// The most the capture keeps, once resolved, if that is known, so
     /// that its name's buffer can be made before the run
-    capture_bounded: bool,
+    keep: Option<Size>,
     /// The pattern
     pattern: Pattern,
     /// The commands to execute if the pattern wins
@@ -1124,9 +1578,6 @@ impl fmt::Display for Try {
         write!(f, "try ")?;
         if let Some(name) = &self.capture {
             write!(f, "{} = ", name)?;
-            if self.unbounded {
-                write!(f, "unbounded ")?;
-            }
         }
         write!(f, "{} ", self.pattern)?;
         fmt_block(f, &self.cmds)
@@ -1134,26 +1585,35 @@ impl fmt::Display for Try {
 }
 
 impl Try {
-    /// Resolve a try: its pattern in the block around, and its capture
-    /// and commands in a block of their own, where expect continue may be
-    /// used.
+    /// Resolve a try's capture and commands in a block of their own,
+    /// where expect continue may be used, once its pattern is resolved in
+    /// the block around.
     ///
     /// # Arguments
     ///
-    /// * `r`    - The resolver
-    /// * `line` - The line, for errors
-    fn resolve_try(&mut self, r: &mut Resolver, line: usize) {
-        self.pattern.resolve(r);
+    /// * `r`     - The resolver
+    /// * `limit` - The most the command keeps
+    fn resolve_body(&mut self, r: &mut Resolver, limit: Limit) {
         r.push();
         if let Some(name) = &mut self.capture {
-            let max = check_capture(r, &self.pattern, self.unbounded, line);
-            self.capture_bounded = max.is_some();
-            r.bind_new(name, NameType::Value, max);
+            let (keep, _) = limit.keep(self.pattern.max_len(r));
+            self.keep = keep;
+            r.bind_new(name, NameType::Value, keep);
         }
         r.enter_clause();
         self.cmds.resolve(r);
         r.leave_clause();
         r.pop();
+    }
+
+    /// Say whether the try's capture, if any, has room made for it before
+    /// the run.
+    ///
+    /// # Returns
+    ///
+    /// True if it has, or it doesn't capture.
+    fn bounded(&self) -> bool {
+        self.capture.is_none() || self.keep.is_some()
     }
 
     /// Make a try clause.
@@ -1167,43 +1627,48 @@ impl Try {
     ///
     /// The clause.
     pub fn new(pattern: Pattern, cmds: Cmds) -> Try {
-        Try {
-            capture: None,
-            unbounded: false,
-            capture_bounded: false,
-            pattern,
-            cmds,
-        }
+        Try::capturing(None, pattern, cmds)
     }
 
     /// Make a try clause that binds what it matches to a name.
     ///
     /// # Arguments
     ///
-    /// * `capture`   - The name, and whether it may grow without limit
-    /// * `pattern`   - The pattern
-    /// * `cmds`      - The commands to execute if the pattern wins
+    /// * `capture` - The name, if any
+    /// * `pattern` - The pattern
+    /// * `cmds`    - The commands to execute if the pattern wins
     ///
     /// # Returns
     ///
     /// The clause.
     pub fn capturing(
-        capture: Option<(NameRef, bool)>,
+        capture: Option<NameRef>,
         pattern: Pattern,
         cmds: Cmds,
     ) -> Try {
-        let (capture, unbounded) = match capture {
-            Some((name, unbounded)) => (Some(name), unbounded),
-            None => (None, false),
-        };
         Try {
             capture,
-            unbounded,
-            capture_bounded: false,
+            keep: None,
             pattern,
             cmds,
         }
     }
+}
+
+/// Give the longest match of any of some tries, once resolved.
+///
+/// # Arguments
+///
+/// * `r`     - The resolver
+/// * `tries` - The tries
+///
+/// # Returns
+///
+/// The longest, or None if a try has no longest match.
+fn tries_max_len(r: &Resolver, tries: &[Try]) -> Option<Size> {
+    tries.iter().try_fold(Size::default(), |most, t| {
+        Some(most.most(t.pattern.max_len(r)?))
+    })
 }
 
 /// Wait for input that some try's pattern matches, then execute the
@@ -1212,21 +1677,35 @@ impl Try {
 pub struct Match {
     /// The horns, in order
     tries: Vec<Try>,
-    /// The commands to execute if no horn matches, if any
-    otherwise: Option<Cmds>,
-    /// The commands to execute if no horn matched before the timeout, or
-    /// the reads, ran out, in place of otherwise, as expect(1)'s timeout
-    /// pattern
-    timeout: Option<Cmds>,
-    /// The commands to execute if no horn matched before the input ended,
-    /// in place of otherwise, as expect(1)'s eof pattern
-    eof: Option<Cmds>,
+    /// What to do if no horn matches, if anything
+    otherwise: Option<Clause>,
+    /// What to do if no horn matched before the timeout, or the reads,
+    /// ran out, in place of otherwise, as expect(1)'s timeout pattern
+    timeout: Option<Clause>,
+    /// What to do if no horn matched before the input ended, in place of
+    /// otherwise, as expect(1)'s eof pattern
+    eof: Option<Clause>,
     /// Every horn's pattern compiled into one program, if none uses names
     program: Option<Program>,
     /// How it matches
     options: MatchOptions,
-    /// True if a clause calls received(), so what came is kept for it
-    keeps_received: bool,
+    /// True if a clause binds a name to what came, so it is kept
+    keeps: bool,
+    /// The most instructions the tries compile into, once resolved, if
+    /// that is known
+    insts: Option<Size>,
+    /// The longest match of any try, once resolved, if that is known
+    max_len: Option<Size>,
+    /// The most its value can be, once resolved, if that is known
+    keep: Option<Size>,
+    /// True if every try is anchored with `^`, once resolved
+    anchored: bool,
+    /// The window it keeps what comes in, when it keeps it, once
+    /// resolved, if that is known
+    window: Option<Size>,
+    /// True if it keeps what came, for its value, a capture or a clause's
+    /// name
+    kept: bool,
 }
 
 impl Match {
@@ -1235,12 +1714,12 @@ impl Match {
     /// # Arguments
     ///
     /// * `tries`     - The horns, in order
-    /// * `otherwise` - The commands to execute if no horn matches, if any
+    /// * `otherwise` - What to do if no horn matches, if anything
     ///
     /// # Returns
     ///
     /// The command.
-    pub fn new(tries: Vec<Try>, otherwise: Option<Cmds>) -> Match {
+    pub fn new(tries: Vec<Try>, otherwise: Option<Clause>) -> Match {
         let patterns: Vec<&Pattern> =
             tries.iter().map(|t| &t.pattern).collect();
         let program = match patterns.iter().any(|p| p.has_names()) {
@@ -1254,7 +1733,13 @@ impl Match {
             eof: None,
             program,
             options: MatchOptions::default(),
-            keeps_received: false,
+            keeps: false,
+            insts: None,
+            max_len: None,
+            keep: None,
+            anchored: false,
+            window: None,
+            kept: false,
         }
     }
 
@@ -1262,17 +1747,16 @@ impl Match {
     ///
     /// # Arguments
     ///
-    /// * `timeout` - The commands to execute on a timeout, if any
-    /// * `eof`     - The commands to execute at the end of the input, if
-    ///               any
+    /// * `timeout` - What to do on a timeout, if anything
+    /// * `eof`     - What to do at the end of the input, if anything
     ///
     /// # Returns
     ///
     /// The command.
     pub fn with_ends(
         mut self,
-        timeout: Option<Cmds>,
-        eof: Option<Cmds>,
+        timeout: Option<Clause>,
+        eof: Option<Clause>,
     ) -> Match {
         self.timeout = timeout;
         self.eof = eof;
@@ -1300,6 +1784,17 @@ impl Match {
     /// Its options.
     pub fn options(&self) -> MatchOptions {
         self.options
+    }
+
+    /// Give the clauses for when no try wins.
+    ///
+    /// # Returns
+    ///
+    /// The timeout, eof and otherwise clauses, those there are.
+    fn ends(&self) -> impl Iterator<Item = &Clause> {
+        [&self.timeout, &self.eof, &self.otherwise]
+            .into_iter()
+            .flatten()
     }
 
     /// Match, and execute the winner's commands, or otherwise's.
@@ -1331,10 +1826,11 @@ impl Match {
                     otherwise: self.otherwise.as_ref(),
                     timeout: self.timeout.as_ref(),
                     eof: self.eof.as_ref(),
-                    keep: self.keeps_received,
+                    keep: self.keeps,
                 },
                 target,
                 &self.options,
+                (self.max_len, self.anchored),
             ) {
                 // expect continue: match again
                 Err(ExpectbExecutorError::Continue(keep)) => {
@@ -1347,42 +1843,68 @@ impl Match {
         }
     }
 
-    /// Resolve the match: each try's pattern in the block around, and its
-    /// capture and commands in a block of their own.
+    /// Resolve the match: each try's pattern in the block around; then
+    /// the name it is assigned to, if it is, so that its clauses see it;
+    /// then each try's capture and commands, and each clause, in a block
+    /// of their own.
     ///
     /// # Arguments
     ///
-    /// * `r`    - The resolver
-    /// * `line` - The line of the match, for errors
-    fn resolve_match(&mut self, r: &mut Resolver, line: usize) {
-        let calls = r.received_calls();
+    /// * `r`      - The resolver
+    /// * `target` - The name the match is assigned to, if it is
+    ///
+    /// # Returns
+    ///
+    /// The most it keeps of what came, if known.
+    fn resolve_match(
+        &mut self,
+        r: &mut Resolver,
+        target: Option<&mut NameRef>,
+    ) -> Option<Size> {
+        let line = self.options.line;
         for one_try in &mut self.tries {
-            one_try.resolve_try(r, line);
+            one_try.pattern.resolve(r);
         }
+        let max_len = tries_max_len(r, &self.tries);
+        self.max_len = max_len;
+        self.options.check(r, max_len);
+        self.insts = horns_insts(r, self.tries.iter().map(|t| &t.pattern));
+        r.note_program(
+            self.insts,
+            self.tries.len() as u64,
+            self.program.is_none(),
+            line,
+        );
+        if let (true, Some(max)) = (self.options.peek, max_len) {
+            r.note_peek(max, line);
+        }
+        self.anchored = self.tries.iter().all(|t| t.pattern.anchored());
+        let limit = self.options.max;
+        let (value, window) = limit.sizes(max_len, self.anchored);
+        self.keep = value;
+        self.window = window;
+        let keeps = self.ends().any(|c| c.name.is_some());
+        self.keeps = keeps;
+        self.kept = target.is_some()
+            || self.keeps
+            || self.options.peek
+            || self.tries.iter().any(|t| t.capture.is_some());
+        r.note_capture(window, true, line, self.kept);
+        if let Some(target) = target {
+            r.bind_new(target, NameType::Value, value);
+        }
+        for one_try in &mut self.tries {
+            one_try.resolve_body(r, limit);
+        }
+        // A clause's name holds what came, as nothing matched
+        let came = limit.came(max_len, self.anchored);
         for clause in [&mut self.timeout, &mut self.eof, &mut self.otherwise]
             .into_iter()
             .flatten()
         {
-            resolve_clause(r, clause);
+            clause.resolve(r, came);
         }
-        self.keeps_received = r.received_calls() > calls;
-        let max_len = self.max_len(r);
-        self.options.check(r, max_len);
-    }
-
-    /// Give the longest match of any try, once resolved.
-    ///
-    /// # Arguments
-    ///
-    /// * `r` - The resolver
-    ///
-    /// # Returns
-    ///
-    /// The number of bytes, or None if a try has no longest match.
-    fn max_len(&self, r: &Resolver) -> Option<u64> {
-        self.tries
-            .iter()
-            .try_fold(0u64, |most, t| Some(most.max(t.pattern.max_len(r)?)))
+        value
     }
 }
 
@@ -1397,9 +1919,8 @@ impl fmt::Display for Match {
             ("eof", &self.eof),
             ("otherwise", &self.otherwise),
         ] {
-            if let Some(cmds) = clause {
-                write!(f, " {} ", word)?;
-                fmt_block(f, cmds)?;
+            if let Some(clause) = clause {
+                write!(f, " {} {}", word, clause)?;
             }
         }
         write!(f, " }}")
@@ -1407,27 +1928,21 @@ impl fmt::Display for Match {
 }
 
 impl Cmd for Match {
-    /// Tries compiled when parsed, whose captures have a longest length,
-    /// and no clause that calls received(), which keeps what came, nor
-    /// peek
+    /// Tries whose program has a known size, compiled when parsed or in
+    /// room made before the run, whose captures have room made for them;
+    /// a clause's name only if what it keeps has room made for it; peek
+    /// only if every try has a longest match
     fn runs_without_allocating(&self) -> bool {
-        self.program.is_some()
-            && self
-                .tries
-                .iter()
-                .all(|t| t.capture.is_none() || t.capture_bounded)
-            && !self.keeps_received
-            && !self.options.peek
+        self.insts.is_some()
+            && self.tries.iter().all(Try::bounded)
+            && (!self.kept || self.window.is_some())
+            && (!self.options.peek || self.max_len.is_some())
     }
 
     fn blocks(&self) -> Vec<&Cmds> {
         let mut blocks: Vec<&Cmds> =
             self.tries.iter().map(|t| &t.cmds).collect();
-        blocks.extend(
-            [&self.timeout, &self.eof, &self.otherwise]
-                .into_iter()
-                .flatten(),
-        );
+        blocks.extend(self.ends().map(|c| &c.cmds));
         blocks
     }
 
@@ -1442,7 +1957,7 @@ impl Cmd for Match {
     }
 
     fn resolve(&mut self, r: &mut Resolver) {
-        self.resolve_match(r, 0);
+        self.resolve_match(r, None);
     }
 
     fn match_sizing(&self) -> MatchSizing {
@@ -1450,14 +1965,8 @@ impl Cmd for Match {
             .program
             .as_ref()
             .map_or_else(MatchSizing::default, program_sizing);
-        for one_try in &self.tries {
-            sizing.combine(&one_try.cmds.match_sizing());
-        }
-        for clause in [&self.timeout, &self.eof, &self.otherwise]
-            .into_iter()
-            .flatten()
-        {
-            sizing.combine(&clause.match_sizing());
+        for block in self.blocks() {
+            sizing.combine(&block.match_sizing());
         }
         sizing
     }
@@ -1506,51 +2015,6 @@ pub struct PrintCmd {
 }
 
 impl PrintCmd {
-    /// Say whether everything printed is text written in the script.
-    ///
-    /// # Returns
-    ///
-    /// True if it is.
-    fn text_only(&self) -> bool {
-        self.expr
-            .pieces
-            .iter()
-            .all(|p| matches!(p, crate::value::PrintPiece::Text(_)))
-    }
-
-    /// Print text written in the script, a piece at a time, so that
-    /// nothing is copied.
-    ///
-    /// # Arguments
-    ///
-    /// * `expectb` - The running script
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if writing fails.
-    fn print_text(
-        &self,
-        expectb: &mut Expectb,
-    ) -> Result<bool, ExpectbExecutorError> {
-        let newline = matches!(self.to, PrintTo::Println | PrintTo::Eprintln);
-        let texts = self.expr.pieces.iter().filter_map(|p| match p {
-            crate::value::PrintPiece::Text(t) => Some(t.as_bytes()),
-            _ => None,
-        });
-        let end: &[u8] = if newline { b"\n" } else { b"" };
-        for bytes in texts.chain(std::iter::once(end)) {
-            match self.to {
-                PrintTo::Eprint | PrintTo::Eprintln => {
-                    let mut err = stderr();
-                    err.write_all(bytes)?;
-                    err.flush()?;
-                }
-                _ => expectb.print_stdout(bytes)?,
-            }
-        }
-        Ok(false)
-    }
-
     /// Make a print statement.
     ///
     /// # Arguments
@@ -1573,33 +2037,40 @@ impl fmt::Display for PrintCmd {
 }
 
 impl Cmd for PrintCmd {
-    /// Text written in the script, printed piece by piece; values are
-    /// formatted, and send_tty opens /dev/tty
+    /// Every piece is written as it is, with nothing joined or copied;
+    /// opening /dev/tty, for send_tty, allocates nothing
     fn runs_without_allocating(&self) -> bool {
-        self.to != PrintTo::SendTty && self.text_only()
+        true
     }
 
     fn execute(
         &self,
         expectb: &mut Expectb,
     ) -> Result<bool, ExpectbExecutorError> {
-        if self.to != PrintTo::SendTty && self.text_only() {
-            return self.print_text(expectb);
-        }
-        let mut bytes = self.expr.eval(expectb)?;
-        if matches!(self.to, PrintTo::Println | PrintTo::Eprintln) {
-            bytes.push(b'\n');
-        }
+        let newline = matches!(self.to, PrintTo::Println | PrintTo::Eprintln);
+        self.expr.check(expectb)?;
+        let expr = &self.expr;
         match self.to {
             PrintTo::Print | PrintTo::Println => {
-                expectb.print_stdout(&bytes)?
+                expectb.print_stdout_with(|expectb, out| {
+                    expr.write_to(expectb, out)?;
+                    match newline {
+                        true => out.write_all(b"\n"),
+                        false => Ok(()),
+                    }
+                })?
             }
             PrintTo::Eprint | PrintTo::Eprintln => {
                 let mut err = stderr();
-                err.write_all(&bytes)?;
+                expr.write_to(expectb, &mut err)?;
+                if newline {
+                    err.write_all(b"\n")?;
+                }
                 err.flush()?;
             }
-            PrintTo::SendTty => crate::ask::send_tty(&bytes)?,
+            PrintTo::SendTty => {
+                crate::ask::send_tty(|out| expr.write_to(expectb, out))?
+            }
         }
         Ok(false)
     }
@@ -1705,7 +2176,7 @@ pub struct Send {
     literal: Option<Vec<u8>>,
     /// The longest it can be, once resolved, if that is known, so that
     /// its pieces can be joined in the scratch buffer
-    max_len: Option<u64>,
+    max_len: Option<Size>,
 }
 
 impl Send {
@@ -1992,7 +2463,7 @@ pub enum Setting {
     ContinueTimer(bool),
     /// Log the conversation to this file, as expect(1)'s log_file does,
     /// or None to stop
-    LogFile(Option<String>),
+    LogFile(Option<Rc<str>>),
 }
 
 /// The settings `$x = config name;` can read, beside those config sets.
@@ -2002,6 +2473,7 @@ pub const READ_ONLY_SETTINGS: &[&str] = &[
     "read_size",
     "max_match_memory",
     "expect_tty_max",
+    "match_max",
     "peer_host",
     "peer_port",
     "local_host",
@@ -2073,9 +2545,10 @@ impl fmt::Display for Config {
 }
 
 impl Cmd for Config {
-    /// Opening a log file allocates; the other settings are numbers
+    /// The settings are numbers, or a log file's path, which is shared
+    /// and opened without allocating
     fn runs_without_allocating(&self) -> bool {
-        !matches!(self.setting, Setting::LogFile(_))
+        true
     }
 
     fn execute(
@@ -2090,7 +2563,7 @@ impl Cmd for Config {
             Setting::LogUser(on) => expectb.set_log_user(*on),
             Setting::Nocase(on) => expectb.set_nocase(*on),
             Setting::ContinueTimer(on) => expectb.set_continue_timer(*on),
-            Setting::LogFile(path) => expectb.set_log_file(path.as_deref())?,
+            Setting::LogFile(path) => expectb.open_log_file(path.clone())?,
         }
         Ok(false)
     }
@@ -2181,10 +2654,7 @@ impl Cond {
     ///
     /// Returns an error if a side's pieces can't be joined.
     fn holds(&self, expectb: &Expectb) -> Result<bool, ExpectbExecutorError> {
-        let equal = match self.left.single_equals(&self.right, expectb) {
-            Some(equal) => equal,
-            None => self.left.eval(expectb)?.equals(&self.right.eval(expectb)?),
-        };
+        let equal = self.left.equals_expr(&self.right, expectb)?;
         Ok(equal != self.not)
     }
 }
@@ -2242,12 +2712,10 @@ impl fmt::Display for If {
 }
 
 impl Cmd for If {
-    /// Conditions that compare single pieces; the blocks answer for
+    /// Comparing, piece by piece, copies nothing; the blocks answer for
     /// themselves
     fn runs_without_allocating(&self) -> bool {
-        self.branches
-            .iter()
-            .all(|(cond, _)| cond.left.is_single() && cond.right.is_single())
+        true
     }
 
     fn blocks(&self) -> Vec<&Cmds> {
@@ -2315,6 +2783,9 @@ pub struct CallExpr {
     line: usize,
     /// The function, once resolved
     function: Option<FunctionRef>,
+    /// True once resolved if the result and each argument that is joined
+    /// have a longest length, so that their room is made before the run
+    bounded: bool,
 }
 
 impl CallExpr {
@@ -2335,6 +2806,7 @@ impl CallExpr {
             args,
             line,
             function: None,
+            bounded: false,
         }
     }
 
@@ -2347,77 +2819,222 @@ impl CallExpr {
     /// # Returns
     ///
     /// The longest result the function gives, if known.
-    fn resolve(&mut self, r: &mut Resolver) -> Option<u64> {
+    fn resolve(&mut self, r: &mut Resolver) -> Option<Size> {
         let mut kinds = Vec::new();
+        // The longest of each argument that is joined, or nothing
+        let mut joined = Vec::new();
+        let mut args_bounded = true;
+        let mut first_len = None;
         for arg in &mut self.args {
             match arg {
                 CallArg::Value(v) => {
                     // received takes a value of any kind, so its names are
                     // looked up without requiring bytes
-                    for name in v.names_mut() {
-                        r.lookup(name);
+                    let mut len = Some(Size::default());
+                    for piece in &mut v.pieces {
+                        let piece_len = match piece {
+                            Piece::Literal(b) => {
+                                Some(Size::bytes(b.len() as u64))
+                            }
+                            Piece::Name(name) => {
+                                r.lookup(name).and_then(|i| i.max_len)
+                            }
+                            _ => Some(Size::default()),
+                        };
+                        len = resolve::plus(len, piece_len);
+                    }
+                    if kinds.is_empty() {
+                        first_len = len;
+                    }
+                    match (single_value(v), len) {
+                        (true, _) => joined.push(Size::default()),
+                        (false, Some(len)) => joined.push(len),
+                        (false, None) => {
+                            args_bounded = false;
+                            joined.push(Size::default())
+                        }
                     }
                     kinds.push(ArgKind::Value);
                 }
-                CallArg::Word(_) => kinds.push(ArgKind::Word),
+                CallArg::Word(_) => {
+                    joined.push(Size::default());
+                    kinds.push(ArgKind::Word)
+                }
             }
         }
-        let (function, max_len) = r.function(&self.name, self.line, &kinds)?;
+        if self.name == "received" && kinds.is_empty() {
+            r.error(
+                self.line,
+                "received needs the value whose bytes it gives: assign the \
+                 expect or match to a name, or name the timeout, eof or \
+                 otherwise clause's value, and give that",
+            );
+            return None;
+        }
+        if self.name == "truncated" {
+            match self.args.as_slice() {
+                [CallArg::Value(v)] if v.single_name().is_some() => {}
+                _ => {
+                    r.error(
+                        self.line,
+                        "truncated takes the name whose value it asks about",
+                    );
+                    return None;
+                }
+            }
+        }
+        let (function, mut max_len) =
+            r.function(&self.name, self.line, &kinds)?;
+        // received(value) gives the value's bytes
+        if self.name == "received" && kinds.len() == 1 {
+            if let FunctionRef::Table(_) = function {
+                max_len = first_len;
+            }
+        }
         self.function = Some(function);
+        self.bounded = args_bounded && max_len.is_some();
+        r.note_call(max_len, &joined, self.line);
         max_len
     }
 
-    /// Call the function.
+    /// Call the function, putting its result in a buffer. The arguments
+    /// are borrowed from the running script, or joined in room made for
+    /// them before the run, so nothing is allocated if the function
+    /// allocates nothing and the buffer has room.
     ///
     /// # Arguments
     ///
     /// * `expectb` - The running script
-    ///
-    /// # Returns
-    ///
-    /// The bytes it gives.
+    /// * `out`     - Where the result goes
     ///
     /// # Errors
     ///
     /// Returns an error if an argument can't be worked out or the
     /// function fails.
-    fn call(
+    fn call_into(
         &self,
         expectb: &mut Expectb,
-    ) -> Result<Vec<u8>, ExpectbExecutorError> {
-        let mut args = Vec::with_capacity(self.args.len());
-        for arg in &self.args {
-            args.push(match arg {
-                CallArg::Value(v) => Arg::Value(v.eval(expectb)?),
-                CallArg::Word(w) => Arg::Word(w.clone()),
-            });
-        }
-        let ctx = Context {
-            line: self.line,
-            received: expectb.last_received().to_vec(),
-        };
-        let mut out = Vec::new();
-        let result = match &self.function {
-            Some(FunctionRef::Crc(params)) => {
-                crc_body(*params)(&ctx, &args, &mut out)
-            }
-            Some(FunctionRef::Table(name)) => {
-                match expectb.functions_mut().get_mut(name) {
-                    Some(f) => (f.body)(&ctx, &args, &mut out),
-                    None => Err("it isn't in the table the script runs with"
-                        .to_string()),
-                }
-            }
-            None => Err("it wasn't resolved".to_string()),
-        };
-        result.map_err(|e| {
+        out: &mut Vec<u8>,
+    ) -> Result<(), ExpectbExecutorError> {
+        let failed = |e: String| {
             ExpectbExecutorError::FunctionFailed(
                 self.name.clone(),
                 self.line,
                 e,
             )
-        })?;
-        Ok(out)
+        };
+        if self.args.len() > MAX_ARGS {
+            return Err(failed(format!(
+                "it takes at most {} arguments",
+                MAX_ARGS
+            )));
+        }
+        // Numbers and none, written in the script, as values
+        let mut scalars: [Value; MAX_ARGS] =
+            std::array::from_fn(|_| Value::NoneValue);
+        let mut joined = expectb.take_call_args();
+        if joined.len() < self.args.len() {
+            joined.resize_with(self.args.len(), || Value::Bytes(Vec::new()));
+        }
+        let mut prepared = Ok(());
+        for (i, arg) in self.args.iter().enumerate() {
+            let CallArg::Value(v) = arg else {
+                continue;
+            };
+            match v.pieces.as_slice() {
+                [Piece::Name(_)] | [Piece::Kind(_)] => {}
+                [Piece::Number(n)] => scalars[i] = Value::Number(*n),
+                [Piece::NoneValue] => scalars[i] = Value::NoneValue,
+                _ => {
+                    if !matches!(joined[i], Value::Bytes(_)) {
+                        joined[i] = Value::Bytes(Vec::new());
+                    }
+                    if let Value::Bytes(buffer) = &mut joined[i] {
+                        buffer.clear();
+                        prepared = v.join_into(expectb, buffer);
+                    }
+                    if prepared.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let result = prepared.and_then(|_| {
+            let mut functions = expectb.take_functions();
+            let mut list = [Arg::Word(""); MAX_ARGS];
+            for (i, arg) in self.args.iter().enumerate() {
+                list[i] = match arg {
+                    CallArg::Word(w) => Arg::Word(w),
+                    CallArg::Value(v) => match v.pieces.as_slice() {
+                        [Piece::Name(name)] => Arg::Value(name.get(expectb)),
+                        [Piece::Kind(kind)] => Arg::Value(kind),
+                        [Piece::Number(_)] | [Piece::NoneValue] => {
+                            Arg::Value(&scalars[i])
+                        }
+                        _ => Arg::Value(&joined[i]),
+                    },
+                };
+            }
+            let args = &list[..self.args.len()];
+            let ctx = Context { line: self.line };
+            out.clear();
+            let called = match &self.function {
+                Some(FunctionRef::Crc(params)) => crc_call(*params, args, out),
+                Some(FunctionRef::Table(name)) => match functions.get_mut(name)
+                {
+                    Some(f) => (f.body)(&ctx, args, out),
+                    None => Err("it isn't in the table the script runs with"
+                        .to_string()),
+                },
+                None => Err("it wasn't resolved".to_string()),
+            };
+            expectb.put_functions(functions);
+            called.map_err(failed)
+        });
+        expectb.put_call_args(joined);
+        result
+    }
+
+    /// Call the function, putting its result in the room made for calls'
+    /// results, and pass it on.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    /// * `then`    - Given the result
+    ///
+    /// # Errors
+    ///
+    /// As call_into().
+    fn call(
+        &self,
+        expectb: &mut Expectb,
+        then: impl FnOnce(&mut Expectb, Called),
+    ) -> Result<(), ExpectbExecutorError> {
+        // truncated(), and the flag received() passes on, are about the
+        // name, which a function in the table can't see
+        let name = match self.args.as_slice() {
+            [CallArg::Value(v)] => v.single_name().map(|n| n.slot),
+            _ => None,
+        };
+        if self.name == "truncated" {
+            if let Some(slot) = name {
+                let truncated = expectb.is_truncated(slot);
+                then(expectb, Called::Number(truncated as u8 as f64));
+                return Ok(());
+            }
+        }
+        let truncated = match (self.name.as_str(), name) {
+            ("received", Some(slot)) => expectb.is_truncated(slot),
+            _ => false,
+        };
+        let mut out = expectb.take_call_out();
+        let result = self.call_into(expectb, &mut out);
+        if result.is_ok() {
+            then(expectb, Called::Bytes(&out, truncated));
+        }
+        expectb.put_call_out(out);
+        result
     }
 }
 
@@ -2435,6 +3052,34 @@ impl fmt::Display for CallExpr {
         }
         write!(f, ")")
     }
+}
+
+/// What a call gives.
+enum Called<'a> {
+    /// Bytes, and whether they are truncated, as received() passes on
+    Bytes(&'a [u8], bool),
+    /// A number, as truncated() gives: 1 for true, 0 for false
+    Number(f64),
+}
+
+/// Say whether a value given to a function is passed as it is, rather
+/// than joined.
+///
+/// # Arguments
+///
+/// * `v` - The value
+///
+/// # Returns
+///
+/// True for a single name, kind, number or none.
+fn single_value(v: &ValueExpr) -> bool {
+    matches!(
+        v.pieces.as_slice(),
+        [Piece::Name(_)]
+            | [Piece::Kind(_)]
+            | [Piece::Number(_)]
+            | [Piece::NoneValue]
+    )
 }
 
 /// `call f(...);`, whose result isn't kept.
@@ -2466,11 +3111,18 @@ impl fmt::Display for Call {
 }
 
 impl Cmd for Call {
+    /// Arguments and a result with longest lengths, whose room is made
+    /// before the run; the function itself must not allocate, as the
+    /// built-in ones don't
+    fn runs_without_allocating(&self) -> bool {
+        self.call.bounded
+    }
+
     fn execute(
         &self,
         expectb: &mut Expectb,
     ) -> Result<bool, ExpectbExecutorError> {
-        self.call.call(expectb)?;
+        self.call.call(expectb, |_, _| {})?;
         Ok(false)
     }
 
@@ -2540,15 +3192,35 @@ impl Cmd for CrcDecl {
     }
 }
 
+/// Give the longest value a setting can have, in bytes, so that the name
+/// it is assigned to can have room made for it before the run.
+///
+/// # Arguments
+///
+/// * `name` - The setting
+///
+/// # Returns
+///
+/// The number of bytes: the longest host name, as gethostname and DNS
+/// allow, the longest login name, the longest path, or none for a number.
+fn setting_max_len(name: &str) -> u64 {
+    match name {
+        "host" | "peer_host" | "local_host" => 255,
+        "user" => 256,
+        "log_file" => 4096,
+        _ => 0,
+    }
+}
+
 /// What an assignment's value comes from.
 #[derive(Clone)]
 pub enum Source {
     /// A value written in the script
     Value(ValueExpr),
     /// An expect: the bytes it matched, or why it didn't
-    Expect(Expect, bool),
+    Expect(Expect),
     /// A match: the winning try's bytes, or why none won
-    Match(Match, bool),
+    Match(Match),
     /// A loop: the value its break gives
     Loop(Loop),
     /// A call: the function's result
@@ -2556,13 +3228,12 @@ pub enum Source {
     /// An environment variable, read when the script was parsed
     Env(String, Vec<u8>),
     /// A line typed at the terminal: true for echo off, as
-    /// expect_tty_secret; true for unbounded, a line of any length,
-    /// whatever --expect-tty-max says; and the prompt
-    Ask(bool, bool, PrintExpr),
+    /// expect_tty_secret; the longest line taken; and the prompt
+    Ask(bool, Limit, PrintExpr),
     /// A setting
     ConfigGet(String),
-    /// A pattern
-    Pattern(Pattern),
+    /// A pattern, shared with the name it is bound to
+    Pattern(Rc<Pattern>),
 }
 
 /// `$name = ...;`: bind a name to a value.
@@ -2573,7 +3244,7 @@ pub struct Assign {
     /// Where its value comes from
     source: Source,
     /// The longest value it can be, once resolved, if that is known
-    max_len: Option<u64>,
+    max_len: Option<Size>,
 }
 
 impl Assign {
@@ -2598,28 +3269,25 @@ impl Assign {
 
 impl fmt::Display for Assign {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let unbounded = |u: &bool| if *u { "unbounded " } else { "" };
         write!(f, "{} = ", self.target)?;
         match &self.source {
             Source::Value(v) => write!(f, "{};", v),
-            Source::Expect(e, u) => write!(f, "{}{}", unbounded(u), e),
-            Source::Match(m, u) => write!(f, "{}{}", unbounded(u), m),
+            Source::Expect(e) => write!(f, "{}", e),
+            Source::Match(m) => write!(f, "{}", m),
             Source::Loop(l) => write!(f, "{}", l),
             Source::Call(c) => write!(f, "{};", c),
             Source::Env(name, _) => {
                 write!(f, "env {};", crate::value::quote_text(name))
             }
-            Source::Ask(secret, unbounded, prompt) => {
+            Source::Ask(secret, max, prompt) => {
                 let keyword = match secret {
                     true => "expect_tty_secret",
                     false => "expect_tty",
                 };
-                if *unbounded {
-                    write!(f, "unbounded ")?;
-                }
+                write!(f, "{} {}", keyword, max)?;
                 match prompt.pieces.is_empty() {
-                    true => write!(f, "{};", keyword),
-                    false => write!(f, "{} {};", keyword, prompt),
+                    true => write!(f, ";"),
+                    false => write!(f, "{};", prompt),
                 }
             }
             Source::ConfigGet(name) => write!(f, "config {};", name),
@@ -2629,37 +3297,31 @@ impl fmt::Display for Assign {
 }
 
 impl Cmd for Assign {
-    /// A value, expect or match stored in the name's own buffer, made
-    /// before the run as its longest length is known; an environment
-    /// variable; or a setting that is a number
+    /// A value stored in the name's own buffer, made before the run, as
+    /// its longest length is known: a value, expect, match, call, line
+    /// typed or setting; a loop, whose breaks answer for themselves; an
+    /// environment variable; or a pattern, which is shared
     fn runs_without_allocating(&self) -> bool {
         match &self.source {
             Source::Value(_) => self.max_len.is_some(),
-            Source::Expect(e, _) => {
+            Source::Expect(e) => {
                 e.runs_without_allocating() && self.max_len.is_some()
             }
-            Source::Match(m, _) => {
+            Source::Match(m) => {
                 m.runs_without_allocating() && self.max_len.is_some()
             }
-            Source::Env(..) => true,
-            Source::ConfigGet(name) => matches!(
-                name.as_str(),
-                "timeout"
-                    | "max_retries"
-                    | "log_user"
-                    | "nocase"
-                    | "continue_timer"
-                    | "read_size"
-                    | "max_match_memory"
-                    | "expect_tty_max"
-            ),
-            _ => false,
+            Source::Call(c) => c.bounded,
+            Source::Ask(..) => self.max_len.is_some(),
+            Source::Loop(_)
+            | Source::Env(..)
+            | Source::ConfigGet(_)
+            | Source::Pattern(_) => true,
         }
     }
 
     fn blocks(&self) -> Vec<&Cmds> {
         match &self.source {
-            Source::Match(m, _) => m.blocks(),
+            Source::Match(m) => m.blocks(),
             Source::Loop(l) => l.blocks(),
             _ => Vec::new(),
         }
@@ -2676,11 +3338,11 @@ impl Cmd for Assign {
                 v.store(expectb, slot)?;
                 return Ok(false);
             }
-            Source::Expect(e, _) => {
+            Source::Expect(e) => {
                 e.store(expectb, slot)?;
                 return Ok(false);
             }
-            Source::Match(m, _) => return m.run(expectb, Some(slot)),
+            Source::Match(m) => return m.run(expectb, Some(slot)),
             Source::Env(_, bytes) => {
                 expectb.store_bytes(slot, BytesKind::Bytes, bytes);
                 return Ok(false);
@@ -2690,24 +3352,47 @@ impl Cmd for Assign {
                 // The loop's break has bound its value
                 return Ok(false);
             }
-            Source::Call(c) => Value::Bytes(c.call(expectb)?),
-            Source::Ask(secret, unbounded, prompt) => {
-                let prompt = prompt.eval(expectb)?;
-                let max = match unbounded {
-                    true => None,
-                    false => expectb.expect_tty_max(),
-                };
-                Value::Bytes(crate::ask::expect_tty(&prompt, *secret, max)?)
+            Source::Call(c) => {
+                c.call(expectb, |expectb, called| match called {
+                    Called::Bytes(out, truncated) => {
+                        expectb.store_bytes(slot, BytesKind::Bytes, out);
+                        expectb.set_truncated(slot, truncated);
+                    }
+                    Called::Number(n) => {
+                        expectb.set_value(slot, Value::Number(n))
+                    }
+                })?;
+                return Ok(false);
+            }
+            Source::Ask(secret, max, prompt) => {
+                prompt.check(expectb)?;
+                let max = max.bytes(expectb.expect_tty_max());
+                // The line is read into the scratch buffer, as the prompt
+                // may show the name's own value
+                let mut line = expectb.take_scratch();
+                let result = crate::ask::expect_tty(
+                    |out| prompt.write_to(expectb, out),
+                    *secret,
+                    max,
+                    &mut line,
+                );
+                if result.is_ok() {
+                    expectb.store_bytes(slot, BytesKind::Bytes, &line);
+                }
+                expectb.put_scratch(line);
+                result?;
+                return Ok(false);
             }
             Source::ConfigGet(name) => {
-                expectb.setting(name).ok_or_else(|| {
-                    ExpectbExecutorError::AtLine(
+                if !expectb.store_setting(slot, name) {
+                    return Err(ExpectbExecutorError::AtLine(
                         self.target.line,
                         format!("no setting \"{}\"", name),
-                    )
-                })?
+                    ));
+                }
+                return Ok(false);
             }
-            Source::Pattern(p) => Value::Pattern(p.clone()),
+            Source::Pattern(p) => Value::Pattern(Rc::clone(p)),
         };
         expectb.set_value(self.target.slot, value);
         Ok(false)
@@ -2717,40 +3402,36 @@ impl Cmd for Assign {
         let line = self.target.line;
         let (ty, max_len) = match &mut self.source {
             Source::Value(v) => (NameType::Value, resolve_value(r, v)),
-            Source::Expect(e, unbounded) => {
-                e.compiled.pattern.resolve(r);
-                let max =
-                    check_capture(r, &e.compiled.pattern, *unbounded, line);
-                e.options.check(r, max);
-                (NameType::Value, max)
-            }
-            Source::Match(m, unbounded) => {
-                m.resolve_match(r, line);
-                let max = m.max_len(r);
-                if max.is_none() && !*unbounded {
-                    r.error(
-                        line,
-                        "a try of this match has no longest match, so \
-                         assigning the match needs unbounded",
-                    );
-                }
-                (NameType::Value, max)
+            Source::Expect(e) => (NameType::Value, e.resolve_expect(r, true)),
+            Source::Match(m) => {
+                // The match binds the name once its patterns are
+                // resolved, so that its clauses see it
+                self.max_len = m.resolve_match(r, Some(&mut self.target));
+                return;
             }
             Source::Loop(l) => {
                 // The loop's breaks give the value, so its slot is made
                 // first, and the name bound once the loop is resolved
-                let slot = r.new_slot(NameType::Value, None);
+                let slot = r.new_slot(NameType::Value, Some(Size::default()));
                 l.resolve_loop(r, Some(slot));
                 r.bind(&mut self.target, slot);
                 return;
             }
             Source::Call(c) => (NameType::Value, c.resolve(r)),
             Source::Env(_, bytes) => {
-                (NameType::Value, Some(bytes.len() as u64))
+                (NameType::Value, Some(Size::bytes(bytes.len() as u64)))
             }
-            Source::Ask(_, _, prompt) => {
+            Source::Ask(_, max, prompt) => {
                 resolve_print(r, prompt);
-                (NameType::Value, None)
+                let max = match max {
+                    Limit::Default => Some(Size::tty_max()),
+                    Limit::Bytes(n) => Some(Size::bytes(*n)),
+                    Limit::Unbounded => None,
+                };
+                if let Some(max) = max {
+                    r.note_size(max, line);
+                }
+                (NameType::Value, max)
             }
             Source::ConfigGet(name) => {
                 if !SETTINGS.contains(&name.as_str())
@@ -2758,12 +3439,17 @@ impl Cmd for Assign {
                 {
                     r.error(line, &format!("no setting \"{}\"", name));
                 }
-                (NameType::Value, None)
+                (NameType::Value, Some(Size::bytes(setting_max_len(name))))
             }
             Source::Pattern(p) => {
+                let p = Rc::make_mut(p);
                 p.resolve(r);
                 let max = p.max_len(r);
-                (NameType::Pattern, max)
+                let insts = pattern_insts(r, p);
+                self.max_len = max;
+                r.bind_new(&mut self.target, NameType::Pattern, max);
+                r.set_slot_insts(self.target.slot, insts);
+                return;
             }
         };
         self.max_len = max_len;
@@ -2772,8 +3458,8 @@ impl Cmd for Assign {
 
     fn match_sizing(&self) -> MatchSizing {
         match &self.source {
-            Source::Expect(e, _) => e.match_sizing(),
-            Source::Match(m, _) => m.match_sizing(),
+            Source::Expect(e) => e.match_sizing(),
+            Source::Match(m) => m.match_sizing(),
             Source::Loop(l) => l.match_sizing(),
             _ => MatchSizing::default(),
         }
@@ -2786,10 +3472,16 @@ impl Cmd for Assign {
 pub struct Extra {
     /// The tries
     tries: Vec<Try>,
-    /// The commands run on a timeout, if any
-    timeout: Option<Cmds>,
-    /// The commands run at the end of the input, if any
-    eof: Option<Cmds>,
+    /// What to do on a timeout, if anything
+    timeout: Option<Clause>,
+    /// What to do at the end of the input, if anything
+    eof: Option<Clause>,
+    /// True if a clause binds a name to what came, so it is kept
+    keep: bool,
+    /// The longest match of its tries, once resolved, if known
+    max_len: Option<Size>,
+    /// True if all its tries are anchored with `^`, once resolved
+    anchored: bool,
 }
 
 impl Extra {
@@ -2798,25 +3490,28 @@ impl Extra {
     /// # Arguments
     ///
     /// * `tries`   - The tries
-    /// * `timeout` - The commands run on a timeout, if any
-    /// * `eof`     - The commands run at the end of the input, if any
+    /// * `timeout` - What to do on a timeout, if anything
+    /// * `eof`     - What to do at the end of the input, if anything
     ///
     /// # Returns
     ///
     /// What it adds.
     pub fn new(
         tries: Vec<Try>,
-        timeout: Option<Cmds>,
-        eof: Option<Cmds>,
+        timeout: Option<Clause>,
+        eof: Option<Clause>,
     ) -> Extra {
         Extra {
             tries,
             timeout,
             eof,
+            keep: false,
+            max_len: Some(Size::default()),
+            anchored: true,
         }
     }
 
-    /// Give the commands for a timeout or the end of the input.
+    /// Give the clause for a timeout or the end of the input.
     ///
     /// # Arguments
     ///
@@ -2824,8 +3519,8 @@ impl Extra {
     ///
     /// # Returns
     ///
-    /// The commands, if any.
-    fn clause(&self, eof: bool) -> Option<&Cmds> {
+    /// The clause, if any.
+    fn clause(&self, eof: bool) -> Option<&Clause> {
         match eof {
             true => self.eof.as_ref(),
             false => self.timeout.as_ref(),
@@ -2833,21 +3528,21 @@ impl Extra {
     }
 }
 
-/// How matching with every clause went.
 /// The clauses of a command that run when no try wins.
 #[derive(Clone, Copy, Default)]
 struct Ends<'a> {
-    /// The commands for when nothing matched, or it was cut short and no
+    /// The clause for when nothing matched, or it was cut short and no
     /// clause below is for that
-    otherwise: Option<&'a Cmds>,
-    /// The commands for a timeout, or the reads running out
-    timeout: Option<&'a Cmds>,
-    /// The commands for the end of the input
-    eof: Option<&'a Cmds>,
-    /// True if a clause calls received(), so what came must be kept
+    otherwise: Option<&'a Clause>,
+    /// The clause for a timeout, or the reads running out
+    timeout: Option<&'a Clause>,
+    /// The clause for the end of the input
+    eof: Option<&'a Clause>,
+    /// True if a clause binds a name to what came, so it must be kept
     keep: bool,
 }
 
+/// How matching with every clause went.
 enum Ran {
     /// A try won, or a clause handled what happened: whether a break left
     /// the block
@@ -2871,6 +3566,8 @@ enum Ran {
 /// * `target`    - The slot the command's value goes in, if it is
 ///                 assigned
 /// * `options`   - How the command matches
+/// * `sizes`     - The longest match of the command's own tries, if
+///                 known, and whether they are all anchored with `^`
 ///
 /// # Returns
 ///
@@ -2879,6 +3576,7 @@ enum Ran {
 /// # Errors
 ///
 /// Returns an error if a read or a command fails, or expect continue.
+#[allow(clippy::too_many_arguments)]
 fn run_clauses(
     expectb: &mut Expectb,
     own: &[Try],
@@ -2886,56 +3584,54 @@ fn run_clauses(
     ends: Ends,
     target: Option<usize>,
     options: &MatchOptions,
+    sizes: (Option<Size>, bool),
 ) -> Result<Ran, ExpectbExecutorError> {
     let assigned = target.is_some();
     let (before, after) = match assigned {
         true => (None, None),
         false => expectb.extras(),
     };
-    // Without expect_before and expect_after, the command's own tries are
-    // used as they are, so that nothing is allocated
+    // Without expect_before and expect_after, the command's own program
+    // is used as it is
     let extras = before.is_some() || after.is_some();
-    let mut joined: Vec<&Try> = Vec::new();
-    if extras {
-        if let Some(before) = &before {
-            joined.extend(before.tries.iter());
-        }
-        joined.extend(own.iter());
-        if let Some(after) = &after {
-            joined.extend(after.tries.iter());
-        }
-    }
-    let try_at = |i: usize| -> &Try {
-        match extras {
-            true => joined[i],
-            false => &own[i],
-        }
+    let horns = Horns {
+        before: before.as_deref().map_or(&[], |b| b.tries.as_slice()),
+        own,
+        after: after.as_deref().map_or(&[], |a| a.tries.as_slice()),
     };
-    let count = if extras { joined.len() } else { own.len() };
     let compiled = match extras {
         false => program,
         true => &None,
     };
-    let patterns: Vec<&Pattern> = match compiled {
-        Some(_) => Vec::new(),
-        None => (0..count).map(|i| &try_at(i).pattern).collect(),
-    };
-    let program = program_now(expectb, compiled, &patterns)?;
     // What came is kept when it is wanted: for a capture, the command's
-    // value, or received() in one of the command's clauses or one of
+    // value, or a name one of the command's clauses binds, or one of
     // expect_before's or expect_after's
     let capturing = assigned
-        || before.is_some()
-        || after.is_some()
         || ends.keep
-        || (0..count).any(|i| try_at(i).capture.is_some());
-    if capturing {
-        expectb.start_capture();
+        || before.as_deref().is_some_and(|b| b.keep)
+        || after.as_deref().is_some_and(|a| a.keep)
+        || (0..horns.len()).any(|i| horns.at(i).capture.is_some());
+    // expect_before's and expect_after's tries are matched with the
+    // command's own, so what is kept is for all of them
+    let (mut max_len, mut anchored) = sizes;
+    for extra in [&before, &after].into_iter().flatten() {
+        max_len = resolve::most(max_len, extra.max_len);
+        anchored = anchored && extra.anchored;
     }
-    let outcome = expectb.run_matcher(&program, options);
-    match capturing {
-        true => expectb.end_capture(),
-        false => expectb.set_last_received(&[]),
+    let keep = options.keep(expectb, max_len, anchored);
+    if capturing {
+        expectb.start_capture(keep);
+    }
+    let outcome = match_with(
+        expectb,
+        compiled,
+        horns.len(),
+        |i| &horns.at(i).pattern,
+        options,
+        keep,
+    );
+    if capturing {
+        expectb.end_capture();
     }
     let outcome = outcome?;
     let kind = match outcome.winner {
@@ -2949,7 +3645,7 @@ fn run_clauses(
     }
 
     if let Some(horn) = outcome.winner {
-        let one_try = try_at(horn);
+        let one_try = horns.at(horn);
         if let Some(name) = &one_try.capture {
             expectb.store_capture(name.slot, BytesKind::Bytes);
         }
@@ -2970,7 +3666,7 @@ fn run_clauses(
     // it, if it has one
     if assigned && stopped {
         let left = match own_end {
-            Some(cmds) => cmds.execute(expectb)?,
+            Some(clause) => clause.execute(expectb, kind)?,
             None => false,
         };
         return Ok(Ran::Done(left));
@@ -2990,8 +3686,8 @@ fn run_clauses(
                 .and_then(|a| a.clause(eof))
         });
     match handler {
-        Some(cmds) => {
-            let left = cmds.execute(expectb)?;
+        Some(clause) => {
+            let left = clause.execute(expectb, kind)?;
             Ok(Ran::Done(left))
         }
         None => Ok(Ran::Unhandled(outcome)),
@@ -3005,8 +3701,15 @@ fn run_clauses(
 pub struct ExpectExtra {
     /// True for expect_after, false for expect_before
     after: bool,
-    /// What it adds
-    extra: Extra,
+    /// What it adds, shared with the running script, which holds it while
+    /// it applies, or None if it adds nothing
+    extra: Option<Rc<Extra>>,
+    /// The line it is on
+    line: usize,
+    /// True once resolved if its tries compile into a program of known
+    /// size, their captures have longest lengths and, if a clause calls
+    /// received(), so do their matches
+    bounded: bool,
 }
 
 impl ExpectExtra {
@@ -3016,12 +3719,21 @@ impl ExpectExtra {
     ///
     /// * `after` - True for expect_after, false for expect_before
     /// * `extra` - What it adds
+    /// * `line`  - The line it is on
     ///
     /// # Returns
     ///
     /// The statement.
-    pub fn new(after: bool, extra: Extra) -> ExpectExtra {
-        ExpectExtra { after, extra }
+    pub fn new(after: bool, extra: Extra, line: usize) -> ExpectExtra {
+        let empty = extra.tries.is_empty()
+            && extra.timeout.is_none()
+            && extra.eof.is_none();
+        ExpectExtra {
+            after,
+            extra: (!empty).then(|| Rc::new(extra)),
+            line,
+            bounded: false,
+        }
     }
 }
 
@@ -3032,47 +3744,97 @@ impl fmt::Display for ExpectExtra {
             false => "expect_before",
         };
         write!(f, "{} {{", keyword)?;
-        for one_try in &self.extra.tries {
-            write!(f, " {}", one_try)?;
-        }
-        if let Some(cmds) = &self.extra.timeout {
-            write!(f, " timeout ")?;
-            fmt_block(f, cmds)?;
-        }
-        if let Some(cmds) = &self.extra.eof {
-            write!(f, " eof ")?;
-            fmt_block(f, cmds)?;
+        if let Some(extra) = &self.extra {
+            for one_try in &extra.tries {
+                write!(f, " {}", one_try)?;
+            }
+            if let Some(clause) = &extra.timeout {
+                write!(f, " timeout {}", clause)?;
+            }
+            if let Some(clause) = &extra.eof {
+                write!(f, " eof {}", clause)?;
+            }
         }
         write!(f, " }}")
     }
 }
 
 impl Cmd for ExpectExtra {
+    /// Sharing what it adds copies nothing; the commands it adds to match
+    /// with its tries in room made before the run
+    fn runs_without_allocating(&self) -> bool {
+        self.extra.is_none() || self.bounded
+    }
+
+    fn blocks(&self) -> Vec<&Cmds> {
+        let mut blocks = Vec::new();
+        if let Some(extra) = &self.extra {
+            blocks.extend(extra.tries.iter().map(|t| &t.cmds));
+            blocks.extend(
+                [&extra.timeout, &extra.eof]
+                    .into_iter()
+                    .flatten()
+                    .map(|c| &c.cmds),
+            );
+        }
+        blocks
+    }
+
     fn execute(
         &self,
         expectb: &mut Expectb,
     ) -> Result<bool, ExpectbExecutorError> {
-        let e = &self.extra;
-        let extra = match e.tries.is_empty()
-            && e.timeout.is_none()
-            && e.eof.is_none()
-        {
-            true => None,
-            false => Some(Rc::new(e.clone())),
-        };
-        expectb.set_extra(self.after, extra);
+        expectb.set_extra(self.after, self.extra.clone());
         Ok(false)
     }
 
+    fn match_sizing(&self) -> MatchSizing {
+        let mut sizing = MatchSizing::default();
+        for block in self.blocks() {
+            sizing.combine(&block.match_sizing());
+        }
+        sizing
+    }
+
     fn resolve(&mut self, r: &mut Resolver) {
-        for one_try in &mut self.extra.tries {
-            one_try.resolve_try(r, 0);
+        let Some(extra) = &mut self.extra else {
+            return;
+        };
+        let extra = Rc::get_mut(extra)
+            .expect("internal error: expect_before is shared while parsing");
+        for one_try in &mut extra.tries {
+            one_try.pattern.resolve(r);
         }
-        if let Some(cmds) = &mut self.extra.timeout {
-            resolve_clause(r, cmds);
+        let insts = horns_insts(r, extra.tries.iter().map(|t| &t.pattern));
+        let max_len = tries_max_len(r, &extra.tries);
+        extra.max_len = max_len;
+        extra.anchored = extra.tries.iter().all(|t| t.pattern.anchored());
+        // What its clauses' names keep is what the command it is added to
+        // keeps, which keeps to the default
+        let (_, window) = Limit::Default.sizes(max_len, extra.anchored);
+        for one_try in &mut extra.tries {
+            one_try.resolve_body(r, Limit::Default);
         }
-        if let Some(cmds) = &mut self.extra.eof {
-            resolve_clause(r, cmds);
+        for clause in [&mut extra.timeout, &mut extra.eof].into_iter().flatten()
+        {
+            clause.to_default = true;
+            clause.resolve(r, Some(Size::match_max()));
+        }
+        extra.keep = [&extra.timeout, &extra.eof]
+            .into_iter()
+            .flatten()
+            .any(|c| c.name.is_some())
+            || extra.tries.iter().any(|t| t.capture.is_some());
+        self.bounded = insts.is_some() && extra.tries.iter().all(Try::bounded);
+        r.note_extra(
+            self.after,
+            insts.unwrap_or_default(),
+            extra.tries.len() as u64,
+            self.line,
+        );
+        r.note_capture(window, true, self.line, extra.keep);
+        if extra.keep {
+            r.note_extras_keep(self.line);
         }
     }
 }

@@ -5,9 +5,8 @@
 //! quantifiers of Perl. docs/matching.md gives the reasons for the design
 //! and expectb(1) describes how patterns match.
 
-use crate::resolve::Resolver;
-use crate::value::{NameRef, NameType, Value};
-use crate::{Expectb, ExpectbExecutorError};
+use crate::resolve::{Resolver, Size};
+use crate::value::{NameRef, NameType};
 use std::fmt;
 
 /// One byte position in a hex string: the set of input bytes it matches.
@@ -96,6 +95,10 @@ pub enum Pattern {
     Any,
     /// `$`, the end of the input that has arrived so far, as in expect(1)
     End,
+    /// `^`, the first byte the command looks at: a pattern starting with
+    /// it is anchored there, as in expect(1), rather than found anywhere
+    /// in what comes
+    Start,
     /// A name: the bytes it holds, matched exactly, or the pattern it
     /// holds. It is filled in when the command runs.
     Name(NameRef),
@@ -180,6 +183,29 @@ impl Pattern {
         matches!(self, Pattern::Concat(parts) if parts.is_empty())
     }
 
+    /// Say whether every match of the pattern starts with `^`, so that it
+    /// is only tried at the first byte the command looks at, rather than
+    /// searched for. A name is taken as not anchored, as its value can
+    /// change.
+    ///
+    /// # Returns
+    ///
+    /// True if it is anchored.
+    pub fn anchored(&self) -> bool {
+        match self {
+            Pattern::Start => true,
+            Pattern::Concat(parts) => {
+                parts.first().is_some_and(Pattern::anchored)
+            }
+            Pattern::Alt(parts) => {
+                !parts.is_empty() && parts.iter().all(Pattern::anchored)
+            }
+            Pattern::Group(sub) => sub.anchored(),
+            Pattern::Repeat { sub, min, .. } => *min > 0 && sub.anchored(),
+            _ => false,
+        }
+    }
+
     /// Say whether the pattern uses names, so that it must be filled in
     /// with their values each time its command runs.
     ///
@@ -230,91 +256,33 @@ impl Pattern {
     ///
     /// The number of bytes, or None if there is no limit or it can't be
     /// known.
-    pub fn max_len(&self, r: &Resolver) -> Option<u64> {
+    pub fn max_len(&self, r: &Resolver) -> Option<Size> {
         match self {
-            Pattern::Literal(atoms) => Some(atoms.len() as u64),
-            Pattern::Any => Some(1),
-            Pattern::End => Some(0),
+            Pattern::Literal(atoms) => Some(Size::bytes(atoms.len() as u64)),
+            Pattern::Any => Some(Size::bytes(1)),
+            Pattern::End | Pattern::Start => Some(Size::default()),
             Pattern::Name(name) if name.slot == usize::MAX => None,
             Pattern::Name(name) => r.slot(name.slot).max_len,
             Pattern::Concat(parts) => {
-                parts.iter().try_fold(0u64, |total, p| {
-                    Some(total.saturating_add(p.max_len(r)?))
+                parts.iter().try_fold(Size::default(), |total, p| {
+                    Some(total.plus(p.max_len(r)?))
                 })
             }
-            Pattern::Alt(parts) => parts
-                .iter()
-                .try_fold(0u64, |most, p| Some(most.max(p.max_len(r)?))),
+            Pattern::Alt(parts) => {
+                parts.iter().try_fold(Size::default(), |most, p| {
+                    Some(most.most(p.max_len(r)?))
+                })
+            }
             Pattern::Group(sub) => sub.max_len(r),
             Pattern::Repeat { sub, max, .. } => {
                 let sub = sub.max_len(r)?;
                 match max {
-                    None if sub == 0 => Some(0),
+                    None if sub == Size::default() => Some(sub),
                     None => None,
-                    Some(max) => Some(sub.saturating_mul(*max as u64)),
+                    Some(max) => Some(sub.times(*max as u64)),
                 }
             }
         }
-    }
-
-    /// Fill in the names a pattern uses with their values: bytes become
-    /// literals, and a pattern is put in place.
-    ///
-    /// # Arguments
-    ///
-    /// * `expectb` - The running script
-    ///
-    /// # Returns
-    ///
-    /// The pattern with no names.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a name holds a value that isn't bytes or a
-    /// pattern.
-    pub fn substitute(
-        &self,
-        expectb: &Expectb,
-    ) -> Result<Pattern, ExpectbExecutorError> {
-        Ok(match self {
-            Pattern::Name(name) => match name.get(expectb) {
-                Value::Bytes(bytes) => Pattern::bytes(bytes),
-                Value::Pattern(p) => Pattern::Group(Box::new(p.clone())),
-                other => {
-                    return Err(ExpectbExecutorError::NotBytes(
-                        name.to_string(),
-                        other.kind_word().to_string(),
-                    ))
-                }
-            },
-            Pattern::Concat(parts) => Pattern::Concat(
-                parts
-                    .iter()
-                    .map(|p| p.substitute(expectb))
-                    .collect::<Result<_, _>>()?,
-            ),
-            Pattern::Alt(parts) => Pattern::Alt(
-                parts
-                    .iter()
-                    .map(|p| p.substitute(expectb))
-                    .collect::<Result<_, _>>()?,
-            ),
-            Pattern::Group(sub) => {
-                Pattern::Group(Box::new(sub.substitute(expectb)?))
-            }
-            Pattern::Repeat {
-                sub,
-                min,
-                max,
-                lazy,
-            } => Pattern::Repeat {
-                sub: Box::new(sub.substitute(expectb)?),
-                min: *min,
-                max: *max,
-                lazy: *lazy,
-            },
-            other => other.clone(),
-        })
     }
 
     /// Say whether a name holds a pattern, once resolved, for the type
@@ -343,30 +311,49 @@ impl Pattern {
     }
 }
 
+/// Write items with a separator between them, without joining them in a
+/// string first.
+///
+/// # Arguments
+///
+/// * `f`     - Where to write
+/// * `items` - The items
+/// * `sep`   - The separator
+///
+/// # Errors
+///
+/// Returns an error if writing fails.
+fn write_joined<T: fmt::Display>(
+    f: &mut fmt::Formatter<'_>,
+    items: &[T],
+    sep: &str,
+) -> fmt::Result {
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            write!(f, "{}", sep)?;
+        }
+        write!(f, "{}", item)?;
+    }
+    Ok(())
+}
+
 impl fmt::Display for Pattern {
     /// Write the pattern in script syntax. A literal is always written as
     /// a hex string, and an empty pattern as `[]`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Pattern::Literal(atoms) => {
-                let atoms: Vec<String> =
-                    atoms.iter().map(|a| a.to_string()).collect();
-                write!(f, "[{}]", atoms.join(" "))
+                write!(f, "hex [")?;
+                write_joined(f, atoms, " ")?;
+                write!(f, "]")
             }
             Pattern::Any => write!(f, "."),
             Pattern::End => write!(f, "$"),
+            Pattern::Start => write!(f, "^"),
             Pattern::Name(name) => write!(f, "{}", name),
-            Pattern::Concat(parts) if parts.is_empty() => write!(f, "[]"),
-            Pattern::Concat(parts) => {
-                let parts: Vec<String> =
-                    parts.iter().map(|p| p.to_string()).collect();
-                write!(f, "{}", parts.join(" "))
-            }
-            Pattern::Alt(parts) => {
-                let parts: Vec<String> =
-                    parts.iter().map(|p| p.to_string()).collect();
-                write!(f, "{}", parts.join(" | "))
-            }
+            Pattern::Concat(parts) if parts.is_empty() => write!(f, "hex []"),
+            Pattern::Concat(parts) => write_joined(f, parts, " "),
+            Pattern::Alt(parts) => write_joined(f, parts, " | "),
             Pattern::Group(sub) => write!(f, "( {} )", sub),
             Pattern::Repeat {
                 sub,
@@ -464,8 +451,8 @@ mod tests {
         ]);
         assert_eq!(
             p.to_string(),
-            "[02] ( [6f 6b] | [e0:f0] ) .{2} .*? [30-39]{1,3} [03]{2,}"
+            "hex [02] ( hex [6f 6b] | hex [e0:f0] ) .{2} .*? hex [30-39]{1,3} hex [03]{2,}"
         );
-        assert_eq!(Pattern::empty().to_string(), "[]");
+        assert_eq!(Pattern::empty().to_string(), "hex []");
     }
 }

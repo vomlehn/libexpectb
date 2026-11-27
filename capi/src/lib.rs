@@ -16,7 +16,7 @@ use libexpectb::parse::{
     compile_with_options, CompileOptions, Overrides, DEFAULT_MAX_MATCH_MEMORY,
 };
 use libexpectb::value::Value;
-use libexpectb::{cmd::Cmds, Ending, Expectb, RunOptions};
+use libexpectb::{cmd::Cmds, Ending, Expectb, RunOptions, DEFAULT_MATCH_MAX};
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_double, c_int};
@@ -124,6 +124,13 @@ pub struct eb_options {
     /// a script whose commands or I/O object would allocate while it runs
     /// is refused; the run itself isn't checked
     pub mem_alloc: c_int,
+    /// The most an expect or match keeps of what came, unless it gives
+    /// its own max, or a negative number for no limit, as --match-max
+    pub match_max: i64,
+    /// The longest line expect_tty and expect_tty_secret take, unless
+    /// they give their own max, or a negative number for no limit, as
+    /// --expect-tty-max
+    pub expect_tty_max: i64,
 }
 
 /// Memory may be allocated at any time
@@ -214,7 +221,8 @@ unsafe fn value(value: &eb_value) -> Option<Value> {
 
 /// Set options to their defaults, which are expectb's, and expect(1)'s:
 /// the I/O object's read size, a ten-second timeout, no limit on reads,
-/// log_user on, and no trace or interactive session.
+/// log_user on, no trace or interactive session, 2000 bytes kept of what
+/// came and no limit on a line typed.
 ///
 /// # Safety
 ///
@@ -230,6 +238,8 @@ pub unsafe extern "C" fn eb_options_init(options: *mut eb_options) {
             verbose: 0,
             interact: 0,
             mem_alloc: EB_MEM_ALLOC_ANY,
+            match_max: DEFAULT_MATCH_MAX as i64,
+            expect_tty_max: -1,
         };
     }
 }
@@ -529,7 +539,8 @@ fn run(
         timeout,
         verbose: (options.verbose != 0) as u8,
         log_user: options.log_user != 0,
-        expect_tty_max: None,
+        match_max: usize::try_from(options.match_max).ok(),
+        expect_tty_max: usize::try_from(options.expect_tty_max).ok(),
         mem_alloc,
         // A C program doesn't install the counting allocator, so the run
         // isn't checked

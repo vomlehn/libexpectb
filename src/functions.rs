@@ -20,23 +20,28 @@ pub enum ArgKind {
     Word,
 }
 
-/// An argument given to a function.
-#[derive(Clone, Debug)]
-pub enum Arg {
+/// The most arguments a function may take, so that a call's arguments fit
+/// in room on the stack and calling allocates nothing
+pub const MAX_ARGS: usize = 16;
+
+/// An argument given to a function, borrowed from the running script, so
+/// that calling copies nothing.
+#[derive(Clone, Copy, Debug)]
+pub enum Arg<'a> {
     /// A value
-    Value(Value),
+    Value(&'a Value),
     /// A word
-    Word(String),
+    Word(&'a str),
 }
 
-impl Arg {
+impl<'a> Arg<'a> {
     /// Give the bytes of a value argument, of any kind but a number, none
     /// or a pattern.
     ///
     /// # Returns
     ///
     /// The bytes, or an empty slice for a word or a value without bytes.
-    pub fn bytes(&self) -> &[u8] {
+    pub fn bytes(&self) -> &'a [u8] {
         match self {
             Arg::Value(v) => v.received().unwrap_or(&[]),
             Arg::Word(_) => &[],
@@ -48,7 +53,7 @@ impl Arg {
     /// # Returns
     ///
     /// The value, or None for a word.
-    pub fn value(&self) -> Option<&Value> {
+    pub fn value(&self) -> Option<&'a Value> {
         match self {
             Arg::Value(v) => Some(v),
             Arg::Word(_) => None,
@@ -60,7 +65,7 @@ impl Arg {
     /// # Returns
     ///
     /// The word, or None for a value.
-    pub fn word(&self) -> Option<&str> {
+    pub fn word(&self) -> Option<&'a str> {
         match self {
             Arg::Word(w) => Some(w),
             Arg::Value(_) => None,
@@ -72,9 +77,6 @@ impl Arg {
 pub struct Context {
     /// The line of the call
     pub line: usize,
-    /// The bytes the last expect or match took in, as expect(1)'s
-    /// $expect_out(buffer), for received() with no argument
-    pub received: Vec<u8>,
 }
 
 /// The type of a function's body: given the context and the arguments,
@@ -152,6 +154,7 @@ const KEYWORDS: &[&str] = &[
     "try",
     "unbounded",
     "within",
+    "max",
     "control",
     "memory",
     "io",
@@ -187,17 +190,31 @@ impl Functions {
             .add(
                 "received",
                 vec![ArgKind::Value],
-                0,
+                1,
                 None,
-                Box::new(|ctx, args, out| {
-                    match args.first() {
-                        Some(arg) => out.extend_from_slice(arg.bytes()),
-                        None => out.extend_from_slice(&ctx.received),
+                Box::new(|_, args, out| {
+                    if let Some(arg) = args.first() {
+                        out.extend_from_slice(arg.bytes());
                     }
                     Ok(())
                 }),
             )
             .expect("internal error: received");
+        // truncated(name) is worked out from the name, which a function in
+        // the table can't see, so the call does it; this entry gives its
+        // arguments, and a number has no bytes
+        functions
+            .add(
+                "truncated",
+                vec![ArgKind::Value],
+                1,
+                Some(0),
+                Box::new(|_, _, _| {
+                    Err("truncated takes the name whose value it asks about"
+                        .to_string())
+                }),
+            )
+            .expect("internal error: truncated");
         functions
             .add(
                 "timestamp",
@@ -237,8 +254,9 @@ impl Functions {
     ///
     /// # Errors
     ///
-    /// Returns an error if the name is taken, isn't a valid name, or if
-    /// `min_args` is more than the number of arguments.
+    /// Returns an error if the name is taken, isn't a valid name, if it
+    /// takes more than MAX_ARGS arguments, or if `min_args` is more than
+    /// the number of arguments.
     pub fn add(
         &mut self,
         name: &str,
@@ -262,6 +280,12 @@ impl Functions {
             return Err(AddError(format!(
                 "\"{}\" is already a function, and can't be replaced",
                 name
+            )));
+        }
+        if args.len() > MAX_ARGS {
+            return Err(AddError(format!(
+                "\"{}\" takes more than {} arguments",
+                name, MAX_ARGS
             )));
         }
         if min_args > args.len() {
@@ -402,18 +426,36 @@ impl CrcParams {
 ///
 /// The function's body.
 pub fn crc_body(params: CrcParams) -> FunctionBody {
-    Box::new(move |_, args, out| {
-        let crc = params.compute(args[0].bytes());
-        let len = params.bytes();
-        let big = crc.to_be_bytes();
-        let be = &big[16 - len..];
-        match args[1].word() {
-            Some("be") => out.extend_from_slice(be),
-            Some("le") => out.extend(be.iter().rev()),
-            _ => return Err("the byte order must be be or le".to_string()),
-        }
-        Ok(())
-    })
+    Box::new(move |_, args, out| crc_call(params, args, out))
+}
+
+/// Compute a CRC of a call's first argument, in the byte order its second
+/// names, without allocating if the result has room.
+///
+/// # Arguments
+///
+/// * `params` - The CRC's parameters
+/// * `args`   - The arguments: the bytes, and be or le
+/// * `out`    - Where the CRC goes
+///
+/// # Errors
+///
+/// Returns an error if the byte order isn't be or le.
+pub fn crc_call(
+    params: CrcParams,
+    args: &[Arg],
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let crc = params.compute(args[0].bytes());
+    let len = params.bytes();
+    let big = crc.to_be_bytes();
+    let be = &big[16 - len..];
+    match args[1].word() {
+        Some("be") => out.extend_from_slice(be),
+        Some("le") => out.extend(be.iter().rev()),
+        _ => return Err("the byte order must be be or le".to_string()),
+    }
+    Ok(())
 }
 
 /// Give the time, as expect(1)'s timestamp does: with no format, the
@@ -435,11 +477,31 @@ fn timestamp(format: Option<&[u8]>, out: &mut Vec<u8>) -> Result<(), String> {
         .as_secs() as libc::time_t;
     let format = match format {
         None => {
-            out.extend_from_slice(now.to_string().as_bytes());
+            use std::io::Write;
+            // Written as it is formatted, rather than in a string
+            let _ = write!(out, "{}", now);
             return Ok(());
         }
-        Some(format) => std::ffi::CString::new(format)
-            .map_err(|_| "a timestamp format can't hold a NUL".to_string())?,
+        Some(format) => format,
+    };
+    if format.contains(&0) {
+        return Err("a timestamp format can't hold a NUL".to_string());
+    }
+    // The format, ended with a NUL, on the stack, or in a string for one
+    // too long for room there
+    let mut short = [0u8; 256];
+    let long;
+    let format: *const libc::c_char = match format.len() < short.len() {
+        true => {
+            short[..format.len()].copy_from_slice(format);
+            short.as_ptr() as *const libc::c_char
+        }
+        false => {
+            long = std::ffi::CString::new(format).map_err(|_| {
+                "a timestamp format can't hold a NUL".to_string()
+            })?;
+            long.as_ptr()
+        }
     };
     let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
     let mut buf = [0u8; 256];
@@ -452,7 +514,7 @@ fn timestamp(format: Option<&[u8]>, out: &mut Vec<u8>) -> Result<(), String> {
         libc::strftime(
             buf.as_mut_ptr() as *mut libc::c_char,
             buf.len(),
-            format.as_ptr(),
+            format,
             tm.as_ptr(),
         )
     };
@@ -477,19 +539,14 @@ mod tests {
     #[test]
     fn test_crc_call() {
         let mut functions = Functions::builtin();
-        let ctx = Context {
-            line: 1,
-            received: Vec::new(),
-        };
-        let args = [
-            Arg::Value(Value::Bytes(b"123456789".to_vec())),
-            Arg::Word("be".to_string()),
-        ];
+        let ctx = Context { line: 1 };
+        let digits = Value::Bytes(b"123456789".to_vec());
+        let args = [Arg::Value(&digits), Arg::Word("be")];
         let mut out = Vec::new();
         let f = functions.get_mut("crc16_ibm_3740").unwrap();
         (f.body)(&ctx, &args, &mut out).unwrap();
         assert_eq!(out, vec![0x29, 0xb1]);
-        let args = [args[0].clone(), Arg::Word("le".to_string())];
+        let args = [args[0], Arg::Word("le")];
         let mut out = Vec::new();
         (f.body)(&ctx, &args, &mut out).unwrap();
         assert_eq!(out, vec![0xb1, 0x29]);
@@ -515,16 +572,14 @@ mod tests {
     #[test]
     fn test_timestamp() {
         let mut functions = Functions::builtin();
-        let ctx = Context {
-            line: 1,
-            received: Vec::new(),
-        };
+        let ctx = Context { line: 1 };
         let f = functions.get_mut("timestamp").unwrap();
         let mut out = Vec::new();
         (f.body)(&ctx, &[], &mut out).unwrap();
         assert!(String::from_utf8(out).unwrap().parse::<u64>().unwrap() > 0);
         let mut out = Vec::new();
-        let args = [Arg::Value(Value::Bytes(b"%Y".to_vec()))];
+        let year = Value::Bytes(b"%Y".to_vec());
+        let args = [Arg::Value(&year)];
         (f.body)(&ctx, &args, &mut out).unwrap();
         assert_eq!(out.len(), 4);
     }
