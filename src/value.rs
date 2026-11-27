@@ -29,6 +29,21 @@ pub enum Value {
 }
 
 impl Value {
+    /// Give up the bytes of a value of a kind that holds them.
+    ///
+    /// # Returns
+    ///
+    /// The bytes, or None for a number, none or a pattern.
+    pub fn into_bytes(self) -> Option<Vec<u8>> {
+        match self {
+            Value::Bytes(b)
+            | Value::NoMatch(b)
+            | Value::Timeout(b)
+            | Value::Eof(b) => Some(b),
+            _ => None,
+        }
+    }
+
     /// Give the bytes that go with a value of any kind but a number, none
     /// or a pattern.
     ///
@@ -340,6 +355,96 @@ impl ValueExpr {
         }
     }
 
+    /// Work out the value and store it in a slot, reusing the slot's
+    /// buffer, so that nothing is allocated when it has room.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    /// * `slot`    - The slot
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming a piece that isn't bytes, when pieces are
+    /// joined.
+    pub(crate) fn store(
+        &self,
+        expectb: &mut Expectb,
+        slot: usize,
+    ) -> Result<(), ExpectbExecutorError> {
+        if let [piece] = self.pieces.as_slice() {
+            // Bytes written in the script go straight in; a value with no
+            // bytes is stored as it is, as copying it allocates nothing
+            if let Piece::Literal(bytes) = piece {
+                expectb.store_bytes(slot, crate::BytesKind::Bytes, bytes);
+                return Ok(());
+            }
+            let value = piece_value(piece, expectb);
+            if value.as_bytes_of_kind().is_none() {
+                let value = value.clone_value();
+                expectb.set_value(slot, value);
+                return Ok(());
+            }
+            // A name's bytes, which may be the slot's own, go through the
+            // scratch buffer, keeping their kind
+            let kind = piece_value(piece, expectb)
+                .as_bytes_of_kind()
+                .map(|(kind, _)| kind)
+                .expect("internal error: no bytes");
+            expectb.store_joined(slot, |expectb, out| {
+                if let Some((_, bytes)) =
+                    piece_value(piece, expectb).as_bytes_of_kind()
+                {
+                    out.extend_from_slice(bytes);
+                }
+                Ok(())
+            })?;
+            if kind != crate::BytesKind::Bytes {
+                let bytes = expectb.take_value_bytes(slot);
+                expectb.set_value(slot, kind.wrap(bytes));
+            }
+            return Ok(());
+        }
+        expectb.store_joined(slot, |expectb, out| self.join_into(expectb, out))
+    }
+
+    /// Join the value's pieces, which must all be bytes, onto a buffer.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    /// * `out`     - The buffer
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming a piece that isn't bytes.
+    pub(crate) fn join_into(
+        &self,
+        expectb: &Expectb,
+        out: &mut Vec<u8>,
+    ) -> Result<(), ExpectbExecutorError> {
+        {
+            for piece in &self.pieces {
+                match piece_value(piece, expectb) {
+                    PieceValue::Borrowed(Value::Bytes(b)) => {
+                        out.extend_from_slice(b)
+                    }
+                    PieceValue::Owned(Value::Bytes(b)) => {
+                        out.extend_from_slice(&b)
+                    }
+                    PieceValue::Literal(b) => out.extend_from_slice(b),
+                    other => {
+                        return Err(ExpectbExecutorError::NotBytes(
+                            piece_name(piece),
+                            other.clone_value().kind_word().to_string(),
+                        ))
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
     /// Work out the value as bytes, as send and patterns need.
     ///
     /// # Arguments
@@ -407,6 +512,23 @@ impl PieceValue<'_> {
                 _ => false,
             },
             _ => false,
+        }
+    }
+
+    /// Give the kind and bytes of a value of a kind that holds bytes.
+    ///
+    /// # Returns
+    ///
+    /// The kind and the bytes, or None for a number, none or a pattern.
+    fn as_bytes_of_kind(&self) -> Option<(crate::BytesKind, &[u8])> {
+        match self {
+            PieceValue::Literal(b) => Some((crate::BytesKind::Bytes, b)),
+            PieceValue::Borrowed(v) => {
+                Some((crate::BytesKind::of(v)?, v.received()?))
+            }
+            PieceValue::Owned(v) => {
+                Some((crate::BytesKind::of(v)?, v.received()?))
+            }
         }
     }
 

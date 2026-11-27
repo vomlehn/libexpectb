@@ -12,8 +12,7 @@ use libexpectb::parse::{
     compile_with_options, CompileOptions, Overrides, DEFAULT_MAX_MATCH_MEMORY,
 };
 use libexpectb::value::Value;
-use libexpectb::{cmd::Cmds, Ending, Expectb};
-use nix::sys::time::TimeSpec;
+use libexpectb::{cmd::Cmds, Ending, Expectb, RunOptions};
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
@@ -205,14 +204,14 @@ impl Script {
     ) -> PyResult<bool> {
         let timeout = match timeout {
             None => None,
-            Some(t) => Some(TimeSpec::from(
+            Some(t) => Some(
                 Duration::try_from_secs_f64(t)
                     .ok()
                     .filter(|d| !d.is_zero())
                     .ok_or_else(|| {
                         Error::new_err(format!("invalid timeout {}", t))
                     })?,
-            )),
+            ),
         };
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let io_object = libexpectb::io::open(io, &args)
@@ -228,19 +227,20 @@ impl Script {
                 )))
             }
         };
-        // Python doesn't use the counting allocator, so the run isn't
-        // checked
-        let mut expectb = Expectb::new_nocheck(
+        let options = RunOptions {
             read_size,
             max_retries,
             timeout,
-            verbose as u8,
-            io_object,
-            self.cmds.clone(),
+            verbose: verbose as u8,
+            log_user,
+            expect_tty_max: None,
             mem_alloc,
-        )
-        .map_err(|e| Error::new_err(e.to_string()))?;
-        expectb.set_log_user(log_user);
+            // Python doesn't use the counting allocator, so the run isn't
+            // checked
+            check_allocation: false,
+        };
+        let mut expectb = Expectb::new(io_object, self.cmds.clone(), &options)
+            .map_err(|e| Error::new_err(e.to_string()))?;
         let ending = expectb
             .execute()
             .map_err(|e| Error::new_err(e.to_string()))?;

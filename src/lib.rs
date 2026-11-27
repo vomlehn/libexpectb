@@ -63,7 +63,7 @@ pub struct Expectb {
     /// When memory may be allocated
     mem_alloc: alloc::MemAlloc,
     /// True to check, under MemAlloc::ParsingOnly, that the run doesn't
-    /// allocate; false if made with new_nocheck
+    /// allocate; false if RunOptions::check_allocation is
     checked: bool,
     /// True while a checked run is running
     checking: bool,
@@ -87,6 +87,12 @@ pub struct Expectb {
     /// The bytes consumed by the command matching now, kept when it
     /// captures what it matched
     capture: Vec<u8>,
+    /// For each slot, a buffer its bytes are kept in while it holds a
+    /// value that has none, such as a number, so that the next bytes it
+    /// holds go in it rather than in a new one
+    spare: Vec<Vec<u8>>,
+    /// Where a value of several pieces is joined before it is stored
+    scratch: Vec<u8>,
     /// True while a command that captures is matching
     capturing: bool,
     /// True if the last command cut short was cut short by the end of
@@ -150,6 +156,107 @@ pub struct SendHuman {
     pub min: f64,
     /// The longest pause
     pub max: f64,
+}
+
+/// How to run a script: the settings expectb's command line options
+/// give. Default gives expectb's defaults, which are expect(1)'s.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RunOptions {
+    /// The size of a read, which is the size of the input buffer, or
+    /// None for the I/O object's default, as -m
+    pub read_size: Option<usize>,
+    /// The most reads one expect or match may issue, or None for no
+    /// limit, as -r
+    pub max_retries: Option<u32>,
+    /// The longest one expect or match waits for input, or None to wait
+    /// forever, as -t
+    pub timeout: Option<Duration>,
+    /// Non-zero to print each command on standard error as it runs, as
+    /// -v
+    pub verbose: u8,
+    /// True to copy what is read to standard output as it arrives, as
+    /// log_user 1, which the script may change
+    pub log_user: bool,
+    /// The longest line expect_tty and expect_tty_secret take, or None
+    /// for no limit, as --expect-tty-max
+    pub expect_tty_max: Option<usize>,
+    /// When memory may be allocated, as --mem-alloc
+    pub mem_alloc: alloc::MemAlloc,
+    /// True, under MemAlloc::ParsingOnly, to check the run against the
+    /// counts of alloc::Counting, which must then be the global
+    /// allocator; false for a program that doesn't install it, whose
+    /// commands and I/O object are still checked before the run
+    pub check_allocation: bool,
+}
+
+impl Default for RunOptions {
+    /// Give expectb's defaults: the I/O object's read size, no limit on
+    /// reads, a ten-second timeout, no trace, log_user on, no limit on a
+    /// line typed, and memory allocated at any time, checked.
+    fn default() -> RunOptions {
+        RunOptions {
+            read_size: None,
+            max_retries: None,
+            timeout: Some(Duration::from_secs(10)),
+            verbose: 0,
+            log_user: true,
+            expect_tty_max: None,
+            mem_alloc: alloc::MemAlloc::Any,
+            check_allocation: true,
+        }
+    }
+}
+
+/// The kinds of value that hold bytes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BytesKind {
+    /// Bytes, as matched
+    Bytes,
+    /// Nothing matched
+    NoMatch,
+    /// The time, or the reads, ran out
+    Timeout,
+    /// The input ended
+    Eof,
+}
+
+impl BytesKind {
+    /// Make a value of this kind.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Its bytes
+    ///
+    /// # Returns
+    ///
+    /// The value.
+    pub fn wrap(self, bytes: Vec<u8>) -> Value {
+        match self {
+            BytesKind::Bytes => Value::Bytes(bytes),
+            BytesKind::NoMatch => Value::NoMatch(bytes),
+            BytesKind::Timeout => Value::Timeout(bytes),
+            BytesKind::Eof => Value::Eof(bytes),
+        }
+    }
+
+    /// Give the kind of a value, if it holds bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `value` - The value
+    ///
+    /// # Returns
+    ///
+    /// The kind, or None.
+    pub fn of(value: &Value) -> Option<BytesKind> {
+        match value {
+            Value::Bytes(_) => Some(BytesKind::Bytes),
+            Value::NoMatch(_) => Some(BytesKind::NoMatch),
+            Value::Timeout(_) => Some(BytesKind::Timeout),
+            Value::Eof(_) => Some(BytesKind::Eof),
+            _ => None,
+        }
+    }
 }
 
 /// How a script's run ended, when no command failed.
@@ -220,21 +327,9 @@ impl Expectb {
     ///
     /// # Arguments
     ///
-    /// * `read_size`   - The size of a read, which is the size of the
-    ///                   input buffer, or None for the I/O object's
-    ///                   default
-    /// * `max_retries` - Maximum number of reads a single expect or match
-    ///                   command may issue, or None for no limit
-    /// * `timeout`     - Maximum time a single expect or match command
-    ///                   waits for input, or None to wait forever
-    /// * `verbose`     - If non-zero, print each command on stderr as it
-    ///                   is executed
-    /// * `io`          - The I/O object to run the script on
-    /// * `cmds`        - The script
-    /// * `mem_alloc`   - When memory may be allocated; under
-    ///                   MemAlloc::ParsingOnly, the run is checked against
-    ///                   the counts of alloc::Counting, which must be the
-    ///                   global allocator
+    /// * `io`      - The I/O object to run the script on
+    /// * `cmds`    - The script
+    /// * `options` - How to run it
     ///
     /// # Returns
     ///
@@ -246,49 +341,23 @@ impl Expectb {
     /// the I/O object and each command, with its line, that would allocate
     /// while the script runs.
     pub fn new(
-        read_size: Option<usize>,
-        max_retries: Option<u32>,
-        timeout: Option<TimeSpec>,
-        verbose: u8,
         io: Box<dyn Io>,
         cmds: Cmds,
-        mem_alloc: alloc::MemAlloc,
+        options: &RunOptions,
     ) -> Result<Expectb, ExpectbExecutorError> {
-        let mut expectb =
-            Expectb::make(read_size, max_retries, timeout, verbose, io, cmds);
-        expectb.apply_mem_alloc(mem_alloc)?;
-        Ok(expectb)
-    }
-
-    /// Make the structure as new() does, but for a run that isn't checked
-    /// for allocation under MemAlloc::ParsingOnly, though the commands and
-    /// the I/O object still are, for a program that doesn't install the
-    /// counting allocator.
-    ///
-    /// # Arguments
-    ///
-    /// As new().
-    ///
-    /// # Returns
-    ///
-    /// The structure, ready for execute().
-    ///
-    /// # Errors
-    ///
-    /// As new().
-    pub fn new_nocheck(
-        read_size: Option<usize>,
-        max_retries: Option<u32>,
-        timeout: Option<TimeSpec>,
-        verbose: u8,
-        io: Box<dyn Io>,
-        cmds: Cmds,
-        mem_alloc: alloc::MemAlloc,
-    ) -> Result<Expectb, ExpectbExecutorError> {
-        let mut expectb =
-            Expectb::make(read_size, max_retries, timeout, verbose, io, cmds);
-        expectb.checked = false;
-        expectb.apply_mem_alloc(mem_alloc)?;
+        let mut expectb = Expectb::make(
+            options.read_size,
+            options.max_retries,
+            options.timeout.map(TimeSpec::from),
+            options.verbose,
+            io,
+            cmds,
+        );
+        expectb.log_user = options.log_user;
+        expectb.expect_tty_max = options.expect_tty_max;
+        expectb.max_match_memory = expectb.cmds.match_limit();
+        expectb.checked = options.check_allocation;
+        expectb.apply_mem_alloc(options.mem_alloc)?;
         Ok(expectb)
     }
 
@@ -311,7 +380,8 @@ impl Expectb {
     ) -> Expectb {
         let read_size = read_size.unwrap_or_else(|| io.default_read_size());
         let matcher = Matcher::new(&cmds.match_sizing());
-        let mut values = vec![Value::NoneValue; cmds.slots()];
+        let slots = cmds.slots();
+        let mut values = vec![Value::NoneValue; slots];
         for (slot, value) in cmds.initial() {
             values[*slot] = value.clone();
         }
@@ -332,6 +402,8 @@ impl Expectb {
             values,
             functions: Functions::builtin(),
             capture: Vec::new(),
+            spare: vec![Vec::new(); slots],
+            scratch: Vec::new(),
             capturing: false,
             last_eof: false,
             nocase: false,
@@ -376,6 +448,26 @@ impl Expectb {
                     wrong.join("; "),
                 ));
             }
+            // Room for each name's longest value, and for joining and
+            // capturing the longest
+            let sizes = self.cmds.slot_sizes().to_vec();
+            let largest = sizes.iter().flatten().copied().max().unwrap_or(0);
+            for (slot, size) in sizes.iter().enumerate() {
+                if let Some(size) = size {
+                    let buffer = match &mut self.values[slot] {
+                        Value::Bytes(b)
+                        | Value::NoMatch(b)
+                        | Value::Timeout(b)
+                        | Value::Eof(b) => b,
+                        _ => &mut self.spare[slot],
+                    };
+                    buffer.reserve(*size as usize);
+                }
+            }
+            self.capture.reserve(largest as usize);
+            self.scratch
+                .reserve(largest.max(self.cmds.scratch_size()) as usize);
+            self.last_received.reserve(largest as usize);
             // Standard input and output's buffers are made the first time
             // they are used
             let _ = std::io::stdout().lock();
@@ -547,7 +639,138 @@ impl Expectb {
     /// * `slot`  - The name's slot
     /// * `value` - The value
     pub fn set_value(&mut self, slot: usize, value: Value) {
-        self.values[slot] = value;
+        let old = std::mem::replace(&mut self.values[slot], value);
+        // A buffer the new value doesn't need is kept for the next bytes
+        if self.values[slot].received().is_none() {
+            if let Some(buffer) = old.into_bytes() {
+                self.spare[slot] = buffer;
+            }
+        }
+    }
+
+    /// Take a slot's buffer, to put new bytes in: the one its bytes are
+    /// in, or the one kept while it held something else.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - The slot
+    ///
+    /// # Returns
+    ///
+    /// The buffer, emptied; the slot then holds none.
+    fn slot_buffer(&mut self, slot: usize) -> Vec<u8> {
+        let old = std::mem::replace(&mut self.values[slot], Value::NoneValue);
+        let mut buffer = match old.into_bytes() {
+            Some(buffer) => buffer,
+            None => std::mem::take(&mut self.spare[slot]),
+        };
+        buffer.clear();
+        buffer
+    }
+
+    /// Store bytes in a slot, as a value of a kind that holds bytes,
+    /// reusing its buffer, so that nothing is allocated if it has room.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot`  - The slot
+    /// * `kind`  - The kind of value
+    /// * `bytes` - The bytes
+    pub(crate) fn store_bytes(
+        &mut self,
+        slot: usize,
+        kind: BytesKind,
+        bytes: &[u8],
+    ) {
+        let mut buffer = self.slot_buffer(slot);
+        buffer.extend_from_slice(bytes);
+        self.values[slot] = kind.wrap(buffer);
+    }
+
+    /// Store what the last expect or match captured in a slot.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - The slot
+    /// * `kind` - The kind of value: bytes, if it matched
+    pub(crate) fn store_capture(&mut self, slot: usize, kind: BytesKind) {
+        let mut buffer = self.slot_buffer(slot);
+        buffer.extend_from_slice(&self.capture);
+        self.values[slot] = kind.wrap(buffer);
+    }
+
+    /// Store a value of several pieces in a slot, joining them in the
+    /// scratch buffer first, since they may be read from the slot itself.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - The slot
+    /// * `join` - Puts the pieces in the buffer it is given
+    ///
+    /// # Errors
+    ///
+    /// Returns join's error.
+    pub(crate) fn store_joined(
+        &mut self,
+        slot: usize,
+        join: impl FnOnce(
+            &Expectb,
+            &mut Vec<u8>,
+        ) -> Result<(), ExpectbExecutorError>,
+    ) -> Result<(), ExpectbExecutorError> {
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.clear();
+        let result = join(self, &mut scratch);
+        if result.is_ok() {
+            self.store_bytes(slot, BytesKind::Bytes, &scratch);
+        }
+        self.scratch = scratch;
+        result
+    }
+
+    /// Send a value of several pieces, joined in the scratch buffer.
+    ///
+    /// # Arguments
+    ///
+    /// * `expr` - The value
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming a piece that isn't bytes, or if the write
+    /// fails.
+    pub(crate) fn send_joined(
+        &mut self,
+        expr: &value::ValueExpr,
+    ) -> Result<(), ExpectbExecutorError> {
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.clear();
+        let result = expr
+            .join_into(self, &mut scratch)
+            .and_then(|_| self.send_bytes(&scratch, None));
+        self.scratch = scratch;
+        result
+    }
+
+    /// Take the bytes out of a slot, leaving none in it.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - The slot
+    ///
+    /// # Returns
+    ///
+    /// The bytes, in the slot's buffer.
+    pub(crate) fn take_value_bytes(&mut self, slot: usize) -> Vec<u8> {
+        let old = std::mem::replace(&mut self.values[slot], Value::NoneValue);
+        old.into_bytes().unwrap_or_default()
+    }
+
+    /// Stop capturing, keeping what was captured, and give received()
+    /// it.
+    pub(crate) fn end_capture(&mut self) {
+        self.capturing = false;
+        self.last_received.clear();
+        self.last_received.extend_from_slice(&self.capture);
     }
 
     /// Give the table of functions, to call one.
@@ -598,15 +821,6 @@ impl Expectb {
         Ok(())
     }
 
-    /// Set the longest line expect_tty and expect_tty_secret take.
-    ///
-    /// # Arguments
-    ///
-    /// * `max` - The number of bytes, or None for no limit
-    pub fn set_expect_tty_max(&mut self, max: Option<usize>) {
-        self.expect_tty_max = max;
-    }
-
     /// Give the longest line expect_tty and expect_tty_secret take.
     ///
     /// # Returns
@@ -614,16 +828,6 @@ impl Expectb {
     /// The number of bytes, or None for no limit.
     pub fn expect_tty_max(&self) -> Option<usize> {
         self.expect_tty_max
-    }
-
-    /// Record the memory limit the script was parsed with, for config to
-    /// give.
-    ///
-    /// # Arguments
-    ///
-    /// * `limit` - The limit, or None for none
-    pub fn set_max_match_memory(&mut self, limit: Option<u64>) {
-        self.max_match_memory = limit;
     }
 
     /// Give a setting's value, for `$x = config name;`.
@@ -640,7 +844,9 @@ impl Expectb {
         let text = |t: Option<String>| {
             t.map_or(Value::NoneValue, |t| Value::Bytes(t.into_bytes()))
         };
-        let info = self.io.describe();
+        // Describing the I/O object copies its addresses, so it is only
+        // done for the settings that need it
+        let info = || self.io.describe();
         Some(match name {
             "timeout" => number(
                 self.timeout
@@ -656,12 +862,12 @@ impl Expectb {
             }
             "expect_tty_max" => number(self.expect_tty_max.map(|n| n as f64)),
             "log_file" => text(self.log_file.as_ref().map(|(_, p)| p.clone())),
-            "host" => text(info.peer_host.clone().or_else(this_host)),
+            "host" => text(info().peer_host.or_else(this_host)),
             "user" => text(this_user()),
-            "peer_host" => text(info.peer_host),
-            "peer_port" => number(info.peer_port.map(f64::from)),
-            "local_host" => text(info.local_host),
-            "local_port" => number(info.local_port.map(f64::from)),
+            "peer_host" => text(info().peer_host),
+            "peer_port" => number(info().peer_port.map(f64::from)),
+            "local_host" => text(info().local_host),
+            "local_port" => number(info().local_port.map(f64::from)),
             _ => return None,
         })
     }
@@ -1311,7 +1517,7 @@ pub enum ExpectbExecutorError {
     /// A checked run without the counting allocator
     #[error(
         "the run can't be checked: install libexpectb::alloc::Counting as \
-         the global allocator, or make the Expectb with new_nocheck"
+         the global allocator, or set RunOptions::check_allocation false"
     )]
     NotCounting,
     /// A command allocated in a checked run
@@ -1397,6 +1603,26 @@ mod tests {
 
     impl Io for MockIo {}
 
+    /// Give the options the tests run with: three reads, no timeout, and
+    /// nothing copied to standard output.
+    ///
+    /// # Arguments
+    ///
+    /// * `read_size` - The size of a read, or None for the default
+    ///
+    /// # Returns
+    ///
+    /// The options.
+    fn test_options(read_size: Option<usize>) -> crate::RunOptions {
+        crate::RunOptions {
+            read_size,
+            max_retries: Some(3),
+            timeout: None,
+            log_user: false,
+            ..crate::RunOptions::default()
+        }
+    }
+
     /// Execute commands with the given input chunks.
     ///
     /// # Arguments
@@ -1435,16 +1661,8 @@ mod tests {
             input: input.into_iter().map(|c| c.map(|c| c.to_vec())).collect(),
             output: output.clone(),
         };
-        let mut expectb = Expectb::new(
-            read_size,
-            Some(3),
-            None,
-            0,
-            Box::new(io),
-            cmds,
-            crate::alloc::MemAlloc::Any,
-        )
-        .unwrap();
+        let mut expectb =
+            Expectb::new(Box::new(io), cmds, &test_options(read_size)).unwrap();
         let result = expectb.execute();
         let output = output.borrow().clone();
         (result, output)
@@ -1643,34 +1861,18 @@ mod tests {
     /// # Arguments
     ///
     /// * `cmds`    - The commands
-    /// * `checked` - False to make it with new_nocheck
+    /// * `checked` - False not to check the run
     ///
     /// # Returns
     ///
     /// The Expectb.
     fn quiet(cmds: Cmds, checked: bool) -> Expectb {
         use crate::alloc::MemAlloc;
-        let mut expectb = match checked {
-            true => Expectb::new(
-                None,
-                Some(3),
-                None,
-                0,
-                quiet_io(),
-                cmds,
-                MemAlloc::Any,
-            ),
-            false => Expectb::new_nocheck(
-                None,
-                Some(3),
-                None,
-                0,
-                quiet_io(),
-                cmds,
-                MemAlloc::Any,
-            ),
-        }
-        .unwrap();
+        let options = crate::RunOptions {
+            check_allocation: checked,
+            ..test_options(None)
+        };
+        let mut expectb = Expectb::new(quiet_io(), cmds, &options).unwrap();
         expectb.mem_alloc = MemAlloc::ParsingOnly;
         expectb
     }
@@ -1685,13 +1887,12 @@ mod tests {
         // MockIo hasn't promised not to allocate, so new() refuses it
         assert!(matches!(
             Expectb::new(
-                None,
-                Some(3),
-                None,
-                0,
                 quiet_io(),
                 cmds.clone(),
-                MemAlloc::ParsingOnly
+                &crate::RunOptions {
+                    mem_alloc: MemAlloc::ParsingOnly,
+                    ..test_options(None)
+                }
             ),
             Err(ExpectbExecutorError::CantKeepParsingOnly(_))
         ));
@@ -1717,7 +1918,8 @@ mod tests {
 
         // Each command that would allocate is named, inside blocks too
         let compiled = crate::parse::compile(
-            "send \"a\";\n$x = \"b\";\nloop { call timestamp(); break; }",
+            "send \"a\";\n$x = call timestamp();\nloop { call timestamp(); \
+             break; }\n$y = \"b\" $x;",
         )
         .unwrap();
         let mut wrong = Vec::new();
@@ -1725,6 +1927,26 @@ mod tests {
         assert_eq!(
             wrong,
             vec!["the assignment to $x at line 2", "the call at line 3"]
+        );
+        // Bytes written out, or joined from names whose longest values
+        // are known, are stored in the name's own buffer; $y can't be, as
+        // an unbounded capture has no longest length
+        let compiled =
+            crate::parse::compile("$a = \"a\"; $b = $a $a [00];").unwrap();
+        let mut wrong = Vec::new();
+        compiled.allocating(&mut wrong);
+        assert!(wrong.is_empty(), "{:?}", wrong);
+        let compiled =
+            crate::parse::compile("$x = unbounded expect .*; $y = \"b\" $x;")
+                .unwrap();
+        let mut wrong = Vec::new();
+        compiled.allocating(&mut wrong);
+        assert_eq!(
+            wrong,
+            vec![
+                "the assignment to $x at line 1",
+                "the assignment to $y at line 1"
+            ]
         );
     }
 

@@ -305,7 +305,12 @@ with the commands, the memory budget and the warnings;
 .Fn libexpectb::io::open
 opens an I/O object, and
 .Fn Expectb::new
-then
+makes them ready to run on it, with a
+.Vt libexpectb::RunOptions ,
+whose fields are the settings of expectb's command line options and
+whose
+.Fn default
+gives expectb's defaults; then
 .Fn execute
 runs them, returning an
 .Vt Ending :
@@ -316,11 +321,10 @@ with the status of an
 .Ic exit .
 .Pp
 .Fn Expectb::new
-takes a
-.Vt libexpectb::alloc::MemAlloc ,
-and returns a
+returns a
 .Vt Result .
 With
+.Va mem_alloc
 .Dv MemAlloc::ParsingOnly ,
 nothing may be allocated once the script starts running, as expectb's
 .Fl Fl mem-alloc Ns = Ns Cm parsing-only
@@ -341,11 +345,10 @@ naming it and its line, and a checked run without the allocator fails
 with
 .Dv NotCounting
 before its first command.
-.Fn Expectb::new_nocheck
-makes an
-.Vt Expectb
-whose run isn't checked, for a program that doesn't install the
-allocator.
+With
+.Va check_allocation
+false, the run isn't checked, for a program that doesn't install the
+allocator; its commands and I/O object still are.
 .Fn Expectb::write_memory_report
 writes the counts, as the
 .Ic memory
@@ -363,9 +366,8 @@ or
 .Qq parsing-only
 for
 .Fn run ;
-those runs are made with
-.Fn new_nocheck ,
-since such programs don't install the allocator.
+those runs aren't checked, since such programs don't install the
+allocator.
 .Sh RETURN VALUES
 .Fn eb_script_parse
 returns

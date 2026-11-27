@@ -146,7 +146,7 @@ int main(void)
 
 	/* Under EB_MEM_ALLOC_PARSING_ONLY, a script that would allocate is
 	 * refused, naming the command, and one that wouldn't runs */
-	script = eb_script_parse("$x = \"a\";", 0);
+	script = eb_script_parse("$x = call timestamp();", 0);
 	options.mem_alloc = EB_MEM_ALLOC_PARSING_ONLY;
 	check(eb_run(script, "file", args, 2, &options) == EB_ERROR &&
 	      strstr(eb_error(), "assignment to $x") != NULL,

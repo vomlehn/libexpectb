@@ -213,6 +213,7 @@ pub fn compile_with(
     let mut cmds = cmds;
     let mut resolver = Resolver::new(functions, options.overrides);
     cmds.resolve_script(&mut resolver, &checked);
+    cmds.set_match_limit(options.max_match_memory);
     if !resolver.errors().is_empty() {
         return Err(CompileError::Resolve(resolver.errors().join("\n")));
     }

@@ -68,7 +68,7 @@ class TestExpectb(unittest.TestCase):
     def test_mem_alloc(self):
         """Under parsing-only, a script that would allocate is refused."""
         with self.assertRaisesRegex(expectb.Error, "assignment to \\$x"):
-            expectb.Script('$x = "a";').run(
+            expectb.Script('$x = call timestamp();').run(
                 "file", [self.input, self.output], mem_alloc="parsing-only")
         self.assertTrue(expectb.Script('send "ok";').run(
             "file", [self.input, self.output], log_user=False,

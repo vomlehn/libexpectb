@@ -67,6 +67,9 @@ pub struct Resolver<'f> {
     overrides: Overrides,
     /// The warnings given, each with its line
     warnings: Vec<String>,
+    /// The most bytes a command joins in the scratch buffer, as a send of
+    /// several pieces does
+    scratch_size: u64,
     /// The number of calls of received() with no argument found, which
     /// want what an expect or match took in
     received_calls: usize,
@@ -101,6 +104,7 @@ impl<'f> Resolver<'f> {
             warnings: Vec::new(),
             controls: Vec::new(),
             received_calls: 0,
+            scratch_size: 0,
             clauses: 0,
         }
     }
@@ -272,6 +276,22 @@ impl<'f> Resolver<'f> {
     /// What it knows.
     pub fn slot(&self, slot: usize) -> SlotInfo {
         self.slots[slot]
+    }
+
+    /// Give the longest value each slot can hold, if that is known; none
+    /// for a slot that holds a pattern.
+    ///
+    /// # Returns
+    ///
+    /// The sizes, by slot.
+    pub fn slot_sizes(&self) -> Vec<Option<u64>> {
+        self.slots
+            .iter()
+            .map(|s| match s.ty {
+                NameType::Value => s.max_len,
+                NameType::Pattern => None,
+            })
+            .collect()
     }
 
     /// Give the number of slots.
@@ -479,6 +499,24 @@ impl<'f> Resolver<'f> {
     ) {
         self.controls
             .push((types.to_vec(), action.to_string(), line));
+    }
+
+    /// Record that a command joins this many bytes in the scratch buffer.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The most it joins
+    pub fn note_scratch(&mut self, bytes: u64) {
+        self.scratch_size = self.scratch_size.max(bytes);
+    }
+
+    /// Give the most bytes any command joins in the scratch buffer.
+    ///
+    /// # Returns
+    ///
+    /// The number.
+    pub fn scratch_size(&self) -> u64 {
+        self.scratch_size
     }
 
     /// Give the number of calls of received() with no argument found so

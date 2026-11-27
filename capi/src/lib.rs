@@ -16,8 +16,7 @@ use libexpectb::parse::{
     compile_with_options, CompileOptions, Overrides, DEFAULT_MAX_MATCH_MEMORY,
 };
 use libexpectb::value::Value;
-use libexpectb::{cmd::Cmds, Ending, Expectb};
-use nix::sys::time::TimeSpec;
+use libexpectb::{cmd::Cmds, Ending, Expectb, RunOptions};
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_double, c_int};
@@ -502,12 +501,12 @@ fn run(
 ) -> Result<bool, String> {
     let timeout = match options.timeout {
         t if t < 0.0 => None,
-        t => Some(TimeSpec::from(
+        t => Some(
             Duration::try_from_secs_f64(t)
                 .ok()
                 .filter(|d| !d.is_zero())
                 .ok_or_else(|| format!("invalid timeout {}", t))?,
-        )),
+        ),
     };
     let max_retries = match options.max_retries {
         n if n < 0 => None,
@@ -524,19 +523,21 @@ fn run(
         EB_MEM_ALLOC_PARSING_ONLY => MemAlloc::ParsingOnly,
         n => return Err(format!("{} isn't a mem_alloc setting", n)),
     };
-    // A C program doesn't install the counting allocator, so the run
-    // isn't checked
-    let mut expectb = Expectb::new_nocheck(
+    let run_options = RunOptions {
         read_size,
         max_retries,
         timeout,
-        (options.verbose != 0) as u8,
-        io_object,
-        script.cmds.clone(),
+        verbose: (options.verbose != 0) as u8,
+        log_user: options.log_user != 0,
+        expect_tty_max: None,
         mem_alloc,
-    )
-    .map_err(|e| e.to_string())?;
-    expectb.set_log_user(options.log_user != 0);
+        // A C program doesn't install the counting allocator, so the run
+        // isn't checked
+        check_allocation: false,
+    };
+    let mut expectb =
+        Expectb::new(io_object, script.cmds.clone(), &run_options)
+            .map_err(|e| e.to_string())?;
     let ending = expectb.execute().map_err(|e| e.to_string())?;
     if options.interact != 0 && ending == Ending::Completed {
         expectb.interact().map_err(|e| e.to_string())?;
