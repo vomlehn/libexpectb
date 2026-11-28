@@ -76,6 +76,12 @@ with
 Scripts and I/O objects are described in
 .Xr expectb 1 .
 .Pp
+The library suits protocol verification.
+A script may use an XTCE document, which specifies each piece of a
+protocol bit for bit, to build, match and read messages by name, as
+below; and bit error injection, at a bit error rate set for input and
+output, is being added.
+.Pp
 The library is written in Rust.
 C and C++ use it through one header,
 .In expectb.h ,
