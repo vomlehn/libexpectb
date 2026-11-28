@@ -13,6 +13,6 @@ Scripts and I/O objects are described in expectb(1), and this interface in
 libexpectb(3).
 """
 
-from .expectb_native import Error, Script
+from .expectb_native import Error, Function, Script, Xtce
 
-__all__ = ["Error", "Script"]
+__all__ = ["Error", "Function", "Script", "Xtce"]

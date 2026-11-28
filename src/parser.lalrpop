@@ -212,6 +212,9 @@ XtceSetCmd: Result<Box<dyn Cmd>, ParsingError> = {
     <loc:@L> <x:XtceRef> Equals <vloc:@L> <items:Items> Semicolon=>? {
         Ok(Ok(Box::new(XtceSet::new(x, value(items, vloc)?))))
     },
+    // A whole aggregate, by its members
+    <x:XtceRef> Equals LBrace <members:PackEntries> RBrace Semicolon=>
+        Ok(Box::new(XtceSet::members(x, members))),
 }
 
 // A bare unpack, which ends the script if the bytes don't decode
@@ -235,11 +238,29 @@ XtceRef: XtceRef = {
 
 // The block of a pack: each entry of the container, by the name the
 // container gives it, and its value
-PackEntry: (XtceRef, crate::value::ValueExpr) = {
+PackEntry: Vec<(XtceRef, crate::value::ValueExpr)> = {
     <loc:@L> <name:Id> Equals <vloc:@L> <items:Items> Semicolon=>? {
         let name = match name { Tok::Id(n)=>n, _=>unreachable!() };
-        Ok((XtceRef::new(name, loc.lineno()), value(items, vloc)?))
+        Ok(vec![(XtceRef::new(name, loc.lineno()), value(items, vloc)?)])
     },
+    // An entry that is an aggregate, by its members, each named by the
+    // entry's name and its own, as Att.x
+    <name:Id> Equals LBrace <members:PackEntries> RBrace Semicolon=>{
+        let name = match name { Tok::Id(n)=>n, _=>unreachable!() };
+        members
+            .into_iter()
+            .map(|(m, v)| {
+                let path = format!("{}.{}", name, m.path);
+                (XtceRef::new(&path, m.line), v)
+            })
+            .collect()
+    },
+}
+
+// The entries of a block of fields, an aggregate's flattened into its
+// members'
+PackEntries: Vec<(XtceRef, crate::value::ValueExpr)> = {
+    <entries:PackEntry*>=>entries.into_iter().flatten().collect(),
 }
 
 // A block of commands in braces
@@ -442,10 +463,10 @@ Source: Result<Source, ParsingError> = {
         Ok(Source::Ask(true, max.unwrap_or_default(), prompt)),
     Config <name:ConfigName> Semicolon=>Ok(Source::ConfigGet(name.to_string())),
     PatternKw <pattern:ExpectExpr> Semicolon=>Ok(Source::Pattern(std::rc::Rc::new(pattern))),
-    Pack <x:XtceRef> <block:(LBrace <PackEntry*> RBrace)?> Semicolon=>
+    Pack <x:XtceRef> <block:(LBrace <PackEntries> RBrace)?> Semicolon=>
         Ok(Source::Pack(Pack::new(x, block))),
     // A value of an XTCE container's type, from its fields
-    LBrace <fields:PackEntry*> RBrace Semicolon=>Ok(Source::Fields(fields)),
+    LBrace <fields:PackEntries> RBrace Semicolon=>Ok(Source::Fields(fields)),
     <u:UnpackExpr> Semicolon=>Ok(Source::Unpack(u)),
 }
 

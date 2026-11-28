@@ -90,6 +90,8 @@ typedef enum eb_value_kind {
 	EB_VALUE_TIMEOUT = 4,
 	/** The input ended, after the bytes in bytes and len, as "eof" */
 	EB_VALUE_EOF = 5,
+	/** A word given to a function, such as be or le, in bytes and len */
+	EB_VALUE_WORD = 6,
 } eb_value_kind;
 
 /** A value, as a variable of a script holds. */
@@ -128,6 +130,59 @@ typedef enum eb_overrides {
 	EB_OVERRIDES_ERROR = 2,
 } eb_overrides;
 
+/** An XTCE document, read and resolved by eb_xtce_parse(), which any
+ *  number of scripts can be parsed with, each keeping the current values
+ *  of its parameters apart. */
+typedef struct eb_xtce eb_xtce;
+
+/** Where a function puts its result: eb_result_write() gives it bytes,
+ *  and eb_result_error() says why the function failed. */
+typedef struct eb_result eb_result;
+
+/** What a function's argument is. */
+typedef enum eb_arg_kind {
+	/** A value: strings and names, joined, or a number */
+	EB_ARG_VALUE = 0,
+	/** A word, such as be or le */
+	EB_ARG_WORD = 1,
+} eb_arg_kind;
+
+/**
+ * The body of a function a program gives scripts. It writes its result
+ * with eb_result_write() and returns 0, or says why it failed with
+ * eb_result_error(), or returns anything else.
+ *
+ * @param data		The data the function was given with
+ * @param args		Its arguments: a word as EB_VALUE_WORD, a value
+ *			of any other kind; their bytes are valid only
+ *			until it returns
+ * @param nargs		The number of arguments
+ * @param result	Where its result goes
+ * @return		0 if it succeeded
+ */
+typedef int (*eb_function_body)(void *data, const eb_value *args,
+				size_t nargs, eb_result *result);
+
+/** A function a program gives scripts to call, as call name(...). */
+typedef struct eb_function {
+	/** Its name */
+	const char *name;
+	/** The kind of each argument, an eb_arg_kind */
+	const int *args;
+	/** The number of arguments */
+	size_t nargs;
+	/** The fewest arguments it takes; those after them are optional */
+	size_t min_args;
+	/** The longest result it gives, in bytes, or a negative number if
+	 *  that can't be known before it runs */
+	int64_t max_len;
+	/** Its body */
+	eb_function_body body;
+	/** What its body is given as its data; it and the body must stay
+	 *  valid while a script parsed with the function does */
+	void *data;
+} eb_function;
+
 /** How to parse a script. eb_parse_options_init() sets the defaults. */
 typedef struct eb_parse_options {
 	/** The most memory, in bytes, its expect and match commands may
@@ -136,7 +191,53 @@ typedef struct eb_parse_options {
 	int64_t max_match_memory;
 	/** What to do when a name overrides another, an eb_overrides */
 	int overrides;
+	/** The functions scripts may call besides the built-in ones, or
+	 *  NULL; they are copied, but their data isn't */
+	const eb_function *functions;
+	/** The number of functions */
+	size_t function_count;
+	/** The XTCE document the script's ${...} names and container types
+	 *  come from, from eb_xtce_parse(), or NULL for none, so that the
+	 *  script has no XTCE definitions to use */
+	const eb_xtce *xtce;
 } eb_parse_options;
+
+/**
+ * Read and resolve an XTCE document, for scripts to be parsed with.
+ *
+ * @param text	The document's text
+ * @param len	The length of the text, in bytes
+ * @return	The document, to be freed with eb_xtce_free(), or NULL,
+ *		with eb_error() saying why, if it can't be read
+ */
+eb_xtce *eb_xtce_parse(const char *text, size_t len);
+
+/**
+ * Free an XTCE document. Scripts parsed with it keep what they need of
+ * it, so it may be freed before them.
+ *
+ * @param xtce	The document, or NULL
+ */
+void eb_xtce_free(eb_xtce *xtce);
+
+/**
+ * Give bytes as a function's result, after any it has given already.
+ *
+ * @param result	The result its body was given
+ * @param bytes		The bytes
+ * @param len		The number of bytes
+ * @return		EB_OK, or EB_ERROR if result or bytes is NULL
+ */
+int eb_result_write(eb_result *result, const void *bytes, size_t len);
+
+/**
+ * Say why a function failed: the script's call of it fails with this
+ * message.
+ *
+ * @param result	The result its body was given
+ * @param message	Why
+ */
+void eb_result_error(eb_result *result, const char *message);
 
 /**
  * Set options to their defaults, which are expectb's, and expect(1)'s: the
@@ -240,6 +341,8 @@ const char *eb_error(void);
 #ifdef __cplusplus
 }
 
+#include <functional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -341,6 +444,76 @@ private:
 	double number_;
 };
 
+/** An XTCE document, read and resolved, which frees itself. */
+class Xtce {
+public:
+	/**
+	 * Read and resolve an XTCE document.
+	 *
+	 * @param text	The document's text
+	 */
+	explicit Xtce(const std::string &text)
+		: xtce_(eb_xtce_parse(text.data(), text.size()))
+	{
+		if (!xtce_)
+			throw Error();
+	}
+
+	/**
+	 * Take another document.
+	 *
+	 * @param other	The document, which is left empty
+	 */
+	Xtce(Xtce &&other) noexcept : xtce_(other.xtce_)
+	{
+		other.xtce_ = nullptr;
+	}
+
+	Xtce(const Xtce &) = delete;
+	Xtce &operator=(const Xtce &) = delete;
+
+	/**
+	 * Free the document.
+	 */
+	~Xtce() { eb_xtce_free(xtce_); }
+
+	/**
+	 * Give the document as C sees it.
+	 *
+	 * @return	The document
+	 */
+	const eb_xtce *c() const { return xtce_; }
+
+private:
+	/** The document, owned */
+	eb_xtce *xtce_;
+};
+
+/** An argument a function is given. */
+struct Arg {
+	/** What it is: an eb_value_kind, EB_VALUE_WORD for a word */
+	int kind;
+	/** Its bytes, for the kinds that have them, and for a word */
+	std::string bytes;
+	/** Its number, for EB_VALUE_NUMBER */
+	double number;
+};
+
+/** A function a program gives scripts to call, as call name(...). */
+struct Function {
+	/** Its name */
+	std::string name;
+	/** The kind of each argument, an eb_arg_kind */
+	std::vector<int> args;
+	/** The fewest arguments it takes */
+	size_t min_args;
+	/** The longest result it gives, or a negative number if unknown */
+	int64_t max_len;
+	/** Its body, given its arguments, giving its result; it throws to
+	 *  make the call fail, with the exception's what() as the reason */
+	std::function<std::string(const std::vector<Arg> &)> body;
+};
+
 /** A parsed script, which frees itself. */
 class Script {
 public:
@@ -380,7 +553,29 @@ public:
 	Script(const std::string &text,
 	       const std::vector<Variable> &variables,
 	       const eb_parse_options &options)
-		: script_(parse(text, variables, options))
+		: Script(text, variables, options, {}, nullptr)
+	{
+	}
+
+	/**
+	 * Parse a script, with options, that starts with variables
+	 * already set, may call functions the program gives, and may name
+	 * an XTCE document's parameters and containers.
+	 *
+	 * @param text		The script
+	 * @param variables	The variables
+	 * @param options	How to parse it; its functions and xtce are
+	 *			those given here
+	 * @param functions	The functions it may call besides the
+	 *			built-in ones
+	 * @param xtce		The XTCE document, or nullptr for none
+	 */
+	Script(const std::string &text,
+	       const std::vector<Variable> &variables,
+	       const eb_parse_options &options,
+	       const std::vector<Function> &functions, const Xtce *xtce)
+		: functions_(new std::vector<Function>(functions)),
+		  script_(parse(text, variables, options, *functions_, xtce))
 	{
 		if (!script_)
 			throw Error();
@@ -391,7 +586,9 @@ public:
 	 *
 	 * @param other	The script, which is left empty
 	 */
-	Script(Script &&other) noexcept : script_(other.script_)
+	Script(Script &&other) noexcept
+		: functions_(std::move(other.functions_)),
+		  script_(other.script_)
 	{
 		other.script_ = nullptr;
 	}
@@ -471,14 +668,62 @@ private:
 	 */
 	static eb_script *parse(const std::string &text,
 				const std::vector<Variable> &variables,
-				const eb_parse_options &options)
+				const eb_parse_options &options,
+				const std::vector<Function> &functions,
+				const Xtce *xtce)
 	{
 		std::vector<eb_variable> list;
 		for (const Variable &variable : variables)
 			list.push_back(variable.c());
-		return eb_script_parse_with(text.c_str(), &options,
-					    list.data(), list.size());
+		std::vector<eb_function> table;
+		for (const Function &f : functions)
+			table.push_back(eb_function{
+				f.name.c_str(), f.args.data(), f.args.size(),
+				f.min_args, f.max_len, call,
+				const_cast<Function *>(&f) });
+		eb_parse_options given = options;
+		given.functions = table.data();
+		given.function_count = table.size();
+		given.xtce = xtce ? xtce->c() : nullptr;
+		return eb_script_parse_with(text.c_str(), &given, list.data(),
+					    list.size());
 	}
+
+	/**
+	 * Call a function's body, as its eb_function_body.
+	 *
+	 * @param data		The Function
+	 * @param args		Its arguments
+	 * @param nargs		The number of arguments
+	 * @param result	Where its result goes
+	 * @return		0 if it succeeded
+	 */
+	static int call(void *data, const eb_value *args, size_t nargs,
+			eb_result *result)
+	{
+		const Function *f = static_cast<const Function *>(data);
+		try {
+			std::vector<Arg> list;
+			for (size_t i = 0; i < nargs; i++) {
+				const char *bytes =
+					static_cast<const char *>(args[i].bytes);
+				list.push_back(Arg{
+					args[i].kind,
+					bytes ? std::string(bytes, args[i].len)
+					      : std::string(),
+					args[i].number });
+			}
+			std::string out = f->body(list);
+			return eb_result_write(result, out.data(), out.size());
+		} catch (const std::exception &e) {
+			eb_result_error(result, e.what());
+			return EB_ERROR;
+		}
+	}
+
+	/** The functions the script may call, kept where they don't move,
+	 *  as the C library holds pointers to them */
+	std::unique_ptr<std::vector<Function>> functions_;
 
 	/** The script, owned */
 	eb_script *script_;

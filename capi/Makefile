@@ -12,7 +12,7 @@ all: test
 
 .PHONY: lib
 lib:
-	cargo build -p libexpectb-capi
+	cargo build --target-dir ../../target
 
 $(TARGET)/test_c: tests/test_c.c include/expectb.h lib
 	$(CC) $(CFLAGS) -o $@ tests/test_c.c $(LDFLAGS)

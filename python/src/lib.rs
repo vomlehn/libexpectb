@@ -8,15 +8,19 @@
 //! ```
 
 use libexpectb::alloc::MemAlloc;
+use libexpectb::functions::{Arg, ArgKind, Context, Functions};
 use libexpectb::parse::{
-    compile_with_options, CompileOptions, Overrides, DEFAULT_MAX_MATCH_MEMORY,
+    compile_with_xtce, CompileOptions, Overrides, DEFAULT_MAX_MATCH_MEMORY,
 };
+use libexpectb::xtce::Xtce as XtceTrait;
+use libexpectb_xtce::XtceDoc;
+use std::cell::RefCell;
 use libexpectb::value::Value;
 use libexpectb::{cmd::Cmds, Ending, Expectb, RunOptions};
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyString};
+use pyo3::types::{PyBytes, PyDict, PyString, PyTuple};
 use std::time::Duration;
 
 create_exception!(
@@ -28,8 +32,261 @@ create_exception!(
 );
 
 /// A parsed script, ready to run any number of times.
+/// An XTCE document, read and resolved, which any number of scripts can
+/// be parsed with, each keeping the current values of its parameters
+/// apart.
+#[pyclass(unsendable, module = "expectb")]
+struct Xtce {
+    /// The document
+    doc: XtceDoc,
+}
+
+#[pymethods]
+impl Xtce {
+    /// Read and resolve an XTCE document.
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - The document's text, str or bytes
+    ///
+    /// # Returns
+    ///
+    /// The document.
+    ///
+    /// # Errors
+    ///
+    /// Raises expectb.Error if it can't be read.
+    #[new]
+    fn new(text: &Bound<'_, PyAny>) -> PyResult<Xtce> {
+        let bytes: Vec<u8> = match text.downcast::<PyString>() {
+            Ok(s) => s.to_str()?.as_bytes().to_vec(),
+            Err(_) => text.extract::<Vec<u8>>()?,
+        };
+        let doc = XtceDoc::read(&bytes).map_err(|m| {
+            Error::new_err(format!("the XTCE document: {}", m))
+        })?;
+        Ok(Xtce { doc })
+    }
+}
+
+/// A function scripts may call, as `call name(...)`: a Python callable,
+/// with the kinds of its arguments.
+#[pyclass(module = "expectb")]
+struct Function {
+    /// The callable, given the arguments, giving bytes or str
+    body: Py<PyAny>,
+    /// The kind of each argument
+    args: Vec<ArgKind>,
+    /// The fewest arguments it takes
+    min_args: usize,
+    /// The longest result it gives, if known
+    max_len: Option<usize>,
+}
+
+#[pymethods]
+impl Function {
+    /// Make a function scripts may call.
+    ///
+    /// # Arguments
+    ///
+    /// * `body`     - The callable: given each argument, bytes for a
+    ///                value's bytes, a float or int for a number, str for
+    ///                a word and None for none, it gives bytes or str, or
+    ///                raises to make the call fail
+    /// * `args`     - The kind of each argument, "value" or "word"; by
+    ///                default, a value for each of the callable's
+    ///                parameters
+    /// * `min_args` - The fewest arguments it takes; by default, all of
+    ///                them, or the callable's parameters with no default
+    /// * `max_len`  - The longest result it gives, in bytes, if known
+    ///
+    /// # Returns
+    ///
+    /// The function.
+    ///
+    /// # Errors
+    ///
+    /// Raises ValueError for an argument kind that is neither.
+    #[new]
+    #[pyo3(signature = (body, args = None, min_args = None, max_len = None))]
+    fn new(
+        py: Python<'_>,
+        body: Py<PyAny>,
+        args: Option<Vec<String>>,
+        min_args: Option<usize>,
+        max_len: Option<usize>,
+    ) -> PyResult<Function> {
+        let (kinds, required) = match args {
+            Some(args) => {
+                let mut kinds = Vec::new();
+                for a in &args {
+                    kinds.push(match a.as_str() {
+                        "value" => ArgKind::Value,
+                        "word" => ArgKind::Word,
+                        other => {
+                            return Err(pyo3::exceptions::PyValueError::new_err(
+                                format!(
+                                    "an argument is \"value\" or \"word\", \
+                                     not \"{}\"",
+                                    other
+                                ),
+                            ))
+                        }
+                    });
+                }
+                let n = kinds.len();
+                (kinds, n)
+            }
+            None => parameters(py, &body)?,
+        };
+        Ok(Function {
+            body,
+            min_args: min_args.unwrap_or(required),
+            args: kinds,
+            max_len,
+        })
+    }
+}
+
+/// Count a callable's parameters, as a function's values.
+///
+/// # Arguments
+///
+/// * `py`   - Python
+/// * `body` - The callable
+///
+/// # Returns
+///
+/// A value for each parameter, and the number of them without a
+/// default.
+///
+/// # Errors
+///
+/// Raises what inspect.signature() raises.
+fn parameters(
+    py: Python<'_>,
+    body: &Py<PyAny>,
+) -> PyResult<(Vec<ArgKind>, usize)> {
+    let signature = py
+        .import("inspect")?
+        .getattr("signature")?
+        .call1((body.bind(py),))?;
+    let empty = py.import("inspect")?.getattr("Parameter")?.getattr("empty")?;
+    let mut kinds = Vec::new();
+    let mut required = 0;
+    for p in signature.getattr("parameters")?.call_method0("values")?.try_iter()? {
+        let p = p?;
+        kinds.push(ArgKind::Value);
+        if p.getattr("default")?.is(&empty) {
+            required += 1;
+        }
+    }
+    Ok((kinds, required))
+}
+
+/// A function a script was parsed with, kept for each run.
+struct HostFunction {
+    /// Its name
+    name: String,
+    /// The callable
+    body: Py<PyAny>,
+    /// The kind of each argument
+    args: Vec<ArgKind>,
+    /// The fewest arguments it takes
+    min_args: usize,
+    /// The longest result it gives, if known
+    max_len: Option<usize>,
+}
+
+/// Give a function's argument to Python.
+///
+/// # Arguments
+///
+/// * `py`  - Python
+/// * `arg` - The argument
+///
+/// # Returns
+///
+/// It as a Python object.
+fn py_arg(py: Python<'_>, arg: &Arg) -> PyResult<Py<PyAny>> {
+    use libexpectb::expr::Raw;
+    Ok(match arg {
+        Arg::Word(w) => PyString::new(py, w).into_any().unbind(),
+        Arg::Value(Value::Number(n)) => n.into_pyobject(py)?.into_any().unbind(),
+        Arg::Value(Value::Num(n)) => match n.raw {
+            Raw::Int(i) => i.into_pyobject(py)?.into_any().unbind(),
+            Raw::Float(x) => x.into_pyobject(py)?.into_any().unbind(),
+            Raw::Bool(b) => {
+                pyo3::types::PyBool::new(py, b).to_owned().into_any().unbind()
+            }
+        },
+        Arg::Value(v) => match v.received() {
+            Some(b) => PyBytes::new(py, b).into_any().unbind(),
+            None => py.None(),
+        },
+    })
+}
+
+/// Make the table of functions a script is parsed and run with: the
+/// built-in ones and those the program gave.
+///
+/// # Arguments
+///
+/// * `py`   - Python
+/// * `host` - The functions the program gave
+///
+/// # Returns
+///
+/// The table.
+///
+/// # Errors
+///
+/// Raises expectb.Error if one can't be added.
+fn functions(py: Python<'_>, host: &[HostFunction]) -> PyResult<Functions> {
+    let mut table = Functions::builtin();
+    for f in host {
+        let body = f.body.clone_ref(py);
+        let call = move |_: &Context, args: &[Arg], out: &mut Vec<u8>| {
+            Python::attach(|py| {
+                let list: PyResult<Vec<Py<PyAny>>> =
+                    args.iter().map(|a| py_arg(py, a)).collect();
+                let result = list
+                    .and_then(|list| PyTuple::new(py, list))
+                    .and_then(|tuple| body.call1(py, tuple));
+                match result {
+                    Err(e) => Err(e.to_string()),
+                    Ok(r) => {
+                        let r = r.bind(py);
+                        if let Ok(s) = r.downcast::<PyString>() {
+                            out.extend_from_slice(
+                                s.to_str().map_err(|e| e.to_string())?.as_bytes(),
+                            );
+                        } else if let Ok(b) = r.downcast::<PyBytes>() {
+                            out.extend_from_slice(b.as_bytes());
+                        } else if !r.is_none() {
+                            return Err(
+                                "a function gives bytes, str or None".to_string()
+                            );
+                        }
+                        Ok(())
+                    }
+                }
+            })
+        };
+        table
+            .add(&f.name, f.args.clone(), f.min_args, f.max_len, Box::new(call))
+            .map_err(|e| Error::new_err(e.to_string()))?;
+    }
+    Ok(table)
+}
+
 #[pyclass(unsendable, module = "expectb")]
 struct Script {
+    /// The functions the program gave, for each run
+    functions: Vec<HostFunction>,
+    /// The XTCE the script's names come from, if any, with the current
+    /// values of its parameters, kept from run to run
+    xtce: RefCell<Option<Box<dyn XtceTrait>>>,
     /// The commands
     cmds: Cmds,
     /// The memory the matcher needs for them, in bytes
@@ -103,12 +360,17 @@ impl Script {
         *,
         variables = None,
         overrides = "allow",
+        functions = None,
+        xtce = None,
     ))]
     fn new(
+        py: Python<'_>,
         text: &str,
         max_match_memory: Option<u64>,
         variables: Option<&Bound<'_, PyDict>>,
         overrides: &str,
+        functions: Option<&Bound<'_, PyDict>>,
+        xtce: Option<PyRef<'_, Xtce>>,
     ) -> PyResult<Script> {
         let overrides = match overrides {
             "allow" => Overrides::Allow,
@@ -135,9 +397,38 @@ impl Script {
             max_match_memory,
             overrides,
         };
-        let compiled = compile_with_options(text, &options, &list)
-            .map_err(|e| Error::new_err(e.to_string()))?;
+        let mut host = Vec::new();
+        for (name, f) in functions.into_iter().flat_map(|d| d.iter()) {
+            let name: String = name.extract()?;
+            let f = match f.downcast::<Function>() {
+                Ok(f) => f.clone().unbind(),
+                Err(_) => Py::new(
+                    py,
+                    Function::new(py, f.clone().unbind(), None, None, None)?,
+                )?,
+            };
+            let f = f.borrow(py);
+            host.push(HostFunction {
+                name,
+                body: f.body.clone_ref(py),
+                args: f.args.clone(),
+                min_args: f.min_args,
+                max_len: f.max_len,
+            });
+        }
+        let table = self::functions(py, &host)?;
+        let codec = xtce.map(|x| x.doc.codec());
+        let compiled = compile_with_xtce(
+            text,
+            &options,
+            &table,
+            &list,
+            codec.as_ref().map(|c| c as &dyn XtceTrait),
+        )
+        .map_err(|e| Error::new_err(e.to_string()))?;
         Ok(Script {
+            functions: host,
+            xtce: RefCell::new(codec.map(|c| Box::new(c) as Box<dyn XtceTrait>)),
             cmds: compiled.cmds,
             match_memory: compiled.budget.bytes(),
             warnings: compiled.warnings,
@@ -201,6 +492,7 @@ impl Script {
     #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
+        py: Python<'_>,
         io: &str,
         args: Vec<String>,
         read_size: Option<usize>,
@@ -253,9 +545,15 @@ impl Script {
         };
         let mut expectb = Expectb::new(io_object, self.cmds.clone(), &options)
             .map_err(|e| Error::new_err(e.to_string()))?;
-        let ending = expectb
-            .execute()
-            .map_err(|e| Error::new_err(e.to_string()))?;
+        expectb.set_functions(functions(py, &self.functions)?);
+        if let Some(xtce) = self.xtce.borrow_mut().take() {
+            expectb.set_xtce(xtce);
+        }
+        let ending = expectb.execute();
+        // The XTCE, with its parameters' current values, is kept for the
+        // next run
+        *self.xtce.borrow_mut() = expectb.release_xtce();
+        let ending = ending.map_err(|e| Error::new_err(e.to_string()))?;
         if interact && ending == Ending::Completed {
             expectb
                 .interact()
@@ -277,6 +575,8 @@ impl Script {
 #[pymodule]
 fn expectb_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Script>()?;
+    m.add_class::<Xtce>()?;
+    m.add_class::<Function>()?;
     m.add("Error", m.py().get_type::<Error>())?;
     Ok(())
 }

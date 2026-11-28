@@ -100,3 +100,103 @@ class TestExpectb(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+#: A small XTCE document: a container /M/Msg of a 16-bit Seq and two
+#: bytes of Data
+XTCE = """<SpaceSystem xmlns="http://www.omg.org/spec/XTCE/20250214" name="M">
+  <TelemetryMetaData>
+    <ParameterTypeSet>
+      <IntegerParameterType name="W" signed="false">
+        <IntegerDataEncoding sizeInBits="16"/>
+      </IntegerParameterType>
+      <BinaryParameterType name="B">
+        <BinaryDataEncoding>
+          <SizeInBits><FixedValue>16</FixedValue></SizeInBits>
+        </BinaryDataEncoding>
+      </BinaryParameterType>
+    </ParameterTypeSet>
+    <ParameterSet>
+      <Parameter name="Seq" parameterTypeRef="W"/>
+      <Parameter name="Data" parameterTypeRef="B"/>
+    </ParameterSet>
+    <ContainerSet>
+      <SequenceContainer name="Msg">
+        <EntryList>
+          <ParameterRefEntry parameterRef="Seq"/>
+          <ParameterRefEntry parameterRef="Data"/>
+        </EntryList>
+      </SequenceContainer>
+    </ContainerSet>
+  </TelemetryMetaData>
+</SpaceSystem>"""
+
+
+class TestFunctionsAndXtce(unittest.TestCase):
+    """Functions Python gives scripts, and XTCE documents they use."""
+
+    def setUp(self):
+        """Make a directory with an input file, removed after the test."""
+        self.dir = tempfile.TemporaryDirectory(prefix="libexpectb-python-")
+        self.input = os.path.join(self.dir.name, "in")
+        self.output = os.path.join(self.dir.name, "out")
+        with open(self.input, "wb") as f:
+            f.write(b"hello\r\n")
+
+    def tearDown(self):
+        """Remove the test's directory."""
+        self.dir.cleanup()
+
+    def sent(self, script):
+        """Run a script, and give what it sent.
+
+        Args:
+            script: The script, parsed.
+
+        Returns:
+            The bytes it sent.
+        """
+        self.assertTrue(
+            script.run("file", [self.input, self.output], log_user=False))
+        with open(self.output, "rb") as f:
+            return f.read()
+
+    def test_functions(self):
+        """A script calls functions Python gives it."""
+        def shout(value, word="down"):
+            return value.upper() if word == "up" else value
+
+        script = expectb.Script(
+            'send call twice("ab"); send call shout("cd", up); '
+            'send call shout("ef");',
+            functions={
+                "twice": lambda v: v + v,
+                "shout": expectb.Function(shout, args=["value", "word"],
+                                          min_args=1),
+            })
+        self.assertEqual(self.sent(script), b"ababCDef")
+
+    def test_function_fails(self):
+        """A function that raises makes its call fail."""
+        def fails():
+            raise RuntimeError("told to")
+
+        script = expectb.Script("call fails();", functions={"fails": fails})
+        with self.assertRaisesRegex(expectb.Error, "told to"):
+            script.run("file", [self.input, self.output], log_user=False)
+        with self.assertRaisesRegex(ValueError, "value"):
+            expectb.Function(fails, args=["number"])
+
+    def test_xtce(self):
+        """A script builds a container of an XTCE document's."""
+        xtce = expectb.Xtce(XTCE)
+        script = expectb.Script(
+            '$m: /M/Msg = { Seq = 0x4142; Data = "cd"; }; send $m; '
+            "send $m.Data;",
+            xtce=xtce)
+        self.assertEqual(self.sent(script), b"ABcdcd")
+        self.assertEqual(self.sent(script), b"ABcdcd")
+        with self.assertRaisesRegex(expectb.Error, "XTCE document"):
+            expectb.Xtce("<nope/>")
+        with self.assertRaisesRegex(expectb.Error, "no XTCE document"):
+            expectb.Script("${/M/Seq} = 1;")

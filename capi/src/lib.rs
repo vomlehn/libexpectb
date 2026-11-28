@@ -12,13 +12,17 @@
 #![allow(non_camel_case_types)]
 
 use libexpectb::alloc::MemAlloc;
+use libexpectb::functions::{Arg, ArgKind, Context, Functions};
 use libexpectb::parse::{
-    compile_with_options, CompileOptions, Overrides, DEFAULT_MAX_MATCH_MEMORY,
+    compile_with_xtce, CompileOptions, Overrides, DEFAULT_MAX_MATCH_MEMORY,
 };
 use libexpectb::value::Value;
+use libexpectb::xtce::Xtce;
 use libexpectb::{cmd::Cmds, Ending, Expectb, RunOptions, DEFAULT_MATCH_MAX};
+use libexpectb_xtce::XtceDoc;
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
+use std::os::raw::c_void;
 use std::os::raw::{c_char, c_double, c_int};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::Duration;
@@ -154,6 +158,251 @@ pub const EB_VALUE_NOMATCH: c_int = 3;
 pub const EB_VALUE_TIMEOUT: c_int = 4;
 /// The input ended, after the bytes in bytes and len, as `eof`
 pub const EB_VALUE_EOF: c_int = 5;
+/// A word given to a function, such as be or le, as its bytes
+pub const EB_VALUE_WORD: c_int = 6;
+
+/// A function's argument that is a value
+pub const EB_ARG_VALUE: c_int = 0;
+/// A function's argument that is a word, such as be or le
+pub const EB_ARG_WORD: c_int = 1;
+
+/// An XTCE document, read and resolved by eb_xtce_parse(), which any
+/// number of scripts can be parsed with, each keeping the current values
+/// of its parameters apart.
+pub struct eb_xtce {
+    /// The document
+    doc: XtceDoc,
+}
+
+/// Where a function puts its result, given to its body.
+pub struct eb_result {
+    /// The bytes the function gives
+    out: *mut Vec<u8>,
+    /// Why it failed, if it did
+    error: Option<String>,
+}
+
+/// The body of a function a program gives scripts: given its data, its
+/// arguments and where its result goes, it writes the result with
+/// eb_result_write(), and returns 0, or reports why it failed with
+/// eb_result_error(), or returns non-zero.
+pub type eb_function_body = Option<
+    unsafe extern "C" fn(
+        data: *mut c_void,
+        args: *const eb_value,
+        nargs: usize,
+        result: *mut eb_result,
+    ) -> c_int,
+>;
+
+/// A function a program gives scripts to call, as `call name(...)`.
+#[repr(C)]
+pub struct eb_function {
+    /// Its name, NUL-terminated
+    pub name: *const c_char,
+    /// The kind of each argument, EB_ARG_VALUE or EB_ARG_WORD
+    pub args: *const c_int,
+    /// The number of arguments
+    pub nargs: usize,
+    /// The fewest arguments it takes; those after them are optional
+    pub min_args: usize,
+    /// The longest result it gives, in bytes, or a negative number if
+    /// that can't be known before it runs
+    pub max_len: i64,
+    /// Its body
+    pub body: eb_function_body,
+    /// What the body is given as its data
+    pub data: *mut c_void,
+}
+
+/// A function a script was parsed with, kept with the script to be
+/// given to each run.
+#[derive(Clone)]
+struct HostFunction {
+    /// Its name
+    name: String,
+    /// The kind of each argument
+    args: Vec<ArgKind>,
+    /// The fewest arguments it takes
+    min_args: usize,
+    /// The longest result it gives, if known
+    max_len: Option<usize>,
+    /// Its body
+    body: unsafe extern "C" fn(
+        *mut c_void,
+        *const eb_value,
+        usize,
+        *mut eb_result,
+    ) -> c_int,
+    /// Its data
+    data: *mut c_void,
+}
+
+/// Give a value as C sees it, for a function's argument.
+///
+/// # Arguments
+///
+/// * `arg` - The argument
+///
+/// # Returns
+///
+/// The value, borrowing the argument's bytes.
+fn c_value(arg: &Arg) -> eb_value {
+    let bytes = |kind, b: &[u8]| eb_value {
+        kind,
+        bytes: b.as_ptr(),
+        len: b.len(),
+        number: 0.0,
+    };
+    let number = |n: f64| eb_value {
+        kind: EB_VALUE_NUMBER,
+        bytes: std::ptr::null(),
+        len: 0,
+        number: n,
+    };
+    match arg {
+        Arg::Word(w) => bytes(EB_VALUE_WORD, w.as_bytes()),
+        Arg::Value(Value::Bytes(b)) => bytes(EB_VALUE_BYTES, b),
+        Arg::Value(Value::NoMatch(b)) => bytes(EB_VALUE_NOMATCH, b),
+        Arg::Value(Value::Timeout(b)) => bytes(EB_VALUE_TIMEOUT, b),
+        Arg::Value(Value::Eof(b)) => bytes(EB_VALUE_EOF, b),
+        Arg::Value(Value::Number(n)) => number(*n),
+        Arg::Value(Value::Num(n)) => number(n.as_f64().unwrap_or(f64::NAN)),
+        Arg::Value(_) => eb_value {
+            kind: EB_VALUE_NONE,
+            bytes: std::ptr::null(),
+            len: 0,
+            number: 0.0,
+        },
+    }
+}
+
+/// Make the table of functions a script is parsed and run with: the
+/// built-in ones and those the program gave.
+///
+/// # Arguments
+///
+/// * `host` - The functions the program gave
+///
+/// # Returns
+///
+/// The table, or a message saying why one can't be added.
+fn functions(host: &[HostFunction]) -> Result<Functions, String> {
+    let mut table = Functions::builtin();
+    for f in host {
+        let (body, data) = (f.body, f.data);
+        let call = move |_: &Context, args: &[Arg], out: &mut Vec<u8>| {
+            let values: Vec<eb_value> = args.iter().map(c_value).collect();
+            let mut result = eb_result { out, error: None };
+            // SAFETY: the program gave the body and its data, and
+            // promised they are valid while the script is
+            let status = unsafe {
+                body(data, values.as_ptr(), values.len(), &mut result)
+            };
+            match (status, result.error) {
+                (_, Some(message)) => Err(message),
+                (0, None) => Ok(()),
+                (status, None) => Err(format!("it returned {}", status)),
+            }
+        };
+        table
+            .add(
+                &f.name,
+                f.args.clone(),
+                f.min_args,
+                f.max_len,
+                Box::new(call),
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(table)
+}
+
+/// Read and resolve an XTCE document, for scripts to be parsed with, as
+/// eb_parse_options.xtce.
+///
+/// # Safety
+///
+/// `text` must point to `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn eb_xtce_parse(
+    text: *const c_char,
+    len: usize,
+) -> *mut eb_xtce {
+    guard(std::ptr::null_mut(), || {
+        if text.is_null() {
+            set_error("the XTCE document is NULL");
+            return std::ptr::null_mut();
+        }
+        let bytes = std::slice::from_raw_parts(text as *const u8, len);
+        match XtceDoc::read(bytes) {
+            Ok(doc) => Box::into_raw(Box::new(eb_xtce { doc })),
+            Err(message) => {
+                set_error(&format!("the XTCE document: {}", message));
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// Free an XTCE document. Scripts parsed with it keep what they need of
+/// it, so it may be freed before them.
+///
+/// # Safety
+///
+/// `xtce` must be NULL or have come from eb_xtce_parse(), and not have
+/// been freed.
+#[no_mangle]
+pub unsafe extern "C" fn eb_xtce_free(xtce: *mut eb_xtce) {
+    if !xtce.is_null() {
+        drop(Box::from_raw(xtce));
+    }
+}
+
+/// Give bytes as a function's result, after any it has given already.
+///
+/// # Safety
+///
+/// `result` must be the one the body was given, and `bytes` point to
+/// `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn eb_result_write(
+    result: *mut eb_result,
+    bytes: *const c_void,
+    len: usize,
+) -> c_int {
+    match (result.as_mut(), bytes.is_null() && len != 0) {
+        (Some(result), false) => {
+            if len > 0 {
+                let bytes = std::slice::from_raw_parts(bytes as *const u8, len);
+                (*result.out).extend_from_slice(bytes);
+            }
+            EB_OK
+        }
+        _ => EB_ERROR,
+    }
+}
+
+/// Say why a function failed: the script's call of it fails with this
+/// message.
+///
+/// # Safety
+///
+/// `result` must be the one the body was given, and `message` a
+/// NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn eb_result_error(
+    result: *mut eb_result,
+    message: *const c_char,
+) {
+    if let Some(result) = result.as_mut() {
+        let text = match message.is_null() {
+            true => "it failed".to_string(),
+            false => CStr::from_ptr(message).to_string_lossy().into_owned(),
+        };
+        result.error = Some(text);
+    }
+}
 
 /// A value, as a variable of a script holds.
 #[repr(C)]
@@ -248,6 +497,11 @@ pub unsafe extern "C" fn eb_options_init(options: *mut eb_options) {
 pub struct eb_script {
     /// The commands
     cmds: Cmds,
+    /// The functions the program gave, for each run
+    functions: Vec<HostFunction>,
+    /// The XTCE the script's names come from, if any, with the current
+    /// values of its parameters, kept from run to run
+    xtce: RefCell<Option<Box<dyn Xtce>>>,
     /// The memory the matcher needs for them, in bytes
     match_memory: u64,
     /// The warnings parsing it gave, one to a line
@@ -270,6 +524,13 @@ pub struct eb_parse_options {
     /// What to do when a name is bound in a block inside one where it is
     /// already bound, overriding it: an EB_OVERRIDES_ value
     pub overrides: c_int,
+    /// The functions scripts may call besides the built-in ones, or NULL
+    pub functions: *const eb_function,
+    /// The number of functions
+    pub function_count: usize,
+    /// The XTCE document the script's ${...} names come from, from
+    /// eb_xtce_parse(), or NULL for none
+    pub xtce: *const eb_xtce,
 }
 
 /// Set parse options to their defaults: expectb's limit on the matcher's
@@ -284,6 +545,9 @@ pub unsafe extern "C" fn eb_parse_options_init(options: *mut eb_parse_options) {
         *options = eb_parse_options {
             max_match_memory: 0,
             overrides: EB_OVERRIDES_ALLOW,
+            functions: std::ptr::null(),
+            function_count: 0,
+            xtce: std::ptr::null(),
         };
     }
 }
@@ -330,6 +594,9 @@ pub unsafe extern "C" fn eb_script_parse(
     let options = eb_parse_options {
         max_match_memory,
         overrides: EB_OVERRIDES_ALLOW,
+        functions: std::ptr::null(),
+        function_count: 0,
+        xtce: std::ptr::null(),
     };
     eb_script_parse_with(text, &options, std::ptr::null(), 0)
 }
@@ -356,12 +623,30 @@ pub unsafe extern "C" fn eb_script_parse_with(
         let defaults = eb_parse_options {
             max_match_memory: 0,
             overrides: EB_OVERRIDES_ALLOW,
+            functions: std::ptr::null(),
+            function_count: 0,
+            xtce: std::ptr::null(),
         };
-        let options =
-            match compile_options(options.as_ref().unwrap_or(&defaults)) {
-                Some(options) => options,
-                None => return std::ptr::null_mut(),
-            };
+        let given = options.as_ref().unwrap_or(&defaults);
+        let options = match compile_options(given) {
+            Some(options) => options,
+            None => return std::ptr::null_mut(),
+        };
+        let host = match host_functions(given) {
+            Ok(host) => host,
+            Err(message) => {
+                set_error(&message);
+                return std::ptr::null_mut();
+            }
+        };
+        let table = match functions(&host) {
+            Ok(table) => table,
+            Err(message) => {
+                set_error(&message);
+                return std::ptr::null_mut();
+            }
+        };
+        let codec = given.xtce.as_ref().map(|x| x.doc.codec());
         if variables.is_null() && count != 0 {
             set_error("the variables are NULL");
             return std::ptr::null_mut();
@@ -378,9 +663,18 @@ pub unsafe extern "C" fn eb_script_parse_with(
                 None => return std::ptr::null_mut(),
             }
         }
-        match compile_with_options(text, &options, &list) {
+        let compiled = compile_with_xtce(
+            text,
+            &options,
+            &table,
+            &list,
+            codec.as_ref().map(|c| c as &dyn Xtce),
+        );
+        match compiled {
             Ok(compiled) => Box::into_raw(Box::new(eb_script {
                 cmds: compiled.cmds,
+                functions: host,
+                xtce: RefCell::new(codec.map(|c| Box::new(c) as Box<dyn Xtce>)),
                 match_memory: compiled.budget.bytes(),
                 // Messages are made from the script's text, which has no NUL
                 warnings: CString::new(compiled.warnings.join("\n"))
@@ -392,6 +686,72 @@ pub unsafe extern "C" fn eb_script_parse_with(
             }
         }
     })
+}
+
+/// Copy the functions the program gave in parse options, to keep with a
+/// script.
+///
+/// # Arguments
+///
+/// * `options` - The options
+///
+/// # Returns
+///
+/// The functions.
+///
+/// # Errors
+///
+/// Returns a message for a function given wrongly.
+///
+/// # Safety
+///
+/// `options.functions` must be NULL or point to `function_count`
+/// functions, each with a NUL-terminated name and `nargs` argument kinds.
+unsafe fn host_functions(
+    options: &eb_parse_options,
+) -> Result<Vec<HostFunction>, String> {
+    if options.functions.is_null() {
+        return match options.function_count {
+            0 => Ok(Vec::new()),
+            _ => Err("the functions are NULL".to_string()),
+        };
+    }
+    let mut host = Vec::with_capacity(options.function_count);
+    for i in 0..options.function_count {
+        let f = &*options.functions.add(i);
+        if f.name.is_null() {
+            return Err(format!("function {} has no name", i));
+        }
+        let name = CStr::from_ptr(f.name).to_string_lossy().into_owned();
+        let body = f
+            .body
+            .ok_or_else(|| format!("function {} has no body", name))?;
+        if f.args.is_null() && f.nargs != 0 {
+            return Err(format!("function {}'s arguments are NULL", name));
+        }
+        let mut args = Vec::with_capacity(f.nargs);
+        for k in 0..f.nargs {
+            args.push(match *f.args.add(k) {
+                EB_ARG_VALUE => ArgKind::Value,
+                EB_ARG_WORD => ArgKind::Word,
+                n => {
+                    return Err(format!(
+                        "function {}: {} isn't an argument kind",
+                        name, n
+                    ))
+                }
+            });
+        }
+        host.push(HostFunction {
+            name,
+            args,
+            min_args: f.min_args,
+            max_len: usize::try_from(f.max_len).ok(),
+            body,
+            data: f.data,
+        });
+    }
+    Ok(host)
 }
 
 /// Give the memory a script's matching needs.
@@ -549,7 +909,15 @@ fn run(
     let mut expectb =
         Expectb::new(io_object, script.cmds.clone(), &run_options)
             .map_err(|e| e.to_string())?;
-    let ending = expectb.execute().map_err(|e| e.to_string())?;
+    expectb.set_functions(functions(&script.functions)?);
+    if let Some(xtce) = script.xtce.borrow_mut().take() {
+        expectb.set_xtce(xtce);
+    }
+    let ending = expectb.execute();
+    // The XTCE, with its parameters' current values, is kept for the
+    // next run
+    *script.xtce.borrow_mut() = expectb.release_xtce();
+    let ending = ending.map_err(|e| e.to_string())?;
     if options.interact && ending == Ending::Completed {
         expectb.interact().map_err(|e| e.to_string())?;
     }

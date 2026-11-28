@@ -343,6 +343,11 @@ pub enum Piece {
     /// value, the field, the container, and the slot its value is
     /// decoded into before the expression is worked out
     Member(Box<Piece>, crate::xtce::XtceRef, crate::xtce::XtceId, usize),
+    /// An XTCE aggregate, read whole, as print shows it: each member's
+    /// name and value, and the line it is on. It is made when a script is
+    /// resolved, from an aggregate parameter or field, and is no value
+    /// but for print
+    Record(Vec<(String, ValueExpr)>, usize),
 }
 
 /// How tightly a piece that is no operator binds
@@ -430,6 +435,9 @@ impl Piece {
             }
             Piece::Array(ps, _) => ps.iter().any(Piece::has_call),
             Piece::Group(v) => v.pieces.iter().any(Piece::has_call),
+            Piece::Record(members, _) => members
+                .iter()
+                .any(|(_, m)| m.pieces.iter().any(Piece::has_call)),
             _ => false,
         }
     }
@@ -460,6 +468,11 @@ impl Piece {
             }
             Piece::Array(ps, _) => ps.iter().for_each(|p| p.for_each_slot(f)),
             Piece::Group(v) => v.pieces.iter().for_each(|p| p.for_each_slot(f)),
+            Piece::Record(members, _) => {
+                for (_, m) in members {
+                    m.pieces.iter().for_each(|p| p.for_each_slot(f));
+                }
+            }
             _ => {}
         }
     }
@@ -587,6 +600,16 @@ impl fmt::Display for Piece {
                     write!(f, "{}", p)?;
                 }
                 write!(f, "]")
+            }
+            Piece::Record(members, _) => {
+                write!(f, "{{ ")?;
+                for (i, (name, m)) in members.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}: {}", name, m)?;
+                }
+                write!(f, " }}")
             }
             Piece::Group(v) => write!(f, "({})", v),
             Piece::Call(c, _) => write!(f, "{}", c),
@@ -834,6 +857,50 @@ impl ValueExpr {
         }
     }
 
+    /// Give each element of the value, which must be an array of a given
+    /// length, in turn, as a whole XTCE array is set.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    /// * `len`     - The length it must have
+    /// * `f`       - Given each element's index and value
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the value isn't such an array, working it out
+    /// fails, or f gives a message.
+    pub(crate) fn each_element(
+        &self,
+        expectb: &Expectb,
+        len: usize,
+        mut f: impl FnMut(usize, Num) -> Result<(), String>,
+    ) -> Result<(), ExpectbExecutorError> {
+        let not_array = || {
+            at(self.line, format!("it is set from an array of {} numbers", len))
+        };
+        let [piece] = self.pieces.as_slice() else {
+            return Err(not_array());
+        };
+        match eval(piece, expectb, self.line)? {
+            Ev::Array(a) if a.len == len => {
+                for i in 0..len {
+                    let n = a.get(i, expectb)?;
+                    f(i, n).map_err(|m| at(self.line, m))?;
+                }
+                Ok(())
+            }
+            Ev::Array(a) => Err(at(
+                self.line,
+                format!(
+                    "it has {} elements, so can't be given an array of {}",
+                    len, a.len
+                ),
+            )),
+            _ => Err(not_array()),
+        }
+    }
+
     /// Join the value's pieces as bytes, each number in its byte order.
     ///
     /// # Arguments
@@ -1006,6 +1073,18 @@ impl ValueExpr {
         expectb: &Expectb,
         out: &mut dyn std::io::Write,
     ) -> Result<(), ExpectbExecutorError> {
+        if let [Piece::Record(members, _)] = self.pieces.as_slice() {
+            out.write_all(b"{ ")?;
+            for (i, (name, m)) in members.iter().enumerate() {
+                if i > 0 {
+                    out.write_all(b", ")?;
+                }
+                write!(out, "{}: ", name)?;
+                m.write_shown(expectb, out)?;
+            }
+            out.write_all(b" }")?;
+            return Ok(());
+        }
         if let [piece] = self.pieces.as_slice() {
             match eval(piece, expectb, self.line)? {
                 Ev::Bytes(b) => return write_hex(out, b, expectb),
@@ -1645,6 +1724,9 @@ pub(crate) fn eval<'a>(
                 _ => unreachable!("internal error: neither bytes nor array"),
             }
         }
+        Piece::Record(_, l) => {
+            return Err(at(*l, "an aggregate isn't a value".to_string()))
+        }
         Piece::Array(ps, l) => Ev::Array(ArrayEv {
             src: ArraySrc::Written(ps),
             start: 0,
@@ -2097,6 +2179,12 @@ fn run_calls(
             Ok(())
         }
         Piece::Group(v) => v.run_calls(expectb),
+        Piece::Record(members, _) => {
+            for (_, m) in members {
+                m.run_calls(expectb)?;
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -2187,7 +2275,9 @@ fn want_num(
 ///
 /// What is known of it.
 fn resolve_piece(piece: &mut Piece, r: &mut Resolver) -> Info {
-    match piece {
+    let whole = std::mem::take(&mut r.print_whole);
+    let mut rewrite = None;
+    let info = match piece {
         Piece::Literal(b) => {
             Info::new(Ty::Bytes, Some(Size::bytes(b.len() as u64)))
         }
@@ -2197,7 +2287,26 @@ fn resolve_piece(piece: &mut Piece, r: &mut Resolver) -> Info {
         },
         Piece::Kind(_) => Info::new(Ty::Other, Some(Size::default())),
         Piece::Number(n) => Info::new(Ty::Num(n.kind), num_len(n.kind)),
+        Piece::Record(members, _) => {
+            for (_, m) in members {
+                r.print_whole = true;
+                m.resolve(r);
+            }
+            Info::new(Ty::Other, Some(Size::default()))
+        }
         Piece::Xtce(x) => match r.xtce_parameter(x) {
+            Some(
+                ty @ (crate::xtce::XtceType::Array(..)
+                | crate::xtce::XtceType::Aggregate(_)),
+            ) => {
+                // An array is its elements, and an aggregate its members
+                let line = x.line;
+                let parts = |path: String| {
+                    Piece::Xtce(crate::xtce::XtceRef::new(&path, line))
+                };
+                rewrite = whole_xtce(x, ty, whole, r, parts);
+                Info::new(Ty::Unknown, Some(Size::default()))
+            }
             Some(crate::xtce::XtceType::Num(t)) => {
                 let kind = NumKind::Typed(t);
                 Info::new(Ty::Num(kind), num_len(kind))
@@ -2440,6 +2549,24 @@ fn resolve_piece(piece: &mut Piece, r: &mut Resolver) -> Info {
             };
             *container = id;
             let (ty, len) = match r.xtce_entry_in(id, field) {
+                Some(
+                    ty @ (crate::xtce::XtceType::Array(..)
+                    | crate::xtce::XtceType::Aggregate(_)),
+                ) => {
+                    // A field that is an array is its elements, and one
+                    // that is an aggregate its members, each decoded
+                    let base = base.clone();
+                    let parts = |path: String| {
+                        Piece::Member(
+                            base.clone(),
+                            crate::xtce::XtceRef::new(&path, line),
+                            crate::xtce::XtceId(usize::MAX),
+                            usize::MAX,
+                        )
+                    };
+                    rewrite = whole_xtce(field, ty, whole, r, parts);
+                    (Ty::Unknown, Some(Size::default()))
+                }
                 Some(crate::xtce::XtceType::Num(t)) => {
                     let kind = NumKind::Typed(t);
                     (Ty::Num(kind), num_len(kind))
@@ -2456,6 +2583,68 @@ fn resolve_piece(piece: &mut Piece, r: &mut Resolver) -> Info {
             }
             Info::new(ty, len)
         }
+    };
+    // A whole array or aggregate is resolved as what it was rewritten to
+    if let Some(new) = rewrite {
+        *piece = new;
+        r.print_whole = whole;
+        return resolve_piece(piece, r);
+    }
+    info
+}
+
+/// Rewrite a read of a whole XTCE array as an array of its elements, or
+/// of a whole aggregate, which only print shows, as a record of its
+/// members.
+///
+/// # Arguments
+///
+/// * `x`     - The name, resolved
+/// * `ty`    - Its type
+/// * `whole` - Whether print shows the value whole
+/// * `r`     - The resolver
+/// * `parts` - Makes the read of an element or member, given its path
+///
+/// # Returns
+///
+/// The rewritten read, or None, with an error reported, if it can't be
+/// rewritten.
+fn whole_xtce(
+    x: &crate::xtce::XtceRef,
+    ty: crate::xtce::XtceType,
+    whole: bool,
+    r: &mut Resolver,
+    parts: impl Fn(String) -> Piece,
+) -> Option<Piece> {
+    match ty {
+        crate::xtce::XtceType::Array(_, n) => Some(Piece::Array(
+            (0..n).map(|i| parts(format!("{}[{}]", x.path, i))).collect(),
+            x.line,
+        )),
+        crate::xtce::XtceType::Aggregate(id) => {
+            let members = r.xtce_members(id, x.line)?;
+            if !whole {
+                let example = members.first().map_or("x", |(n, _)| n.as_str());
+                r.error(
+                    x.line,
+                    &format!(
+                        "{} is an aggregate, which isn't a value: use its \
+                         members, as {}.{}, or print it",
+                        x.path, x.path, example
+                    ),
+                );
+                return None;
+            }
+            let members = members
+                .into_iter()
+                .map(|(name, _)| {
+                    let read = parts(format!("{}.{}", x.path, name));
+                    (name, ValueExpr::at_line(vec![read], x.line))
+                })
+                .collect();
+            Some(Piece::Record(members, x.line))
+        }
+        _ => None,
     }
 }
 
@@ -2562,6 +2751,10 @@ pub enum PrintPiece {
     Value(ValueExpr),
     /// A value, written as `text()` writes it: bytes as they are
     AsText(ValueExpr),
+    /// A value of an XTCE container's type, shown with its fields, as
+    /// `Name { Field: value, ... }`, when it is the container's bytes:
+    /// the value, the container's name, and each field's name and value
+    Struct(ValueExpr, String, Vec<(String, ValueExpr)>),
 }
 
 /// What print and its kin write: pieces, joined.
@@ -2594,8 +2787,29 @@ impl PrintExpr {
         for piece in &mut self.pieces {
             match piece {
                 PrintPiece::Text(_) => {}
-                PrintPiece::Value(v) | PrintPiece::AsText(v) => {
+                // Resolved again on each pass, as its fields' slots are
+                PrintPiece::Struct(v, _, fields) => {
                     v.resolve(r);
+                    for (_, field) in fields {
+                        r.print_whole = true;
+                        field.resolve(r);
+                    }
+                }
+                PrintPiece::AsText(v) => {
+                    v.resolve(r);
+                }
+                PrintPiece::Value(v) => {
+                    // A value on its own may be an aggregate, shown whole
+                    r.print_whole = v.pieces.len() == 1;
+                    let info = v.resolve(r);
+                    r.print_whole = false;
+                    // A value of a container's type is shown with its
+                    // fields
+                    if let Ty::Container(id) = info.ty {
+                        if let Some(shown) = struct_print(v, id, r) {
+                            *piece = shown;
+                        }
+                    }
                 }
             }
         }
@@ -2616,8 +2830,20 @@ impl PrintExpr {
         expectb: &mut Expectb,
     ) -> Result<(), ExpectbExecutorError> {
         for piece in &self.pieces {
-            if let PrintPiece::Value(v) | PrintPiece::AsText(v) = piece {
-                v.run_calls(expectb)?;
+            match piece {
+                PrintPiece::Value(v) | PrintPiece::AsText(v) => {
+                    v.run_calls(expectb)?;
+                }
+                PrintPiece::Struct(v, _, fields) => {
+                    v.run_calls(expectb)?;
+                    // Its fields are decoded only if it is the container
+                    if is_bytes(v, expectb) {
+                        for (_, field) in fields {
+                            field.run_calls(expectb)?;
+                        }
+                    }
+                }
+                PrintPiece::Text(_) => {}
             }
         }
         self.write_checked(expectb, &mut std::io::sink())
@@ -2664,9 +2890,81 @@ impl PrintExpr {
                 PrintPiece::Text(text) => out.write_all(text.as_bytes())?,
                 PrintPiece::Value(v) => v.write_shown(expectb, out)?,
                 PrintPiece::AsText(v) => v.write_text(expectb, out)?,
+                PrintPiece::Struct(v, _, _) if !is_bytes(v, expectb) => {
+                    v.write_shown(expectb, out)?
+                }
+                PrintPiece::Struct(_, name, fields) => {
+                    write!(out, "{} {{ ", name)?;
+                    for (i, (label, field)) in fields.iter().enumerate() {
+                        if i > 0 {
+                            out.write_all(b", ")?;
+                        }
+                        write!(out, "{}: ", label)?;
+                        field.write_shown(expectb, out)?;
+                    }
+                    out.write_all(b" }")?;
+                }
             }
         }
         Ok(())
+    }
+}
+
+/// Make the print of a value of an XTCE container's type that shows its
+/// fields.
+///
+/// # Arguments
+///
+/// * `v`         - The value, resolved
+/// * `container` - The container
+/// * `r`         - The resolver
+///
+/// # Returns
+///
+/// The print, or None if the value is several pieces, or the container's
+/// entries can't be had.
+fn struct_print(
+    v: &ValueExpr,
+    container: crate::xtce::XtceId,
+    r: &mut Resolver,
+) -> Option<PrintPiece> {
+    let [piece] = v.pieces.as_slice() else {
+        return None;
+    };
+    let (name, entries) = r.xtce_entries(container)?;
+    let mut fields = Vec::new();
+    for entry in entries {
+        let mut field = ValueExpr::at_line(
+            vec![Piece::Member(
+                Box::new(piece.clone()),
+                crate::xtce::XtceRef::new(&entry, v.line),
+                crate::xtce::XtceId(usize::MAX),
+                usize::MAX,
+            )],
+            v.line,
+        );
+        r.print_whole = true;
+        field.resolve(r);
+        fields.push((entry, field));
+    }
+    Some(PrintPiece::Struct(v.clone(), name, fields))
+}
+
+/// Say whether a value is bytes, as a container's value is when it is
+/// the container, and not, say, timeout.
+///
+/// # Arguments
+///
+/// * `v`       - The value
+/// * `expectb` - The running script
+///
+/// # Returns
+///
+/// True if it is bytes.
+fn is_bytes(v: &ValueExpr, expectb: &Expectb) -> bool {
+    match v.pieces.as_slice() {
+        [piece] => matches!(eval(piece, expectb, v.line), Ok(Ev::Bytes(_))),
+        _ => false,
     }
 }
 
@@ -2711,6 +3009,7 @@ impl fmt::Display for PrintExpr {
                     _ => write!(f, "{}", v)?,
                 },
                 PrintPiece::AsText(v) => write!(f, "text({})", v)?,
+                PrintPiece::Struct(v, _, _) => write!(f, "{}", v)?,
             }
         }
         Ok(())

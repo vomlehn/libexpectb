@@ -1,0 +1,1053 @@
+//! Reading XTCE documents for libexpectb's scripts, with tcs-xtce's
+//! run-time codec, tcs-xtce-dynamic.
+//!
+//! libexpectb doesn't read XTCE itself: it takes an Xtce, which this
+//! crate makes. A program reads a document once, as an [`XtceDoc`], and
+//! gives each script it compiles a [`Codec`] of its own, which the script
+//! is compiled with, borrowed, and run with, owned:
+//!
+//! ```ignore
+//! let doc = XtceDoc::read(&std::fs::read("mission.xtce")?)?;
+//! let codec = doc.codec();
+//! let compiled = compile_with_xtce(script, &options, &functions, &vars,
+//!                                  Some(&codec))?;
+//! let mut expectb = Expectb::new(io, compiled.cmds, &run_options)?;
+//! expectb.set_xtce(Box::new(codec));
+//! ```
+//!
+//! The C, C++ and Python bindings read XTCE with it too.
+
+use libexpectb::expr::{Num, NumKind, NumType, Order, Prim, Raw};
+use libexpectb::xtce::{Xtce, XtceId, XtceType, XtceValue};
+use std::cell::RefCell;
+use std::rc::Rc;
+use tcs_xtce::buffer::Buffer;
+use tcs_xtce_dynamic::{
+    Datum, Mission, NodeId, Scratch, SlotId, SpaceSystemId, Store,
+};
+use tcs_xtce_model::model::{self, Encoding};
+
+/// An XTCE document, read and resolved: the mission it describes, which
+/// any number of scripts can be compiled with, each with a Codec of its
+/// own.
+#[derive(Clone)]
+pub struct XtceDoc {
+    /// The mission
+    mission: Rc<Mission>,
+}
+
+impl XtceDoc {
+    /// Read an XTCE document.
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - The document's text
+    ///
+    /// # Returns
+    ///
+    /// The document.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if the document can't be read or resolved.
+    pub fn read(text: &[u8]) -> Result<XtceDoc, String> {
+        let mission =
+            Mission::read_from([text]).map_err(|e| format!("{:?}", e))?;
+        Ok(XtceDoc {
+            mission: Rc::new(mission),
+        })
+    }
+
+    /// Make the XTCE one script is compiled and run with: the document,
+    /// and the current value of each of its parameters, none yet.
+    ///
+    /// # Returns
+    ///
+    /// The codec.
+    pub fn codec(&self) -> Codec {
+        let mission = Rc::clone(&self.mission);
+        let store = mission.store();
+        let decoded = mission.store();
+        let scratch = mission.scratch();
+        Codec {
+            mission,
+            store,
+            scratch,
+            decoded,
+            out: Buffer::with_capacity(0),
+            handles: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+/// A mission's XTCE, as tcs-xtce-dynamic reads it, with the current value
+/// of each of its parameters: what one script's `${...}` names come from.
+/// It implements libexpectb's Xtce, so a script is compiled with it,
+/// borrowed, then run with it, given to Expectb::set_xtce().
+pub struct Codec {
+    /// The mission
+    mission: Rc<Mission>,
+    /// Each parameter's current value
+    store: Store,
+    /// Where unpacking puts the values it decodes, until they are
+    /// committed to the store
+    scratch: Scratch,
+    /// The values of the latest container decoded to read a field of a
+    /// script's value, kept apart from the current values
+    decoded: Store,
+    /// Where pack() packs a container
+    out: Buffer,
+    /// The parameters and containers looked up, by the handle given for
+    /// each: the handle is the index
+    handles: RefCell<Vec<Handle>>,
+}
+
+/// What a handle libexpectb holds stands for.
+#[derive(Clone, Debug)]
+enum Handle {
+    /// A parameter's slot, and the type of its value
+    Parameter(SlotId, XtceType),
+    /// A container
+    Container(NodeId),
+    /// A SpaceSystem
+    SpaceSystem(SpaceSystemId),
+    /// An aggregate, used whole: each member's name and type
+    Aggregate(Vec<(String, XtceType)>),
+    /// An array, used whole, by its elements
+    Array,
+}
+
+impl Codec {
+    /// Give the value a container, or one it restricts, fixes a field to,
+    /// as its restriction criteria do.
+    ///
+    /// # Arguments
+    ///
+    /// * `node` - The container
+    /// * `slot` - The field's slot
+    /// * `ty`   - The type a script holds the field as
+    ///
+    /// # Returns
+    ///
+    /// The value, or None if the field isn't fixed.
+    fn fixed(
+        &self,
+        node: NodeId,
+        slot: SlotId,
+        ty: XtceType,
+    ) -> Option<XtceValue<'static>> {
+        use num_traits::ToPrimitive;
+        let field = self.mission.path_of_slot(slot).rsplit('/').next()?;
+        let key = self.mission.path_of_node(node);
+        let mut node = self
+            .mission
+            .model()
+            .nodes
+            .iter()
+            .find(|n| n.get().key == key)?
+            .clone();
+        loop {
+            for (local, value) in &node.get().fixed.0 {
+                if local.get().name == field {
+                    let XtceType::Num(t) = ty else {
+                        return None;
+                    };
+                    let n = match value {
+                        model::Lit::Int(i) => Num::int(i.to_i128()?),
+                        model::Lit::Bool(b) => Num::bool(*b),
+                        model::Lit::Float(x) => Num::float(*x),
+                        _ => return None,
+                    };
+                    return n.fit(t).ok().map(XtceValue::Num);
+                }
+            }
+            let base = node.get().base.clone()?;
+            node = base;
+        }
+    }
+
+    /// Give a handle for something looked up.
+    ///
+    /// # Arguments
+    ///
+    /// * `handle` - What it stands for
+    ///
+    /// # Returns
+    ///
+    /// The handle.
+    fn handle(&self, handle: Handle) -> XtceId {
+        let mut handles = self.handles.borrow_mut();
+        handles.push(handle);
+        XtceId(handles.len() - 1)
+    }
+
+    /// Give the slot and type a handle stands for.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The handle
+    ///
+    /// # Returns
+    ///
+    /// The slot and type, or None if it isn't a parameter's.
+    fn parameter_of(&self, id: XtceId) -> Option<(SlotId, XtceType)> {
+        match self.handles.borrow().get(id.0)? {
+            Handle::Parameter(slot, ty) => Some((*slot, *ty)),
+            _ => None,
+        }
+    }
+
+    /// Give the SpaceSystem a relative path is taken from.
+    ///
+    /// # Arguments
+    ///
+    /// * `base` - Its handle, or None for the top
+    ///
+    /// # Returns
+    ///
+    /// The SpaceSystem.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if the handle isn't a SpaceSystem's.
+    fn base_of(&self, base: Option<XtceId>) -> Result<SpaceSystemId, String> {
+        match base {
+            None => Ok(self.mission.top()),
+            Some(id) => match self.handles.borrow().get(id.0) {
+                Some(Handle::SpaceSystem(space)) => Ok(*space),
+                _ => Err("not a SpaceSystem".to_string()),
+            },
+        }
+    }
+
+    /// Give the container a handle stands for.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The handle
+    ///
+    /// # Returns
+    ///
+    /// The container.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if it isn't a container's.
+    fn container_of(&self, id: XtceId) -> Result<NodeId, String> {
+        match self.handles.borrow().get(id.0) {
+            Some(Handle::Container(node)) => Ok(*node),
+            _ => Err("not a container".to_string()),
+        }
+    }
+
+    /// Give a handle for a parameter's slot, with the type of its value as
+    /// a script holds it.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - The slot
+    ///
+    /// # Returns
+    ///
+    /// The handle and type.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for a type a script can't hold.
+    fn slot_handle(&self, slot: SlotId) -> Result<(XtceId, XtceType), String> {
+        let ty = script_type(self.mission.slot_type(slot).model())?;
+        Ok((self.handle(Handle::Parameter(slot, ty)), ty))
+    }
+
+    /// Give a handle for an aggregate or array used whole, from the slots
+    /// of its scalars, whose paths, as `/T/Att.x` and `/T/Arr[0]`, give
+    /// its shape.
+    ///
+    /// # Arguments
+    ///
+    /// * `path`  - Its path, as the script names it
+    /// * `slots` - Its scalars' slots
+    ///
+    /// # Returns
+    ///
+    /// The handle and type.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for an aggregate or array a script can't use
+    /// whole, such as an array of anything but numbers.
+    fn whole(
+        &self,
+        path: &str,
+        slots: &[SlotId],
+    ) -> Result<(XtceId, XtceType), String> {
+        let first = slots.first().ok_or(format!("{} holds nothing", path))?;
+        let first = self.mission.path_of_slot(*first);
+        // Where its own path ends in its scalars' paths
+        let tail = path.rsplit('/').next().unwrap_or(path);
+        let start = first.rfind('/').map_or(0, |i| i + 1);
+        if !first[start..].starts_with(tail) {
+            return Err(format!("{}: its slots are named {}", path, first));
+        }
+        let end = start + tail.len();
+        let mut scalars = Vec::new();
+        for slot in slots {
+            let ty = script_type(self.mission.slot_type(*slot).model())?;
+            let p = self.mission.path_of_slot(*slot);
+            scalars.push((p[end..].to_string(), ty));
+        }
+        let ty = self.shape(path, &scalars)?;
+        let id = match ty {
+            XtceType::Aggregate(id) => id,
+            _ => self.handle(Handle::Array),
+        };
+        Ok((id, ty))
+    }
+
+    /// Give the type of an aggregate or array used whole, from what
+    /// follows its path in its scalars' paths.
+    ///
+    /// # Arguments
+    ///
+    /// * `path`    - Its path, for errors
+    /// * `scalars` - Each scalar's path past the aggregate's or array's,
+    ///               as `.x` or `[0]`, with its type
+    ///
+    /// # Returns
+    ///
+    /// The type.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for an array of anything but numbers.
+    fn shape(
+        &self,
+        path: &str,
+        scalars: &[(String, XtceType)],
+    ) -> Result<XtceType, String> {
+        // The first step of a path, `.name` or `[i]`, and the rest
+        let step = |p: &str| -> (String, String) {
+            let close = if p.starts_with('[') {
+                p.find(']')
+            } else {
+                None
+            };
+            let end = match close {
+                Some(i) => i + 1,
+                None => p[1..].find(['.', '[']).map_or(p.len(), |i| i + 1),
+            };
+            (p[..end].to_string(), p[end..].to_string())
+        };
+        // Group the scalars by their first step, in order
+        let mut groups: Vec<(String, Vec<(String, XtceType)>)> = Vec::new();
+        for (p, ty) in scalars {
+            let (first, rest) = step(p);
+            match groups.last_mut() {
+                Some((g, members)) if *g == first => members.push((rest, *ty)),
+                _ => groups.push((first, vec![(rest, *ty)])),
+            }
+        }
+        let part = |g: &str, members: &[(String, XtceType)]| match members {
+            [(rest, ty)] if rest.is_empty() => Ok(*ty),
+            _ => self.shape(&format!("{}{}", path, g), members),
+        };
+        if groups.iter().all(|(g, _)| g.starts_with('[')) {
+            let mut elem = None;
+            for (g, members) in &groups {
+                match part(g, members)? {
+                    XtceType::Num(t) if elem.is_none_or(|e| e == t) => {
+                        elem = Some(t)
+                    }
+                    _ => {
+                        return Err(format!(
+                            "{}: only an array of numbers of one type can \
+                             be used whole",
+                            path
+                        ))
+                    }
+                }
+            }
+            let elem = elem.ok_or(format!("{} has no elements", path))?;
+            return Ok(XtceType::Array(elem, groups.len()));
+        }
+        let mut members = Vec::new();
+        for (g, scalars) in &groups {
+            let name = g.trim_start_matches('.').to_string();
+            members.push((name, part(g, scalars)?));
+        }
+        Ok(XtceType::Aggregate(self.handle(Handle::Aggregate(members))))
+    }
+}
+
+/// Give the type a script holds a value of an XTCE type as.
+///
+/// # Arguments
+///
+/// * `vt` - The XTCE type, as tcs-xtce's model gives it
+///
+/// # Returns
+///
+/// The type.
+///
+/// # Errors
+///
+/// Returns a message for a type a script can't hold: an enumeration, a
+/// string, an aggregate, an array, or a calibrated value.
+fn script_type(vt: &model::VType) -> Result<XtceType, String> {
+    let order = |o: &model::Order, bits: i64| match (o, bits) {
+        (_, 8) => Ok(None),
+        (model::Order::Be, _) => Ok(Some(Order::Be)),
+        (model::Order::Le, _) => Ok(Some(Order::Le)),
+        _ => Err(format!("{}: its byte order has no expectb type", vt.key)),
+    };
+    let num = |prim, order| Ok(XtceType::Num(NumType { prim, order }));
+    match (vt.kind.as_str(), &vt.enc) {
+        ("int", Encoding::Int(e)) if vt.calibrator.is_none() => {
+            let prim = match (e.bits, e.signed()) {
+                (8, false) => Prim::U8,
+                (16, false) => Prim::U16,
+                (32, false) => Prim::U32,
+                (64, false) => Prim::U64,
+                (8, true) => Prim::I8,
+                (16, true) => Prim::I16,
+                (32, true) => Prim::I32,
+                (64, true) => Prim::I64,
+                (bits, _) => {
+                    return Err(format!(
+                        "{}: {} bits has no expectb type",
+                        vt.key, bits
+                    ))
+                }
+            };
+            num(prim, order(&e.order, e.bits)?)
+        }
+        ("float", Encoding::Float(e)) if vt.calibrator.is_none() => {
+            let prim = match e.bits {
+                32 => Prim::F32,
+                64 => Prim::F64,
+                bits => {
+                    return Err(format!(
+                        "{}: a {}-bit float has no expectb type",
+                        vt.key, bits
+                    ))
+                }
+            };
+            num(prim, order(&e.order, e.bits)?)
+        }
+        ("bool", Encoding::Int(e)) if e.bits == 8 => num(Prim::Bool, None),
+        // An enumeration is its value, an integer of its encoding's size
+        ("enum", Encoding::Int(e)) => {
+            let prim = match (e.bits, e.signed()) {
+                (8, false) => Prim::U8,
+                (16, false) => Prim::U16,
+                (32, false) => Prim::U32,
+                (64, false) => Prim::U64,
+                (8, true) => Prim::I8,
+                (16, true) => Prim::I16,
+                (32, true) => Prim::I32,
+                (64, true) => Prim::I64,
+                (bits, _) => {
+                    return Err(format!(
+                        "{}: {} bits has no expectb type",
+                        vt.key, bits
+                    ))
+                }
+            };
+            num(prim, order(&e.order, e.bits)?)
+        }
+        // A string is its bytes, at most as many as it may hold
+        ("string", Encoding::String(e)) => Ok(XtceType::Bytes(
+            (e.fixed_bits.unwrap_or(e.max_bits).max(0) as usize).div_ceil(8),
+        )),
+        ("binary", Encoding::Binary(e)) => {
+            Ok(XtceType::Bytes((e.bits as usize).div_ceil(8)))
+        }
+        (kind, _) => Err(format!(
+            "{}: a {} parameter isn't supported yet",
+            vt.key, kind
+        )),
+    }
+}
+
+/// Give a parameter's value in a store, as a script holds it.
+///
+/// # Arguments
+///
+/// * `store` - The store
+/// * `slot`  - The parameter's slot
+/// * `ty`    - The type a script holds it as
+///
+/// # Returns
+///
+/// The value, or None if it has none, or one of a kind a script can't
+/// hold.
+fn value_of(
+    store: &Store,
+    slot: SlotId,
+    ty: XtceType,
+) -> Option<XtceValue<'_>> {
+    let num = |n: Num| match ty {
+        XtceType::Num(t) => n.fit(t).ok().map(XtceValue::Num),
+        _ => None,
+    };
+    match store.get(slot)? {
+        Datum::Int(n) | Datum::Enum(n) => num(Num::int(n)),
+        Datum::Float(x) => num(Num::float(x)),
+        Datum::Bool(b) => Some(XtceValue::Num(Num::bool(b))),
+        Datum::Binary(b) => Some(XtceValue::Bytes(b)),
+        Datum::Str(s) => Some(XtceValue::Bytes(s.as_bytes())),
+        _ => None,
+    }
+}
+
+impl Xtce for Codec {
+    fn space_system(
+        &self,
+        base: Option<XtceId>,
+        path: &str,
+    ) -> Result<XtceId, String> {
+        let space = self
+            .mission
+            .space_system(self.base_of(base)?, path)
+            .map_err(|e| format!("{:?}", e))?;
+        Ok(self.handle(Handle::SpaceSystem(space)))
+    }
+
+    fn parameter(
+        &self,
+        base: Option<XtceId>,
+        path: &str,
+    ) -> Result<(XtceId, XtceType), String> {
+        let base = self.base_of(base)?;
+        match self.mission.parameter(base, path) {
+            Ok(slot) => self.slot_handle(slot),
+            // An aggregate or array, used whole
+            Err(e) => match self.mission.parameter_slots(base, path) {
+                Ok(slots) if !slots.is_empty() => {
+                    let slots: Vec<SlotId> =
+                        (0..slots.len()).filter_map(|i| slots.get(i)).collect();
+                    self.whole(path, &slots)
+                }
+                _ => Err(format!("{:?}", e)),
+            },
+        }
+    }
+
+    fn container(
+        &self,
+        base: Option<XtceId>,
+        path: &str,
+    ) -> Result<(XtceId, Option<usize>), String> {
+        let node = self
+            .mission
+            .container(self.base_of(base)?, path)
+            .map_err(|e| format!("{:?}", e))?;
+        let max = self.mission.max_bytes(node);
+        Ok((self.handle(Handle::Container(node)), max))
+    }
+
+    fn entry(
+        &self,
+        container: XtceId,
+        name: &str,
+    ) -> Result<(XtceId, XtceType), String> {
+        let node = self.container_of(container)?;
+        match self.mission.entry(node, name) {
+            Ok(slot) => self.slot_handle(slot),
+            // An aggregate or array, used whole
+            Err(e) => match self.mission.entry_slots(node, name) {
+                Ok(slots) if !slots.is_empty() => {
+                    let slots: Vec<SlotId> =
+                        (0..slots.len()).filter_map(|i| slots.get(i)).collect();
+                    self.whole(name, &slots)
+                }
+                _ => Err(format!("{:?}", e)),
+            },
+        }
+    }
+
+    fn get(&self, parameter: XtceId) -> Option<XtceValue<'_>> {
+        let (slot, ty) = self.parameter_of(parameter)?;
+        value_of(&self.store, slot, ty)
+    }
+
+    fn set(
+        &mut self,
+        parameter: XtceId,
+        value: XtceValue<'_>,
+    ) -> Result<(), String> {
+        let (slot, _) = self
+            .parameter_of(parameter)
+            .ok_or("not a parameter".to_string())?;
+        // An enumeration is set by its value, and a string from text
+        let kind = self.mission.slot_type(slot).kind().to_string();
+        let datum = match value {
+            XtceValue::Num(n) => match (n.kind, n.raw) {
+                (NumKind::Typed(t), Raw::Bool(b)) if t.prim == Prim::Bool => {
+                    Datum::Bool(b)
+                }
+                (_, Raw::Int(i)) if kind == "enum" => Datum::Enum(i),
+                (_, Raw::Int(i)) => Datum::Int(i),
+                (_, Raw::Float(x)) => Datum::Float(x),
+                (_, Raw::Bool(b)) => Datum::Bool(b),
+            },
+            XtceValue::Bytes(b) if kind == "string" => Datum::Str(
+                std::str::from_utf8(b)
+                    .map_err(|_| "a string is UTF-8 text".to_string())?,
+            ),
+            XtceValue::Bytes(b) => Datum::Binary(b),
+        };
+        self.store.set(slot, datum).map_err(|e| format!("{:?}", e))
+    }
+
+    fn pack(
+        &mut self,
+        container: XtceId,
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        let node = self.container_of(container)?;
+        let packed = self
+            .mission
+            .pack(node, &self.store, &mut self.out)
+            .map_err(|e| format!("{:?}", e))?;
+        out.clear();
+        out.extend_from_slice(packed);
+        Ok(())
+    }
+
+    /// The bytes the XTCE fixes are found by packing the container more
+    /// than once, with different values of every field it leaves free:
+    /// integers and binary fields all zeros and then all ones, strings
+    /// empty, then filled with two characters whose bits between them
+    /// differ from 0 in every place, and enumerations each of their
+    /// values. The bits that are the same in every packing are fixed.
+    fn pattern(&self, container: XtceId) -> Result<Vec<(u8, u8)>, String> {
+        let node = self.container_of(container)?;
+        let key = self.mission.path_of_node(node);
+        let model = self
+            .mission
+            .model()
+            .nodes
+            .iter()
+            .find(|n| n.get().key == key)
+            .ok_or_else(|| format!("{} isn't in the model", key))?;
+        // Every scalar the container leaves free, with its type
+        let mut slots = Vec::new();
+        for (_, local) in &model.get().fields {
+            let name = &local.get().name;
+            let found = self
+                .mission
+                .entry_slots(node, name)
+                .map_err(|e| format!("{:?}", e))?;
+            slots.extend(found.iter());
+        }
+        let labels: Vec<Vec<i64>> = slots
+            .iter()
+            .map(|s| {
+                let t = self.mission.slot_type(*s);
+                t.labels().iter().map(|(_, v)| *v).collect()
+            })
+            .collect();
+        let variants = labels.iter().map(Vec::len).max().unwrap_or(0).max(3);
+        let mut packed: Vec<Vec<u8>> = Vec::new();
+        for k in 0..variants {
+            let mut store = self.mission.store();
+            for (slot, labels) in slots.iter().zip(&labels) {
+                let vt = self.mission.slot_type(*slot);
+                let text;
+                let bytes;
+                let datum = match (vt.kind(), &vt.model().enc) {
+                    ("enum", _) => {
+                        Datum::Enum(labels[k % labels.len()] as i128)
+                    }
+                    ("bool", _) => Datum::Bool(k % 2 == 1),
+                    ("int", Encoding::Int(e)) => {
+                        Datum::Int(match (k % 2 == 1, e.signed()) {
+                            (false, _) => 0,
+                            (true, true) => -1,
+                            (true, false) => (1i128 << e.bits) - 1,
+                        })
+                    }
+                    ("binary", Encoding::Binary(e)) => {
+                        let fill = if k % 2 == 1 { 0xff } else { 0 };
+                        bytes = vec![fill; (e.bits as usize).div_ceil(8)];
+                        Datum::Binary(&bytes)
+                    }
+                    ("string", Encoding::String(e)) => {
+                        let n = (e.fixed_bits.unwrap_or(e.max_bits).max(0)
+                            as usize)
+                            / 8;
+                        text = match k % 3 {
+                            0 => String::new(),
+                            1 => "\x7f".repeat(n),
+                            _ => "\u{ff}".repeat(n / 2),
+                        };
+                        Datum::Str(&text)
+                    }
+                    (kind, _) => {
+                        return Err(format!(
+                            "a {} field isn't supported in a pattern",
+                            kind
+                        ))
+                    }
+                };
+                store.set(*slot, datum).map_err(|e| format!("{:?}", e))?;
+            }
+            let mut out = Buffer::with_capacity(
+                self.mission.max_bytes(node).unwrap_or(0),
+            );
+            let bytes = self
+                .mission
+                .pack(node, &store, &mut out)
+                .map_err(|e| format!("{:?}", e))?;
+            packed.push(bytes.to_vec());
+        }
+        let first = &packed[0];
+        if packed.iter().any(|p| p.len() != first.len()) {
+            return Err("its size isn't fixed".to_string());
+        }
+        Ok((0..first.len())
+            .map(|i| {
+                let differ =
+                    packed.iter().fold(0u8, |d, p| d | (p[i] ^ first[i]));
+                (first[i], !differ)
+            })
+            .collect())
+    }
+
+    /// The entries are those of the container's base, its base's base and
+    /// so on, the furthest first, then its own.
+    fn members(
+        &self,
+        aggregate: XtceId,
+    ) -> Result<Vec<(String, XtceType)>, String> {
+        match self.handles.borrow().get(aggregate.0) {
+            Some(Handle::Aggregate(members)) => Ok(members.clone()),
+            _ => Err("not an aggregate".to_string()),
+        }
+    }
+
+    fn entries(
+        &self,
+        container: XtceId,
+    ) -> Result<(String, Vec<String>), String> {
+        let node = self.container_of(container)?;
+        let key = self.mission.path_of_node(node);
+        let model = self
+            .mission
+            .model()
+            .nodes
+            .iter()
+            .find(|n| n.get().key == key)
+            .ok_or_else(|| format!("{} isn't in the model", key))?
+            .clone();
+        let mut chain = vec![model];
+        while let Some(base) = chain.last().and_then(|n| n.get().base.clone()) {
+            chain.push(base);
+        }
+        let mut names = Vec::new();
+        for n in chain.iter().rev() {
+            for item in &n.get().items {
+                if let model::Item::Value(v) = item {
+                    names.push(v.local.get().name.clone());
+                }
+            }
+        }
+        let name = key.rsplit('/').next().unwrap_or(key).to_string();
+        Ok((name, names))
+    }
+
+    fn check(&mut self, container: XtceId, bytes: &[u8]) -> Result<(), String> {
+        let node = self.container_of(container)?;
+        self.mission
+            .unpack(node, bytes, &mut self.scratch)
+            .map(|_| ())
+            .map_err(|e| format!("{:?}", e))
+    }
+
+    fn field(
+        &mut self,
+        container: XtceId,
+        bytes: &[u8],
+        entry: XtceId,
+    ) -> Result<XtceValue<'_>, String> {
+        let node = self.container_of(container)?;
+        let (slot, ty) =
+            self.parameter_of(entry).ok_or("not a field".to_string())?;
+        self.mission
+            .unpack(node, bytes, &mut self.scratch)
+            .map_err(|e| format!("{:?}", e))?;
+        // Only this entry is read, so only it is cleared of the last
+        // container's value
+        self.decoded.clear(slot);
+        self.decoded
+            .commit(&self.scratch)
+            .map_err(|e| format!("{:?}", e))?;
+        // A field the container fixes, such as one its restriction
+        // criteria give, isn't decoded: its value is the fixed one
+        value_of(&self.decoded, slot, ty)
+            .or_else(|| self.fixed(node, slot, ty))
+            .ok_or("it has no value".to_string())
+    }
+
+    fn unpack(
+        &mut self,
+        container: XtceId,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let node = self.container_of(container)?;
+        self.mission
+            .unpack(node, bytes, &mut self.scratch)
+            .map_err(|e| format!("{:?}", e))?;
+        self.store
+            .commit(&self.scratch)
+            .map_err(|e| format!("{:?}", e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use libexpectb::functions::Functions;
+    use libexpectb::parse::{compile_with_xtce, CompileOptions};
+    use libexpectb::{Expectb, RunOptions};
+    use std::path::PathBuf;
+
+    /// Give the directory expectb's examples are in.
+    fn examples() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples")
+    }
+
+    #[test]
+    fn test_codec_types() {
+        let xtce = std::fs::read(examples().join("ping/icmp.xtce")).unwrap();
+        let codec = XtceDoc::read(&xtce).unwrap().codec();
+        let word = |w| XtceType::Num(NumType::parse(w).unwrap());
+        assert_eq!(codec.parameter(None, "/ICMP/Type").unwrap().1, word("u8"));
+        assert_eq!(
+            codec.parameter(None, "/ICMP/SequenceNumber").unwrap().1,
+            word("u16be")
+        );
+        assert_eq!(
+            codec.parameter(None, "/ICMP/Data").unwrap().1,
+            XtceType::Bytes(16)
+        );
+        let (request, max) =
+            codec.container(None, "/ICMP/V4/EchoRequest").unwrap();
+        assert_eq!(max, Some(24));
+        assert!(codec.entry(request, "Checksum").is_ok());
+        assert!(codec.parameter(None, "/ICMP/Nothing").is_err());
+        // Type and Code, the first two bytes, are what the criteria fix
+        for (path, ty) in
+            [("/ICMP/V4/EchoReply", 0), ("/ICMP/V6/EchoReply", 129)]
+        {
+            let (reply, _) = codec.container(None, path).unwrap();
+            let bytes = codec.pattern(reply).unwrap();
+            assert_eq!(bytes.len(), 24);
+            assert_eq!(bytes[..2], [(ty, 0xff), (0, 0xff)]);
+            assert!(
+                bytes[2..].iter().all(|(_, mask)| *mask == 0),
+                "{:?}",
+                bytes
+            );
+        }
+    }
+
+    /// Run a script with an XTCE document on bytes read from a file.
+    ///
+    /// # Arguments
+    ///
+    /// * `xtce`   - The document's file, beside this crate's sources or
+    ///              in the examples
+    /// * `script` - The script
+    /// * `input`  - What it reads
+    ///
+    /// # Returns
+    ///
+    /// What it sent, and what it printed, logged to a file.
+    fn run_logged(
+        xtce: &PathBuf,
+        script: &str,
+        input: &[u8],
+    ) -> (Vec<u8>, String) {
+        let codec = XtceDoc::read(&std::fs::read(xtce).unwrap())
+            .unwrap()
+            .codec();
+        let dir = std::env::temp_dir().join(format!(
+            "libexpectb-xtce-{}-{}",
+            std::process::id(),
+            script.len()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (i, o, l) = (dir.join("in"), dir.join("out"), dir.join("log"));
+        std::fs::write(&i, input).unwrap();
+        let script = format!(
+            "config log_user = false; config log_file = \"{}\"; {}",
+            l.display(),
+            script
+        );
+        let compiled = compile_with_xtce(
+            &script,
+            &CompileOptions::default(),
+            &Functions::builtin(),
+            &[],
+            Some(&codec),
+        )
+        .unwrap_or_else(|e| panic!("{}", e));
+        let io = libexpectb::io::open(
+            "file",
+            &[i.to_str().unwrap(), o.to_str().unwrap()],
+        )
+        .unwrap();
+        let mut expectb =
+            Expectb::new(io, compiled.cmds, &RunOptions::default()).unwrap();
+        expectb.set_xtce(Box::new(codec));
+        let ending = expectb.execute();
+        drop(expectb);
+        assert!(ending.is_ok(), "{:?}", ending);
+        let sent = std::fs::read(&o).unwrap();
+        let logged =
+            String::from_utf8_lossy(&std::fs::read(&l).unwrap_or_default())
+                .into_owned();
+        std::fs::remove_dir_all(&dir).unwrap();
+        (sent, logged)
+    }
+
+    #[test]
+    fn test_printing_containers() {
+        // A value of a container's type is printed with its fields, and
+        // one that isn't the container as it is
+        let (_, logged) = run_logged(
+            &examples().join("ping/icmp.xtce"),
+            "$r: /ICMP/V4/EchoReply = expect within 1; println $r; \
+             $t: /ICMP/V4/EchoReply = expect within 1; println $t;",
+            &[
+                0, 0, 0xab, 0xcd, 0x12, 0x34, 0, 7, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+                10, 11, 12, 13, 14, 15, 16,
+            ],
+        );
+        assert!(
+            logged.contains(
+                "EchoReply { Type: 0, Code: 0, Checksum: 43981, \
+                 Identifier: 4660, SequenceNumber: 7, Data: hex [01 02 03 04 \
+                 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10] }\n"
+            ),
+            "{}",
+            logged
+        );
+        assert!(logged.contains("eof hex []\n"), "{}", logged);
+    }
+
+    #[test]
+    fn test_whole_values() {
+        // Arrays and aggregates set, read, built and printed whole
+        let types =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("types.xtce");
+        let (sent, logged) = run_logged(
+            &types,
+            "${/T/Mode} = 2; ${/T/Name} = \"abcd\"; \
+             ${/T/Att} = { x = 1; y = 2; }; ${/T/Arr} = [3, 4, 5]; \
+             $a = ${/T/Arr}; send $a[2] as u8; println ${/T/Att}; \
+             println ${/T/Arr}; $r = pack ${/T/Rec}; send $r; \
+             $v: /T/Rec = { Mode = 1; Name = \"wxyz\"; \
+                 Att = { x = 7; y = 8; }; Arr = $a; }; \
+             send $v; send $v.Arr[1] as u8; println $v;",
+            b"",
+        );
+        assert_eq!(
+            sent,
+            b"\x05\x02abcd\x00\x01\x00\x02\x00\x03\x00\x04\x00\x05\
+              \x01wxyz\x00\x07\x00\x08\x00\x03\x00\x04\x00\x05\x04"
+        );
+        assert!(logged.contains("{ x: 1, y: 2 }\n"), "{}", logged);
+        assert!(logged.contains("[3, 4, 5]\n"), "{}", logged);
+        assert!(
+            logged.contains(
+                "Rec { Mode: 1, Name: hex [77 78 79 7a], \
+                 Att: { x: 7, y: 8 }, Arr: [3, 4, 5] }\n"
+            ),
+            "{}",
+            logged
+        );
+    }
+
+    #[test]
+    fn test_whole_value_errors() {
+        // An aggregate isn't a value, and an array is set from an array
+        // of as many
+        let types =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("types.xtce");
+        let codec = XtceDoc::read(&std::fs::read(&types).unwrap())
+            .unwrap()
+            .codec();
+        for (script, message) in [
+            ("$a = ${/T/Att};", "isn't a value"),
+            ("${/T/Att} = 1;", "set by its members"),
+            ("${/T/Arr} = [1, 2];", "[u16be; 3]"),
+        ] {
+            let e = compile_with_xtce(
+                script,
+                &CompileOptions::default(),
+                &Functions::builtin(),
+                &[],
+                Some(&codec),
+            )
+            .err()
+            .unwrap_or_else(|| panic!("{} compiles", script))
+            .to_string();
+            assert!(e.contains(message), "{}: {}", script, e);
+        }
+    }
+
+    #[test]
+    fn test_other_kinds() {
+        // Enumerations, strings, and the members and elements of
+        // aggregates and arrays, set, packed, matched and read back
+        let xtce = std::fs::read(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("types.xtce"),
+        )
+        .unwrap();
+        let codec = XtceDoc::read(&xtce).unwrap().codec();
+        let script = "${/T/Mode} = 2; ${/T/Name} = \"abcd\"; \
+            ${/T/Att.x} = 1; ${/T/Att.y} = 2; \
+            ${/T/Arr[0]} = 3; ${/T/Arr[1]} = 4; ${/T/Arr[2]} = 5; \
+            $r = pack ${/T/Rec}; send $r; \
+            space_system ${/T} { \
+                $v: Rec = expect; \
+                send $v.Mode $v.Name $v.Att.y $v.Arr[2]; \
+                if ${Mode} == 2 { send \"e\"; } \
+            }";
+        let compiled = compile_with_xtce(
+            script,
+            &CompileOptions::default(),
+            &Functions::builtin(),
+            &[],
+            Some(&codec),
+        )
+        .unwrap_or_else(|e| panic!("{}", e));
+        let dir = std::env::temp_dir()
+            .join(format!("expectb-ping-xtce-kinds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (input, output) = (dir.join("in"), dir.join("out"));
+        std::fs::write(
+            &input,
+            b"\x01wxyz\x00\x07\x00\x08\x00\x09\x00\x0a\x00\x0b",
+        )
+        .unwrap();
+        let (i, o) = (input.to_str().unwrap(), output.to_str().unwrap());
+        let io = libexpectb::io::open("file", &[i, o]).unwrap();
+        let mut expectb =
+            Expectb::new(io, compiled.cmds, &RunOptions::default()).unwrap();
+        expectb.set_xtce(Box::new(codec));
+        let ending = expectb.execute();
+        drop(expectb);
+        let sent = std::fs::read(&output).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(ending.is_ok(), "{:?}", ending);
+        assert_eq!(
+            sent,
+            b"\x02abcd\x00\x01\x00\x02\x00\x03\x00\x04\x00\x05\
+              \x01wxyz\x00\x08\x00\x0be"
+        );
+    }
+}

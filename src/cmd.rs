@@ -4512,6 +4512,22 @@ fn set_xtce(
             expectb.put_scratch(scratch);
             result
         }
+        // An array is set element by element, from an array of as many
+        XtceType::Array(t, n) => {
+            let mut xtce = expectb.take_xtce(target.line)?;
+            let result = value.each_element(expectb, n, |i, num| {
+                let num = num.fit(t)?;
+                xtce.set(target.elements[i], XtceValue::Num(num))
+            });
+            expectb.put_xtce(xtce);
+            result.map_err(|e| match e {
+                ExpectbExecutorError::AtLine(_, m) => failed(m),
+                e => e,
+            })
+        }
+        XtceType::Aggregate(_) => unreachable!(
+            "internal error: an aggregate is set by its members"
+        ),
     }
 }
 
@@ -4536,20 +4552,44 @@ fn resolve_xtce_value(
             }
             return;
         }
+        Some(XtceType::Aggregate(_)) => {
+            r.error(
+                value.line,
+                &format!(
+                    "{} is an aggregate, which is set by its members, as \
+                     {} = {{ x = ...; y = ...; }};",
+                    target, target
+                ),
+            );
+            value.resolve(r);
+            return;
+        }
         _ => value.resolve(r),
     };
-    if let Some(XtceType::Num(t)) = target.ty {
-        check_typed(r, info.ty, Type::Num(t), value.line);
+    match target.ty {
+        Some(XtceType::Num(t)) => {
+            check_typed(r, info.ty, Type::Num(t), value.line)
+        }
+        Some(XtceType::Array(t, n)) => match info.ty {
+            Ty::Array(_, m) if m != n => r.error(
+                value.line,
+                &format!(
+                    "{} is a [{}; {}], so can't be given an array of {}",
+                    target, t, n, m
+                ),
+            ),
+            _ => check_typed(r, info.ty, Type::Array(t, n), value.line),
+        },
+        _ => {}
     }
 }
 
 /// `${/SC/Tlm/Temp} = value;`: set an XTCE parameter's current value.
 #[derive(Clone, Debug)]
 pub struct XtceSet {
-    /// The parameter
-    target: XtceRef,
-    /// Its value
-    value: ValueExpr,
+    /// Each parameter set, with its value: one, or the members of an
+    /// aggregate set whole, as `${/A} = { x = 1; y = 2; };`
+    sets: Vec<(XtceRef, ValueExpr)>,
 }
 
 impl XtceSet {
@@ -4564,13 +4604,46 @@ impl XtceSet {
     ///
     /// The command.
     pub fn new(target: XtceRef, value: ValueExpr) -> XtceSet {
-        XtceSet { target, value }
+        XtceSet {
+            sets: vec![(target, value)],
+        }
+    }
+
+    /// Make a setting of an XTCE aggregate's members.
+    ///
+    /// # Arguments
+    ///
+    /// * `target`  - The aggregate
+    /// * `members` - Each member, by its name in the aggregate, and its
+    ///               value
+    ///
+    /// # Returns
+    ///
+    /// The command.
+    pub fn members(
+        target: XtceRef,
+        members: Vec<(XtceRef, ValueExpr)>,
+    ) -> XtceSet {
+        let sets = members
+            .into_iter()
+            .map(|(m, v)| {
+                let path = format!("{}.{}", target.path, m.path);
+                (XtceRef::new(&path, m.line), v)
+            })
+            .collect();
+        XtceSet { sets }
     }
 }
 
 impl fmt::Display for XtceSet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} = {};", self.target, self.value)
+        for (i, (target, value)) in self.sets.iter().enumerate() {
+            if i > 0 {
+                write!(f, " ")?;
+            }
+            write!(f, "{} = {};", target, value)?;
+        }
+        Ok(())
     }
 }
 
@@ -4584,15 +4657,19 @@ impl Cmd for XtceSet {
         &self,
         expectb: &mut Expectb,
     ) -> Result<bool, ExpectbExecutorError> {
-        set_xtce(expectb, &self.target, &self.value)?;
+        for (target, value) in &self.sets {
+            set_xtce(expectb, target, value)?;
+        }
         Ok(false)
     }
 
     fn resolve(&mut self, r: &mut Resolver) {
-        if r.xtce_parameter(&mut self.target).is_some() {
-            resolve_xtce_value(r, &self.target, &mut self.value);
-        } else {
-            self.value.resolve(r);
+        for (target, value) in &mut self.sets {
+            if r.xtce_parameter(target).is_some() {
+                resolve_xtce_value(r, target, value);
+            } else {
+                value.resolve(r);
+            }
         }
     }
 }

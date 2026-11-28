@@ -884,6 +884,16 @@ impl Expectb {
         self.xtce = Some(xtce);
     }
 
+    /// Take back the XTCE given with set_xtce(), once the script has run,
+    /// to run the script again with it: its current values are kept.
+    ///
+    /// # Returns
+    ///
+    /// The XTCE, or None if none was given.
+    pub fn release_xtce(&mut self) -> Option<Box<dyn xtce::Xtce>> {
+        self.xtce.take()
+    }
+
     /// Give an XTCE parameter's current value.
     ///
     /// # Arguments
@@ -2568,6 +2578,20 @@ mod tests {
         ) -> Result<Vec<(u8, u8)>, String> {
             // Nothing in a Msg is fixed but its size
             Ok(vec![(0, 0); 4])
+        }
+
+        fn members(
+            &self,
+            _aggregate: crate::xtce::XtceId,
+        ) -> Result<Vec<(String, crate::xtce::XtceType)>, String> {
+            Err("not an aggregate".to_string())
+        }
+
+        fn entries(
+            &self,
+            _container: crate::xtce::XtceId,
+        ) -> Result<(String, Vec<String>), String> {
+            Ok(("Msg".to_string(), vec!["Seq".to_string(), "Data".to_string()]))
         }
 
         fn check(

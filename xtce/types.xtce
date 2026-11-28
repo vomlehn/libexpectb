@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A record of each kind of XTCE parameter test/ping-xtce's codec gives
+     expectb scripts beyond plain integers, for its tests:
+
+     Mode     8 bits    an enumeration: OFF 0, LOW 1 or HIGH 2
+     Name    32 bits    a string of four bytes
+     Att     32 bits    an aggregate of two 16-bit integers, x and y
+     Arr     48 bits    an array of three 16-bit integers -->
+<SpaceSystem xmlns="http://www.omg.org/spec/XTCE/20250214" name="T">
+  <TelemetryMetaData>
+    <ParameterTypeSet>
+      <EnumeratedParameterType name="ModeType">
+        <IntegerDataEncoding sizeInBits="8"/>
+        <EnumerationList>
+          <Enumeration value="0" label="OFF"/>
+          <Enumeration value="1" label="LOW"/>
+          <Enumeration value="2" label="HIGH"/>
+        </EnumerationList>
+      </EnumeratedParameterType>
+      <StringParameterType name="NameType">
+        <StringDataEncoding>
+          <SizeInBits>
+            <Fixed>
+              <FixedValue>32</FixedValue>
+            </Fixed>
+          </SizeInBits>
+        </StringDataEncoding>
+      </StringParameterType>
+      <IntegerParameterType name="WordType" signed="false">
+        <IntegerDataEncoding sizeInBits="16"/>
+      </IntegerParameterType>
+      <AggregateParameterType name="AttType">
+        <MemberList>
+          <Member name="x" typeRef="WordType"/>
+          <Member name="y" typeRef="WordType"/>
+        </MemberList>
+      </AggregateParameterType>
+      <ArrayParameterType name="ArrType" arrayTypeRef="WordType">
+        <DimensionList>
+          <Dimension>
+            <StartingIndex>
+              <FixedValue>0</FixedValue>
+            </StartingIndex>
+            <EndingIndex>
+              <FixedValue>2</FixedValue>
+            </EndingIndex>
+          </Dimension>
+        </DimensionList>
+      </ArrayParameterType>
+    </ParameterTypeSet>
+    <ParameterSet>
+      <Parameter name="Mode" parameterTypeRef="ModeType"/>
+      <Parameter name="Name" parameterTypeRef="NameType"/>
+      <Parameter name="Att" parameterTypeRef="AttType"/>
+      <Parameter name="Arr" parameterTypeRef="ArrType"/>
+    </ParameterSet>
+    <ContainerSet>
+      <SequenceContainer name="Rec">
+        <EntryList>
+          <ParameterRefEntry parameterRef="Mode"/>
+          <ParameterRefEntry parameterRef="Name"/>
+          <ParameterRefEntry parameterRef="Att"/>
+          <ParameterRefEntry parameterRef="Arr"/>
+        </EntryList>
+      </SequenceContainer>
+    </ContainerSet>
+  </TelemetryMetaData>
+</SpaceSystem>

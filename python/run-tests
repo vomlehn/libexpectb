@@ -8,7 +8,7 @@ set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 TARGET=$HERE/../../target/debug
 
-cargo build -q -p libexpectb-python
+cargo build -q --manifest-path "$HERE/Cargo.toml" --target-dir "$HERE/../../target"
 
 PKG=$(mktemp -d "${TMPDIR:-/tmp}/libexpectb-python-pkg-XXXXXX")
 trap 'rm -rf "$PKG"' EXIT

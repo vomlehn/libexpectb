@@ -324,6 +324,9 @@ struct Binding {
 pub struct Resolver<'f> {
     /// The XTCE the script's `${...}` names are looked up in, if any
     xtce: Option<&'f dyn crate::xtce::Xtce>,
+    /// Whether the piece about to be resolved is a value print shows
+    /// whole, which may be an XTCE aggregate: resolving a piece clears it
+    pub print_whole: bool,
     /// The SpaceSystems of the `space_system` blocks the resolver is in,
     /// innermost last, which relative XTCE paths are taken from
     spaces: Vec<crate::xtce::XtceId>,
@@ -394,6 +397,7 @@ impl<'f> Resolver<'f> {
     pub fn new(functions: &'f Functions, overrides: Overrides) -> Resolver<'f> {
         Resolver {
             xtce: None,
+            print_whole: false,
             spaces: Vec::new(),
             floor: Vec::new(),
             frames: vec![Vec::new()],
@@ -539,10 +543,12 @@ impl<'f> Resolver<'f> {
         x: &mut crate::xtce::XtceRef,
     ) -> Option<crate::xtce::XtceType> {
         let xtce = self.xtce_for(x)?;
-        match xtce.parameter(self.spaces.last().copied(), &x.path) {
+        let base = self.spaces.last().copied();
+        match xtce.parameter(base, &x.path) {
             Ok((id, ty)) => {
                 x.id = id;
                 x.ty = Some(ty);
+                self.xtce_elements(x, |path| xtce.parameter(base, path))?;
                 Some(ty)
             }
             Err(message) => {
@@ -574,6 +580,83 @@ impl<'f> Resolver<'f> {
             }
             Err(message) => {
                 self.error(x.line, &format!("{}: {}", x, message));
+                None
+            }
+        }
+    }
+
+    /// Give an XTCE container's name and its entries' names, for printing
+    /// a value of its type.
+    ///
+    /// # Arguments
+    ///
+    /// * `container` - The container
+    ///
+    /// # Returns
+    ///
+    /// Its name and its entries' names, or None if they can't be had.
+    pub fn xtce_entries(
+        &mut self,
+        container: crate::xtce::XtceId,
+    ) -> Option<(String, Vec<String>)> {
+        self.xtce?.entries(container).ok()
+    }
+
+    /// Look up the elements of an XTCE name that is an array, as
+    /// `Arr[0]`, `Arr[1]` and so on, for using it whole.
+    ///
+    /// # Arguments
+    ///
+    /// * `x`      - The name, resolved, whose elements are set
+    /// * `lookup` - Looks a path up as the name was
+    ///
+    /// # Returns
+    ///
+    /// Some(()), or None, with the error reported, if an element can't be
+    /// looked up.
+    fn xtce_elements(
+        &mut self,
+        x: &mut crate::xtce::XtceRef,
+        lookup: impl Fn(
+            &str,
+        )
+            -> Result<(crate::xtce::XtceId, crate::xtce::XtceType), String>,
+    ) -> Option<()> {
+        x.elements.clear();
+        let Some(crate::xtce::XtceType::Array(_, n)) = x.ty else {
+            return Some(());
+        };
+        for i in 0..n {
+            match lookup(&format!("{}[{}]", x.path, i)) {
+                Ok((id, _)) => x.elements.push(id),
+                Err(message) => {
+                    self.error(x.line, &format!("{}[{}]: {}", x, i, message));
+                    return None;
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// Give an XTCE aggregate's members.
+    ///
+    /// # Arguments
+    ///
+    /// * `aggregate` - The aggregate's handle
+    /// * `line`      - The line, for the error
+    ///
+    /// # Returns
+    ///
+    /// Each member's name and type, or None, with the error reported.
+    pub fn xtce_members(
+        &mut self,
+        aggregate: crate::xtce::XtceId,
+        line: usize,
+    ) -> Option<Vec<(String, crate::xtce::XtceType)>> {
+        match self.xtce?.members(aggregate) {
+            Ok(members) => Some(members),
+            Err(message) => {
+                self.error(line, &message);
                 None
             }
         }
@@ -679,6 +762,7 @@ impl<'f> Resolver<'f> {
             Ok((id, ty)) => {
                 x.id = id;
                 x.ty = Some(ty);
+                self.xtce_elements(x, |path| xtce.entry(container, path))?;
                 Some(ty)
             }
             Err(message) => {
@@ -707,10 +791,12 @@ impl<'f> Resolver<'f> {
         x: &mut crate::xtce::XtceRef,
     ) -> Option<crate::xtce::XtceType> {
         let xtce = self.xtce_for(x)?;
+        let container = container.clone();
         match xtce.entry(container.id, &x.path) {
             Ok((id, ty)) => {
                 x.id = id;
                 x.ty = Some(ty);
+                self.xtce_elements(x, |path| xtce.entry(container.id, path))?;
                 Some(ty)
             }
             Err(message) => {

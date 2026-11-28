@@ -78,6 +78,53 @@ int main()
 		      std::string::npos, "unknown I/O type message");
 	}
 
+	// Functions the program gives, and an XTCE document
+	{
+		std::vector<expectb::Function> functions = {
+			{ "twice", { EB_ARG_VALUE }, 1, -1,
+			  [](const std::vector<expectb::Arg> &args) {
+				  return args[0].bytes + args[0].bytes;
+			  } },
+			{ "throws", {}, 0, 0,
+			  [](const std::vector<expectb::Arg> &) -> std::string {
+				  throw std::runtime_error("thrown");
+			  } },
+		};
+		expectb::Xtce xtce(
+			"<SpaceSystem "
+			"xmlns=\"http://www.omg.org/spec/XTCE/20250214\" "
+			"name=\"M\"><TelemetryMetaData><ParameterTypeSet>"
+			"<IntegerParameterType name=\"W\" signed=\"false\">"
+			"<IntegerDataEncoding sizeInBits=\"8\"/>"
+			"</IntegerParameterType></ParameterTypeSet>"
+			"<ParameterSet><Parameter name=\"N\" "
+			"parameterTypeRef=\"W\"/></ParameterSet>"
+			"<ContainerSet><SequenceContainer name=\"Msg\">"
+			"<EntryList><ParameterRefEntry parameterRef=\"N\"/>"
+			"</EntryList></SequenceContainer></ContainerSet>"
+			"</TelemetryMetaData></SpaceSystem>");
+		eb_parse_options parse;
+		eb_parse_options_init(&parse);
+		expectb::Script calls(
+			"$m: /M/Msg = { N = 0x41; }; "
+			"send call twice($m); send call twice(\"b\");",
+			{}, parse, functions, &xtce);
+		check(calls.run("file", {in, out}, options),
+		      "run with functions and XTCE");
+		std::stringstream both;
+		both << std::ifstream(out).rdbuf();
+		check(both.str() == "AAbb", "functions and XTCE");
+		expectb::Script throws("call throws();", {}, parse, functions,
+				       nullptr);
+		try {
+			throws.run("file", {in, out}, options);
+			check(false, "a function that throws succeeds");
+		} catch (const expectb::Error &e) {
+			check(std::string(e.what()).find("thrown") !=
+			      std::string::npos, "a function that throws");
+		}
+	}
+
 	unlink(in.c_str());
 	unlink(out.c_str());
 	rmdir(dir);

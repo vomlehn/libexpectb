@@ -24,6 +24,12 @@ pub enum XtceType {
     Num(NumType),
     /// Bytes, of at most this many
     Bytes(usize),
+    /// An array of numbers of one type, of this many elements, which are
+    /// named by the array's path and an index, as `Arr[2]`
+    Array(NumType, usize),
+    /// An aggregate, by a handle members() takes: its members are named
+    /// by the aggregate's path and theirs, as `Att.x`
+    Aggregate(XtceId),
 }
 
 /// A parameter's value, as a script gives or reads it.
@@ -203,6 +209,40 @@ pub trait Xtce {
     /// Returns a message for a container whose size isn't fixed.
     fn pattern(&self, container: XtceId) -> Result<Vec<(u8, u8)>, String>;
 
+    /// Give an aggregate's members, in order.
+    ///
+    /// # Arguments
+    ///
+    /// * `aggregate` - The handle an XtceType::Aggregate holds
+    ///
+    /// # Returns
+    ///
+    /// Each member's name and type.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if the handle isn't an aggregate's.
+    fn members(&self, aggregate: XtceId)
+        -> Result<Vec<(String, XtceType)>, String>;
+
+    /// Give a container's name and its entries' names, in the order they
+    /// are packed, including those of the containers it restricts, for
+    /// printing a value of its type.
+    ///
+    /// # Arguments
+    ///
+    /// * `container` - Its handle
+    ///
+    /// # Returns
+    ///
+    /// Its name and its entries' names.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if they can't be given.
+    fn entries(&self, container: XtceId)
+        -> Result<(String, Vec<String>), String>;
+
     /// Check that bytes are a container, or one of those that restrict
     /// it, without setting any parameter's current value, as a script
     /// variable of the container's type is checked when it is given a
@@ -257,6 +297,9 @@ pub struct XtceRef {
     /// The type of a parameter's value, once resolved; None for a
     /// container
     pub ty: Option<XtceType>,
+    /// The handles of an array's elements, once resolved, first to last;
+    /// empty for anything else
+    pub elements: Vec<XtceId>,
 }
 
 impl XtceRef {
@@ -276,6 +319,7 @@ impl XtceRef {
             line,
             id: XtceId(usize::MAX),
             ty: None,
+            elements: Vec::new(),
         }
     }
 }

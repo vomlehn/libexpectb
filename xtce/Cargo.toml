@@ -1,0 +1,21 @@
+[package]
+name = "libexpectb-xtce"
+version = "0.1.0"
+edition = "2021"
+authors = ["David VomLehn"]
+license = "MIT OR Apache-2.0"
+description = "Reads XTCE documents for libexpectb's scripts, with tcs-xtce's run-time codec"
+
+[dependencies]
+libexpectb = { path = ".." }
+tcs-xtce = { path = "../../../tcs-xtce/rust" }
+tcs-xtce-dynamic = { path = "../../../tcs-xtce/rust/tcs-xtce-dynamic" }
+tcs-xtce-model = { path = "../../../tcs-xtce/rust/tcs-xtce-model" }
+# The model's fixed values are big integers
+num-traits = "0.2"
+
+# This builds on its own, not in expectb's workspace: tcs-xtce's run-time
+# codec, tcs-xtce-dynamic, isn't on crates.io yet, so it comes from a
+# checkout beside expectb's until it is published; then this can join the
+# workspace, and expectb's own command can read XTCE too
+[workspace]

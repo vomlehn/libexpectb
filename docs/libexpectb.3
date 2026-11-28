@@ -32,11 +32,22 @@ Link with
 .Fn eb_run "const eb_script *script" "const char *io" "const char *const *args" "size_t nargs" "const eb_options *options"
 .Ft const char *
 .Fn eb_error "void"
+.Ft eb_xtce *
+.Fn eb_xtce_parse "const char *text" "size_t len"
+.Ft void
+.Fn eb_xtce_free "eb_xtce *xtce"
+.Ft int
+.Fn eb_result_write "eb_result *result" "const void *bytes" "size_t len"
+.Ft void
+.Fn eb_result_error "eb_result *result" "const char *message"
 .Ss Python
 .Bd -literal
 import expectb
 script = expectb.Script(text, max_match_memory=65536, variables=None,
-                        overrides="allow")
+                        overrides="allow", functions=None, xtce=None)
+xtce = expectb.Xtce(text)
+function = expectb.Function(body, args=None, min_args=None,
+                            max_len=None)
 ok = script.run(io, args, read_size=None, timeout=10.0, max_retries=None,
                 log_user=True, verbose=False, interact=False,
                 mem_alloc="any", match_max=2000, expect_tty_max=None)
@@ -185,7 +196,71 @@ as above, and
 the default,
 .Dv EB_OVERRIDES_WARN
 or
-.Dv EB_OVERRIDES_ERROR .
+.Dv EB_OVERRIDES_ERROR ;
+.Va functions
+and
+.Va function_count ,
+the functions the script may call besides the built-in ones, as below;
+and
+.Va xtce ,
+the XTCE document the script's
+.Li ${ Ns No ... Ns Li }
+names are looked up in, or
+.Dv NULL ,
+the default, for none, which makes any such name an error.
+.Pp
+.Fn eb_xtce_parse
+reads an XTCE document of
+.Fa len
+bytes and resolves it, returning
+.Dv NULL
+if it can't.
+Any number of scripts may be parsed with one; each keeps its own copy of
+the parameters' current values, from run to run, so
+.Fn eb_xtce_free
+may free the document once they are parsed.
+.Pp
+An
+.Vt eb_function
+gives a function a script calls as
+.Li call Ar name Ns Li (...) :
+its
+.Va name ;
+.Va args ,
+the kind of each of its
+.Va nargs
+arguments,
+.Dv EB_ARG_VALUE
+or
+.Dv EB_ARG_WORD
+(a bare word);
+.Va min_args ,
+the fewest it takes;
+.Va max_len ,
+the longest result it gives, or negative if that isn't known;
+.Va body ;
+and
+.Va data ,
+given to
+.Va body
+as its first argument.
+.Va body
+is given the arguments as
+.Vt eb_value Ns s ,
+a word as
+.Dv EB_VALUE_WORD
+with its bytes, and an
+.Vt eb_result ,
+which it writes its result to with
+.Fn eb_result_write ;
+it returns 0, or another value after
+.Fn eb_result_error
+gives the reason, which ends the run with an error.
+The arguments' bytes are valid only during the call.
+The table is copied, but
+.Va data
+must stay valid while the script is used.
+.Pp
 An
 .Vt eb_variable
 has a
@@ -262,7 +337,28 @@ or
 .Vt Options ,
 an
 .Vt eb_options
-with the defaults; and
+with the defaults;
+.Vt Xtce ,
+an XTCE document, read when it is made, which a
+.Vt Script
+may be given a pointer to;
+.Vt Function ,
+a function scripts may call, whose
+.Va body
+is a
+.Vt std::function
+given a vector of
+.Vt Arg ,
+each with its
+.Va kind
+and its
+.Va bytes
+or
+.Va number ,
+and returning the result as a
+.Vt std::string ,
+an exception it throws ending the run with the exception's message as an
+error; and
 .Vt Error ,
 derived from
 .Vt std::runtime_error ,
@@ -270,6 +366,18 @@ thrown with the message of any error.
 .Bd -literal -offset indent
 expectb::Script script("expect \e"login: \e"; send \e"admin\er\e";");
 bool ok = script.run("socket:inet,stream,tcp", {"device:23"});
+
+expectb::Xtce xtce(document);
+std::vector<expectb::Function> functions = {
+	{ "twice", { EB_ARG_VALUE }, 1, -1,
+	  [](const std::vector<expectb::Arg> &args) {
+		  return args[0].bytes + args[0].bytes;
+	  } },
+};
+eb_parse_options parse;
+eb_parse_options_init(&parse);
+expectb::Script with("send call twice(${/M/Name});", {}, parse,
+		     functions, &xtce);
 .Ed
 .Ss Python
 .Vt expectb.Script
@@ -290,6 +398,31 @@ is
 .Qq warn
 or
 .Qq error .
+.Fa functions
+is a dict from the name of each function the script may call to a
+callable, or to an
+.Vt expectb.Function
+giving the kinds of its arguments,
+.Qq value
+or
+.Qq word ,
+the fewest it takes, and the longest result it gives;
+a bare callable takes a value for each of its parameters, those with a
+default being optional.
+A function is given a value's bytes as bytes, a number as an int or a
+float, a word as a str and none as
+.Dv None ,
+and gives bytes, a str or
+.Dv None ;
+an exception it raises ends the run with an error.
+.Fa xtce
+is an
+.Vt expectb.Xtce ,
+an XTCE document read from a str or bytes, that the script's
+.Li ${ Ns No ... Ns Li }
+names are looked up in, or
+.Dv None
+for none.
 Its
 .Va match_memory
 attribute is the memory its matching needs,
@@ -415,28 +548,61 @@ before
 libexpectb doesn't read XTCE itself, so as not to depend on an XTCE
 codec: a program implements the
 .Vt Xtce
-trait with one, such as tcs-xtce's run-time codec.
+trait with one, such as the crate
+.Pa libexpectb/xtce ,
+whose
+.Fn XtceDoc::read
+reads a document with tcs-xtce and whose
+.Fn XtceDoc::codec
+gives each script an
+.Vt Xtce
+of its own.
+After a run,
+.Fn Expectb::release_xtce
+gives the XTCE back, with its parameters' current values, for the next.
 Its methods look a SpaceSystem, a parameter, a container, or one of a
 container's entries up by its path, relative to a SpaceSystem's handle
 or the top, giving a handle, an
 .Vt XtceId ,
 and a parameter's
 .Vt XtceType ,
-a built-in number type or bytes of a longest length; and, given a
+a built-in number type, bytes of a longest length, an array of numbers,
+or an aggregate, whose members are given by
+.Fn members ;
+and, given a
 handle, get and set a parameter's current value, an
 .Vt XtceValue ,
 pack a container from the current values, unpack bytes as one,
 setting the current values of its parameters if they decode, check that
 bytes are one, and decode one field of them, without setting any, and
 give the bytes a container's packets have, each with the bits the XTCE
-fixes, for a pattern.
+fixes, for a pattern, and a container's entries' names, for printing.
 .Pa test/ping-xtce
-in expectb's source implements it with tcs-xtce.
+in expectb's source uses it.
+The C, C++ and Python bindings use the same crate, so an XTCE document
+given to them is read and resolved exactly as for Rust.
 .Sh RETURN VALUES
-.Fn eb_script_parse
-returns
+.Fn eb_script_parse ,
+.Fn eb_script_parse_with
+and
+.Fn eb_xtce_parse
+return
 .Dv NULL
 on an error.
+.Fn eb_result_write
+returns
+.Dv EB_OK ,
+or
+.Dv EB_ERROR
+if
+.Fa result ,
+or
+.Fa bytes
+with a length, is
+.Dv NULL .
+A result longer than the function's
+.Va max_len
+fails the call.
 .Fn eb_run
 returns
 .Dv EB_OK

@@ -28,6 +28,71 @@ static void check(int ok, const char *what)
 	}
 }
 
+/** A small XTCE document: a container /M/Msg of a 16-bit Seq and two
+ *  bytes of Data */
+static const char xtce_text[] =
+	"<SpaceSystem xmlns=\"http://www.omg.org/spec/XTCE/20250214\" "
+	"name=\"M\"><TelemetryMetaData><ParameterTypeSet>"
+	"<IntegerParameterType name=\"W\" signed=\"false\">"
+	"<IntegerDataEncoding sizeInBits=\"16\"/></IntegerParameterType>"
+	"<BinaryParameterType name=\"B\"><BinaryDataEncoding><SizeInBits>"
+	"<FixedValue>16</FixedValue></SizeInBits></BinaryDataEncoding>"
+	"</BinaryParameterType></ParameterTypeSet><ParameterSet>"
+	"<Parameter name=\"Seq\" parameterTypeRef=\"W\"/>"
+	"<Parameter name=\"Data\" parameterTypeRef=\"B\"/></ParameterSet>"
+	"<ContainerSet><SequenceContainer name=\"Msg\"><EntryList>"
+	"<ParameterRefEntry parameterRef=\"Seq\"/>"
+	"<ParameterRefEntry parameterRef=\"Data\"/></EntryList>"
+	"</SequenceContainer></ContainerSet></TelemetryMetaData>"
+	"</SpaceSystem>";
+
+/**
+ * A function scripts call as shout(value, word): the value's bytes, in
+ * upper case when the word is up, then the function's data, a string.
+ *
+ * @param data		The string to end with
+ * @param args		The arguments
+ * @param nargs		The number of arguments
+ * @param result	Where the result goes
+ * @return		0
+ */
+static int shout(void *data, const eb_value *args, size_t nargs,
+		 eb_result *result)
+{
+	const char *bytes = args[0].bytes;
+	int up = nargs > 1 && args[1].kind == EB_VALUE_WORD &&
+		 args[1].len == 2 && memcmp(args[1].bytes, "up", 2) == 0;
+	size_t i;
+
+	for (i = 0; i < args[0].len; i++) {
+		char c = up && bytes[i] >= 'a' && bytes[i] <= 'z' ?
+				 (char)(bytes[i] - 'a' + 'A') :
+				 bytes[i];
+		eb_result_write(result, &c, 1);
+	}
+	eb_result_write(result, data, strlen(data));
+	return 0;
+}
+
+/**
+ * A function that always fails.
+ *
+ * @param data		Unused
+ * @param args		Unused
+ * @param nargs		Unused
+ * @param result	Where the reason goes
+ * @return		1
+ */
+static int fails(void *data, const eb_value *args, size_t nargs,
+		 eb_result *result)
+{
+	(void)data;
+	(void)args;
+	(void)nargs;
+	eb_result_error(result, "it was told to");
+	return 1;
+}
+
 /**
  * Write a file.
  *
@@ -159,6 +224,72 @@ int main(void)
 	      "parsing-only send sent");
 	eb_script_free(script);
 	options.mem_alloc = EB_MEM_ALLOC_ANY;
+
+	/* Functions the program gives, called by the script */
+	{
+		static const int kinds[] = { EB_ARG_VALUE, EB_ARG_WORD };
+		static char bang[] = "!";
+		eb_function functions[] = {
+			{ "shout", kinds, 2, 1, -1, shout, bang },
+			{ "fails", kinds, 0, 0, 0, fails, NULL },
+		};
+		eb_parse_options parse;
+
+		eb_parse_options_init(&parse);
+		parse.functions = functions;
+		parse.function_count = 2;
+		script = eb_script_parse_with(
+			"$r = call shout(\"ab\", up); send $r; "
+			"send call shout(\"c\");",
+			&parse, NULL, 0);
+		check(script != NULL, "a script with functions parses");
+		check(eb_run(script, "file", args, 2, &options) == EB_OK,
+		      "a script calling functions runs");
+		check(strcmp(read_file(out, got, sizeof(got)), "AB!c!") == 0,
+		      "the functions' results");
+		eb_script_free(script);
+		script = eb_script_parse_with("call fails();", &parse, NULL, 0);
+		check(script && eb_run(script, "file", args, 2, &options) ==
+					EB_ERROR,
+		      "a function that fails");
+		check(strstr(eb_error(), "it was told to") != NULL,
+		      "a failing function's message");
+		eb_script_free(script);
+		check(eb_script_parse_with("call nope();", &parse, NULL, 0) ==
+			      NULL,
+		      "an unknown function");
+	}
+
+	/* A script that uses an XTCE document's containers */
+	{
+		eb_xtce *xtce = eb_xtce_parse(xtce_text, strlen(xtce_text));
+		eb_parse_options parse;
+
+		check(xtce != NULL, "an XTCE document parses");
+		eb_parse_options_init(&parse);
+		parse.xtce = xtce;
+		script = eb_script_parse_with(
+			"$m: /M/Msg = { Seq = 0x4142; Data = \"cd\"; }; "
+			"send $m; send $m.Data;",
+			&parse, NULL, 0);
+		eb_xtce_free(xtce);
+		check(script != NULL, "a script with XTCE parses");
+		check(eb_run(script, "file", args, 2, &options) == EB_OK,
+		      "a script with XTCE runs");
+		check(strcmp(read_file(out, got, sizeof(got)), "ABcdcd") == 0,
+		      "a container packed from its fields");
+		check(eb_run(script, "file", args, 2, &options) == EB_OK,
+		      "a script with XTCE runs again");
+		eb_script_free(script);
+		check(eb_xtce_parse("<nope/>", 7) == NULL,
+		      "a document that isn't XTCE");
+		/* Without one, an XTCE name is an error */
+		check(eb_script_parse_with("${/M/Seq} = 1;", NULL, NULL, 0) ==
+			      NULL,
+		      "XTCE with no document");
+		check(strstr(eb_error(), "no XTCE document") != NULL,
+		      "the message for XTCE with no document");
+	}
 
 	/* exit failure is a status, not an error */
 	script = eb_script_parse("exit failure;", 0);
