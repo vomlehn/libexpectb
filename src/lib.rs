@@ -29,6 +29,7 @@ pub mod expr;
 pub mod fdio;
 pub mod functions;
 mod grammar_help;
+mod inject;
 pub mod interact;
 pub mod io;
 pub mod lexer;
@@ -83,6 +84,15 @@ pub struct Expectb {
     /// True for expect continue to keep the deadline of the command it
     /// continues, from config continue_timer
     keep_timer: bool,
+    /// The bit errors injected into what is read, from config input_ber
+    input_errors: inject::BitErrors,
+    /// The bit errors injected into what is written, from config
+    /// output_ber
+    output_errors: inject::BitErrors,
+    /// The seed of the errors' random numbers, from config ber_seed
+    ber_seed: u64,
+    /// The errors' random numbers
+    rng: inject::Rng,
     /// The value of each name the script binds, by slot
     values: Vec<Value>,
     /// The XTCE the script's `${...}` names come from, if the program
@@ -486,6 +496,9 @@ impl Expectb {
     ) -> Expectb {
         let read_size = read_size.unwrap_or_else(|| io.default_read_size());
         let matcher = Matcher::new(&cmds.match_sizing());
+        // Injected errors differ from run to run unless config ber_seed
+        // sets the seed
+        let ber_seed = inject::default_seed();
         let slots = cmds.slots();
         let mut values = vec![Value::NoneValue; slots];
         for (slot, value) in cmds.initial() {
@@ -505,6 +518,10 @@ impl Expectb {
             matcher,
             log_user: false,
             keep_timer: false,
+            input_errors: inject::BitErrors::default(),
+            output_errors: inject::BitErrors::default(),
+            ber_seed,
+            rng: inject::Rng::new(ber_seed),
             values,
             xtce: None,
             functions: Functions::builtin(),
@@ -1357,6 +1374,9 @@ impl Expectb {
             "log_user" => Setting::Bool(self.log_user),
             "nocase" => Setting::Bool(self.nocase),
             "continue_timer" => Setting::Bool(self.keep_timer),
+            "input_ber" => Setting::Number(Some(self.input_errors.ber())),
+            "output_ber" => Setting::Number(Some(self.output_errors.ber())),
+            "ber_seed" => Setting::Number(Some(self.ber_seed as f64)),
             "read_size" => Setting::Number(Some(self.buffer.size() as f64)),
             "max_match_memory" => {
                 Setting::Number(self.max_match_memory.map(|n| n as f64))
@@ -1490,11 +1510,34 @@ impl Expectb {
                 ))
             }
         };
-        let size = self.io.write(bytes)?;
+        let size = inject::write(
+            &mut *self.io,
+            &mut self.output_errors,
+            &mut self.rng,
+            bytes,
+        )?;
         if size != bytes.len() {
             return Err(ExpectbExecutorError::IoSizeError(bytes.len(), size));
         }
         Ok(())
+    }
+
+    /// Write bytes to the I/O object, with the errors config output_ber
+    /// asks for.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The bytes
+    ///
+    /// # Returns
+    ///
+    /// The number of bytes written.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the write fails.
+    fn write_io(&mut self, bytes: &[u8]) -> Result<usize, ExpectbExecutorError> {
+        inject::write(&mut *self.io, &mut self.output_errors, &mut self.rng, bytes)
     }
 
     /// Do one of the I/O object's control actions.
@@ -1569,7 +1612,7 @@ impl Expectb {
     ///
     /// Returns an error if the write fails or writes less than given.
     fn write_all(&mut self, bytes: &[u8]) -> Result<(), ExpectbExecutorError> {
-        let size = self.io.write(bytes)?;
+        let size = self.write_io(bytes)?;
         if size != bytes.len() {
             return Err(ExpectbExecutorError::IoSizeError(bytes.len(), size));
         }
@@ -1764,6 +1807,40 @@ impl Expectb {
     /// * `on` - True to keep it
     pub fn set_continue_timer(&mut self, on: bool) {
         self.keep_timer = on;
+    }
+
+    /// Set the bit error rate of what is read: a message, such as a
+    /// datagram, that would hold an error is dropped, and the bits of a
+    /// stream are flipped.
+    ///
+    /// # Arguments
+    ///
+    /// * `ber` - The chance that a bit is wrong, from 0, for none, to 1
+    pub fn set_input_ber(&mut self, ber: f64) {
+        self.input_errors.set_ber(ber);
+    }
+
+    /// Set the bit error rate of what is written, as set_input_ber() does
+    /// for what is read.
+    ///
+    /// # Arguments
+    ///
+    /// * `ber` - The chance that a bit is wrong, from 0, for none, to 1
+    pub fn set_output_ber(&mut self, ber: f64) {
+        self.output_errors.set_ber(ber);
+    }
+
+    /// Seed the random numbers the injected errors come from, so that a
+    /// run can be repeated.
+    ///
+    /// # Arguments
+    ///
+    /// * `seed` - The seed
+    pub fn set_ber_seed(&mut self, seed: u64) {
+        self.ber_seed = seed;
+        self.rng = inject::Rng::new(seed);
+        self.input_errors.restart();
+        self.output_errors.restart();
     }
 
     /// Give whether expect continue keeps the deadline, from config
@@ -1986,6 +2063,20 @@ impl Expectb {
                     return Ok(self.decide(prog, true));
                 }
                 Some(size) => {
+                    if self.input_errors.active() {
+                        if self.io.messages() {
+                            // A message that would hold an error is
+                            // dropped, judged by its whole length
+                            let len = self.io.message_len().unwrap_or(size);
+                            if self.input_errors.drops(&mut self.rng, len) {
+                                debug!("injected: dropped a {}-byte message", len);
+                                continue;
+                            }
+                        } else {
+                            self.input_errors
+                                .flip(&mut self.rng, &mut space[..size]);
+                        }
+                    }
                     if self.log_user {
                         log_received(&space[..size]);
                     }
@@ -2350,6 +2441,132 @@ mod tests {
             cmds.push(cmd);
         }
         cmds
+    }
+
+    /// Run a script on a socket, given to it as an fd I/O object.
+    ///
+    /// # Arguments
+    ///
+    /// * `script` - The script
+    /// * `fd`     - The socket's descriptor
+    ///
+    /// # Returns
+    ///
+    /// How the script ended.
+    fn run_on_fd(
+        script: &str,
+        fd: std::os::unix::io::RawFd,
+    ) -> Result<crate::Ending, ExpectbExecutorError> {
+        let script = format!("config log_user = false; {}", script);
+        let compiled = crate::parse::compile(&script).unwrap();
+        let io = crate::io::open("fd", &[&fd.to_string()]).unwrap();
+        let mut expectb =
+            Expectb::new(io, compiled, &crate::RunOptions::default())
+                .unwrap();
+        expectb.execute()
+    }
+
+    /// Make a pair of UDP sockets on the loopback, connected to each
+    /// other.
+    ///
+    /// # Returns
+    ///
+    /// The script's end and the peer's.
+    fn udp_pair() -> (std::net::UdpSocket, std::net::UdpSocket) {
+        let a = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let b = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        a.connect(b.local_addr().unwrap()).unwrap();
+        b.connect(a.local_addr().unwrap()).unwrap();
+        (a, b)
+    }
+
+    #[test]
+    fn test_datagram_errors() {
+        use std::os::unix::io::AsRawFd;
+        // At a bit error rate of 1 every datagram read is dropped, so the
+        // expect times out; at 0 it matches
+        let (a, b) = udp_pair();
+        b.send(b"hello").unwrap();
+        let ending = run_on_fd(
+            "config input_ber = 1; config timeout = 0.2; match { \
+             try($_) \"hello\" { exit success; } timeout { exit failure; } }",
+            a.as_raw_fd(),
+        );
+        assert!(matches!(&ending, Ok(e) if !e.success()), "{:?}", ending);
+        b.send(b"hello").unwrap();
+        let ending = run_on_fd(
+            "config input_ber = 0; config timeout = 0.2; match { \
+             try($_) \"hello\" { exit success; } timeout { exit failure; } }",
+            a.as_raw_fd(),
+        );
+        assert!(matches!(&ending, Ok(e) if e.success()), "{:?}", ending);
+        // A datagram written at a rate of 1 isn't sent, though the send
+        // succeeds; at 0 it is
+        b.set_nonblocking(true).unwrap();
+        run_on_fd("config output_ber = 1; send \"lost\";", a.as_raw_fd())
+            .unwrap();
+        let mut buf = [0u8; 16];
+        assert!(b.recv(&mut buf).is_err());
+        run_on_fd("send \"kept\";", a.as_raw_fd()).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(b.recv(&mut buf).unwrap(), 4);
+        assert_eq!(&buf[..4], b"kept");
+    }
+
+    #[test]
+    fn test_datagram_real_length() {
+        use std::os::unix::io::AsRawFd;
+        // A datagram longer than the read is judged by its whole length,
+        // which MSG_TRUNC gives with the read itself
+        let (a, b) = udp_pair();
+        let mut io = crate::io::open("fd", &[&a.as_raw_fd().to_string()])
+            .unwrap();
+        assert!(io.messages());
+        b.send(&[7u8; 100]).unwrap();
+        let mut buf = [0u8; 4];
+        let got = io.read(&mut buf, Some(Duration::from_secs(1))).unwrap();
+        assert_eq!(got, Some(4));
+        assert_eq!(io.message_len(), Some(100));
+    }
+
+    #[test]
+    fn test_stream_errors() {
+        use std::io::{Read, Write};
+        use std::os::unix::io::AsRawFd;
+        // On a stream, a rate of 1 flips every bit, both ways
+        let (a, mut b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fd = a.as_raw_fd();
+        assert!(!crate::io::open("fd", &[&fd.to_string()]).unwrap().messages());
+        run_on_fd("config output_ber = 1; send \"ab\";", fd).unwrap();
+        let mut buf = [0u8; 2];
+        b.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, [!b'a', !b'b']);
+        b.write_all(&[!b'o', !b'k']).unwrap();
+        let ending = run_on_fd(
+            "config input_ber = 1; config timeout = 1; match { \
+             try($_) \"ok\" { exit success; } timeout { exit failure; } }",
+            fd,
+        );
+        assert!(matches!(&ending, Ok(e) if e.success()), "{:?}", ending);
+        // A seed gives the same errors each run, and a low rate few
+        let mut sent = Vec::new();
+        for _ in 0..2 {
+            run_on_fd(
+                "config output_ber = 0.01; config ber_seed = 9; \
+                 send hex [00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 \
+                 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 \
+                 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 \
+                 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00];",
+                fd,
+            )
+            .unwrap();
+            let mut buf = [0u8; 64];
+            b.read_exact(&mut buf).unwrap();
+            sent.push(buf);
+        }
+        assert_eq!(sent[0], sent[1]);
+        let ones: u32 = sent[0].iter().map(|b| b.count_ones()).sum();
+        assert!((1..20).contains(&ones), "{}", ones);
     }
 
     #[test]

@@ -1141,6 +1141,19 @@ ConfigCmd: Result<Box<dyn Cmd>, ParsingError> = {
             "log_user"=>Setting::LogUser(flag()?),
             "nocase"=>Setting::Nocase(flag()?),
             "continue_timer"=>Setting::ContinueTimer(flag()?),
+            // A bit error rate is a chance, from 0 to 1
+            "input_ber" | "output_ber"=>match numbers.as_deref() {
+                Some([ber]) if (0.0..=1.0).contains(ber) => match name {
+                    "input_ber"=>Setting::InputBer(*ber),
+                    _=>Setting::OutputBer(*ber),
+                },
+                _=>return Err(invalid("a bit error rate, from 0 to 1, as 1e-6")),
+            },
+            "ber_seed"=>match numbers.as_deref() {
+                Some([n]) if n.fract() == 0.0 && *n >= 0.0 && *n <= (1u64 << 53) as f64
+                    =>Setting::BerSeed(*n as u64),
+                _=>return Err(invalid("a whole number, no more than 2^53")),
+            },
             "log_file"=>match values.as_slice() {
                 [ConfigValue::NoneValue]=>Setting::LogFile(None),
                 [ConfigValue::Text(path)]=>Setting::LogFile(Some(
@@ -1151,8 +1164,8 @@ ConfigCmd: Result<Box<dyn Cmd>, ParsingError> = {
                 error: LexicalError::InvalidConfigValue(
                     name, Box::leak(written.into_boxed_str()), loc,
                     "one of the settings config sets: timeout, max_retries, \
-                     log_user, nocase, continue_timer \
-                     or log_file"),
+                     log_user, nocase, continue_timer, log_file, \
+                     input_ber, output_ber or ber_seed"),
             }),
         };
         Ok(Ok(Box::new(Config::new(setting))))

@@ -2542,6 +2542,12 @@ pub enum Setting {
     /// Log the conversation to this file, as expect(1)'s log_file does,
     /// or None to stop
     LogFile(Option<Rc<str>>),
+    /// The bit error rate injected into what is read, from 0 to 1
+    InputBer(f64),
+    /// The bit error rate injected into what is written, from 0 to 1
+    OutputBer(f64),
+    /// The seed of the injected errors' random numbers
+    BerSeed(u64),
 }
 
 /// The settings `$x = config name;` can read, beside those config sets.
@@ -2566,6 +2572,9 @@ pub const SETTINGS: &[&str] = &[
     "nocase",
     "continue_timer",
     "log_file",
+    "input_ber",
+    "output_ber",
+    "ber_seed",
 ];
 
 /// Change one of expectb's settings, from this statement to the end of
@@ -2611,6 +2620,11 @@ impl fmt::Display for Config {
             Setting::ContinueTimer(on) => {
                 write!(f, "config continue_timer = {};", on)
             }
+            Setting::InputBer(ber) => write!(f, "config input_ber = {};", ber),
+            Setting::OutputBer(ber) => {
+                write!(f, "config output_ber = {};", ber)
+            }
+            Setting::BerSeed(seed) => write!(f, "config ber_seed = {};", seed),
             Setting::LogFile(None) => write!(f, "config log_file = none;"),
             Setting::LogFile(Some(path)) => write!(
                 f,
@@ -2641,6 +2655,9 @@ impl Cmd for Config {
             Setting::Nocase(on) => expectb.set_nocase(*on),
             Setting::ContinueTimer(on) => expectb.set_continue_timer(*on),
             Setting::LogFile(path) => expectb.open_log_file(path.clone())?,
+            Setting::InputBer(ber) => expectb.set_input_ber(*ber),
+            Setting::OutputBer(ber) => expectb.set_output_ber(*ber),
+            Setting::BerSeed(seed) => expectb.set_ber_seed(*seed),
         }
         Ok(false)
     }

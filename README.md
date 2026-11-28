@@ -1,7 +1,7 @@
 # libexpectb
 Library support send/expect operations similar to the UNIX/Linux expect(1) command, but useful for testing communication protocols. It works with sockets, ptys, ttys, FIFOs, etc. It's used by expectb but if you don't like expectb's language or what to build it into something, you can use this.
 
-It suits protocol verification: a script can use an XTCE document, which specifies each piece of a protocol bit for bit, to build, match and read messages by name, checked against the document when the script is parsed. Bit error injection, which drops datagrams and flips stream bits at a given bit error rate, is being added.
+It suits protocol verification: a script can use an XTCE document, which specifies each piece of a protocol bit for bit, to build, match and read messages by name, checked against the document when the script is parsed. It also injects bit errors, dropping datagrams and flipping stream bits at a bit error rate set for input and output.
 
 > **Warning:** libexpectb is an alpha release. It is not fully tested, it is
 > not feature complete, and it is subject to rapid change. Comments and

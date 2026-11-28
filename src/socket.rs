@@ -135,6 +135,12 @@ impl Input for Described {
     fn enter_is_newline(&self) -> bool {
         self.io.enter_is_newline()
     }
+    fn messages(&self) -> bool {
+        self.io.messages()
+    }
+    fn message_len(&self) -> Option<usize> {
+        self.io.message_len()
+    }
     fn read(
         &mut self,
         buf: &mut [u8],
@@ -192,6 +198,12 @@ impl Io for Socket {
 impl Input for Socket {
     fn pin(&self) {
         self.io.pin()
+    }
+    fn messages(&self) -> bool {
+        self.io.messages()
+    }
+    fn message_len(&self) -> Option<usize> {
+        self.io.message_len()
     }
     fn unpin(&self) {
         self.io.unpin()
@@ -601,7 +613,10 @@ impl<'a> std::fmt::Display for HostPort<'a> {
 // Handle datagram operations
 
 pub struct Datagram {
+    /// The socket
     sock: UdpSocket,
+    /// The real length of the datagram the last read gave
+    last_len: Option<usize>,
 }
 
 impl Datagram {
@@ -639,7 +654,10 @@ impl Datagram {
                 Err(e) => {
                     error = ExpectbExecutorError::ConnectFailed(sockaddr, e)
                 }
-                Ok(_) => return Ok(Box::new(Datagram { sock: local_sock })),
+                Ok(_) => return Ok(Box::new(Datagram {
+                        sock: local_sock,
+                        last_len: None,
+                    })),
             };
         }
 
@@ -662,6 +680,14 @@ impl Input for Datagram {
 
     fn default_read_size(&self) -> usize {
         DATAGRAM_READ_SIZE
+    }
+
+    fn messages(&self) -> bool {
+        true
+    }
+
+    fn message_len(&self) -> Option<usize> {
+        self.last_len
     }
 
     /// Read one datagram. One too long for the buffer is cut short, with
@@ -688,7 +714,9 @@ impl Input for Datagram {
         // With MSG_TRUNC, Linux gives the datagram's real length
         let res = recv(self.sock.as_raw_fd(), buf, MsgFlags::MSG_TRUNC)
             .map_err(|errno| io::Error::from_raw_os_error(errno as i32));
-        match read_result(res)? {
+        let res = read_result(res)?;
+        self.last_len = res;
+        match res {
             Some(len) if len > buf.len() => {
                 eprintln!(
                     "expectb: warning: a {}-byte datagram was cut to {} \

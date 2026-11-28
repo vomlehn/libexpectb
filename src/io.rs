@@ -43,6 +43,27 @@ pub trait Input {
         false
     }
 
+    /// Say whether the object reads and writes messages, such as
+    /// datagrams, each read giving one and each write sending one, rather
+    /// than a stream of bytes.
+    ///
+    /// # Returns
+    ///
+    /// True for messages; false, the default, for a stream.
+    fn messages(&self) -> bool {
+        false
+    }
+
+    /// Give the real length of the message the last read gave, which may
+    /// be longer than what fit in its buffer.
+    ///
+    /// # Returns
+    ///
+    /// The length, or None for a stream or before the first read.
+    fn message_len(&self) -> Option<usize> {
+        None
+    }
+
     // Read whatever data is available into buf, waiting for at most timeout
     // (forever if None) for some to arrive. The timeout is never zero.
     //
@@ -288,6 +309,12 @@ impl Input for Typed {
     }
     fn enter_is_newline(&self) -> bool {
         self.io.enter_is_newline()
+    }
+    fn messages(&self) -> bool {
+        self.io.messages()
+    }
+    fn message_len(&self) -> Option<usize> {
+        self.io.message_len()
     }
     fn read(
         &mut self,

@@ -71,6 +71,11 @@ pub struct FdIo {
     /// The program a pipe runs, which is waited for when the I/O object
     /// is dropped
     child: Option<Child>,
+    /// Whether input is a socket that reads messages, such as datagrams,
+    /// once it is known
+    messages: std::cell::Cell<Option<bool>>,
+    /// The real length of the message the last read gave
+    message_len: Option<usize>,
 }
 
 impl FdIo {
@@ -101,6 +106,8 @@ impl FdIo {
             sink: Sink::Stdout,
             interactive: false,
             child: None,
+            messages: std::cell::Cell::new(None),
+            message_len: None,
         }))
     }
 
@@ -149,6 +156,8 @@ impl FdIo {
             sink,
             interactive: true,
             child: None,
+            messages: std::cell::Cell::new(None),
+            message_len: None,
         }))
     }
 
@@ -212,6 +221,8 @@ impl FdIo {
             sink: Sink::File(sink),
             interactive: true,
             child: None,
+            messages: std::cell::Cell::new(None),
+            message_len: None,
         }))
     }
 
@@ -258,6 +269,8 @@ impl FdIo {
             sink: Sink::File(sink),
             interactive: true,
             child: None,
+            messages: std::cell::Cell::new(None),
+            message_len: None,
         }))
     }
 
@@ -342,6 +355,8 @@ impl FdIo {
             sink: Sink::File(input),
             interactive: true,
             child: Some(child),
+            messages: std::cell::Cell::new(None),
+            message_len: None,
         }))
     }
 
@@ -396,6 +411,8 @@ impl FdIo {
             sink,
             interactive: true,
             child: None,
+            messages: std::cell::Cell::new(None),
+            message_len: None,
         }))
     }
 }
@@ -798,6 +815,36 @@ impl Io for FdIo {
     }
 }
 
+/// Say whether a file descriptor is a socket that reads messages: a
+/// datagram, raw or sequenced-packet socket.
+///
+/// # Arguments
+///
+/// * `fd` - The descriptor
+///
+/// # Returns
+///
+/// True if it is.
+fn message_socket(fd: RawFd) -> bool {
+    let mut kind: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: kind and len are valid for getsockopt to write
+    let got = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&mut kind as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    };
+    got == 0
+        && matches!(
+            kind,
+            libc::SOCK_DGRAM | libc::SOCK_RAW | libc::SOCK_SEQPACKET
+        )
+}
+
 impl Input for FdIo {
     fn pin(&self) {}
     fn unpin(&self) {}
@@ -806,6 +853,24 @@ impl Input for FdIo {
         // A program on a pipe has no terminal to turn Enter's return into
         // a newline
         self.child.is_some()
+    }
+
+    /// A socket whose type is a datagram, raw or sequenced-packet one
+    /// reads messages
+    fn messages(&self) -> bool {
+        if let Some(known) = self.messages.get() {
+            return known;
+        }
+        let known = match &self.source {
+            Source::File(file) => message_socket(file.as_raw_fd()),
+            Source::Stdin => false,
+        };
+        self.messages.set(Some(known));
+        known
+    }
+
+    fn message_len(&self) -> Option<usize> {
+        self.message_len
     }
 
     fn raw_fd(&self) -> Option<RawFd> {
@@ -843,7 +908,23 @@ impl Input for FdIo {
                 Ok(0) => return Ok(None),
                 Ok(_) => {}
             }
+            let messages = self.messages();
             let res = match &mut self.source {
+                // A message is read with MSG_TRUNC, for its real length
+                Source::File(_) if messages => {
+                    let flags = libc::MSG_TRUNC;
+                    // SAFETY: buf is valid for buf.len() bytes
+                    let n = unsafe {
+                        libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), flags)
+                    };
+                    match n {
+                        n if n < 0 => Err(std::io::Error::last_os_error()),
+                        n => {
+                            self.message_len = Some(n as usize);
+                            Ok((n as usize).min(buf.len()))
+                        }
+                    }
+                }
                 Source::File(file) => file.read(buf),
                 Source::Stdin => std::io::stdin().lock().read(buf),
             };

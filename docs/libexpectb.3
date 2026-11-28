@@ -79,8 +79,19 @@ Scripts and I/O objects are described in
 The library suits protocol verification.
 A script may use an XTCE document, which specifies each piece of a
 protocol bit for bit, to build, match and read messages by name, as
-below; and bit error injection, at a bit error rate set for input and
-output, is being added.
+below; and inject bit errors, at a bit error rate set for input and
+output with
+.Ic config ,
+or with
+.Fn Expectb::set_input_ber ,
+.Fn Expectb::set_output_ber
+and
+.Fn Expectb::set_ber_seed .
+An I/O object that reads messages, such as datagrams, says so with
+.Fn Input::messages
+and gives each one's real length with
+.Fn Input::message_len ,
+so that a message is judged by its whole length.
 .Pp
 The library is written in Rust.
 C and C++ use it through one header,
