@@ -13,7 +13,7 @@ use crate::value::{
     NameRef, NameType, Piece, PrintExpr, PrintPiece, Ty, Value, ValueExpr,
 };
 use crate::xtce::{XtceRef, XtceType, XtceValue};
-use crate::{BytesKind, Expectb, ExpectbExecutorError, Keep};
+use crate::{BytesKind, Expectb, ExpectbExecutorError, Keep, Pace};
 use std::fmt;
 use std::io::{stderr, Write};
 use std::rc::Rc;
@@ -109,6 +109,38 @@ impl Cmds {
                 block.allocating(out);
             }
         }
+    }
+
+    /// Find every match_max these commands, and those inside them, set.
+    ///
+    /// # Arguments
+    ///
+    /// * `out` - Where each is added, None for none
+    pub fn match_max_settings(&self, out: &mut Vec<Option<usize>>) {
+        for cmd in &self.cmds {
+            out.extend(cmd.match_max_setting());
+            for block in cmd.blocks() {
+                block.match_max_settings(out);
+            }
+        }
+    }
+
+    /// Give the match_max memory is sized for: the largest of the one a
+    /// run starts with and every one a config match_max in the script
+    /// sets, or None if any of them is none.
+    ///
+    /// # Arguments
+    ///
+    /// * `start` - The match_max a run starts with, None for no limit
+    ///
+    /// # Returns
+    ///
+    /// The bytes, or None for no limit.
+    pub fn most_match_max(&self, start: Option<usize>) -> Option<usize> {
+        let mut sets = Vec::new();
+        self.match_max_settings(&mut sets);
+        sets.into_iter()
+            .try_fold(start?, |most, set| set.map(|n| most.max(n)))
     }
 
     /// Execute the commands in order.
@@ -373,6 +405,7 @@ impl Cmds {
         let mut wrong = Vec::new();
         self.allocating(&mut wrong);
         let room = &self.run_room;
+        let match_max = self.most_match_max(match_max);
         wrong.extend(room.notes.iter().cloned());
         if let (Some(line), None) = (room.uses_match_max, match_max) {
             wrong.push(format!(
@@ -558,6 +591,17 @@ pub trait Cmd: std::fmt::Display {
     /// The blocks; none, the default.
     fn blocks(&self) -> Vec<&Cmds> {
         Vec::new()
+    }
+
+    /// Give the match_max the command sets, if it is a config match_max,
+    /// so that memory can be sized for the largest.
+    ///
+    /// # Returns
+    ///
+    /// The setting, Some(None) for none; None, the default, for a command
+    /// that doesn't set it.
+    fn match_max_setting(&self) -> Option<Option<usize>> {
+        None
     }
 }
 
@@ -1057,6 +1101,8 @@ pub enum MatchOpt {
     Peek,
     /// max and the limit
     Max(Limit),
+    /// anycase
+    Anycase,
 }
 
 /// How an expect or match matches, as expect(1)'s -timeout and
@@ -1070,6 +1116,9 @@ pub struct MatchOptions {
     pub peek: bool,
     /// The most it keeps of what came
     pub max: Limit,
+    /// True for letters to match in either case, for this command alone,
+    /// as config anycase does for every command
+    pub anycase: bool,
     /// The line of the command, for errors
     pub line: usize,
 }
@@ -1154,6 +1203,9 @@ impl fmt::Display for MatchOptions {
         }
         if self.peek {
             write!(f, "peek ")?;
+        }
+        if self.anycase {
+            write!(f, "anycase ")?;
         }
         write!(f, "{}", self.max)
     }
@@ -1535,6 +1587,68 @@ impl Expect {
                 expectb.looked_at(),
             ),
         }
+    }
+}
+
+/// Give the commands to run when the script ends, however it ends, as
+/// expect(1)'s exit -onexit does: running it records them, in place of
+/// any an earlier one recorded.
+#[derive(Clone)]
+pub struct OnExit {
+    /// The commands
+    cmds: Rc<Cmds>,
+}
+
+impl OnExit {
+    /// Make an on_exit.
+    ///
+    /// # Arguments
+    ///
+    /// * `cmds` - The commands to run when the script ends
+    ///
+    /// # Returns
+    ///
+    /// The command.
+    pub fn new(cmds: Cmds) -> OnExit {
+        OnExit {
+            cmds: Rc::new(cmds),
+        }
+    }
+}
+
+impl fmt::Display for OnExit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "on_exit ")?;
+        fmt_block(f, &self.cmds)
+    }
+}
+
+impl Cmd for OnExit {
+    /// The commands are shared, not copied; they answer for themselves
+    fn runs_without_allocating(&self) -> bool {
+        true
+    }
+
+    fn blocks(&self) -> Vec<&Cmds> {
+        vec![&self.cmds]
+    }
+
+    fn execute(
+        &self,
+        expectb: &mut Expectb,
+    ) -> Result<bool, ExpectbExecutorError> {
+        expectb.set_on_exit(self.cmds.clone());
+        Ok(false)
+    }
+
+    fn resolve(&mut self, r: &mut Resolver) {
+        let cmds = Rc::get_mut(&mut self.cmds)
+            .expect("internal error: on_exit is shared while parsing");
+        resolve_block(r, cmds);
+    }
+
+    fn match_sizing(&self) -> MatchSizing {
+        self.cmds.match_sizing()
     }
 }
 
@@ -2059,6 +2173,8 @@ pub enum PrintTo {
     /// The user's terminal, /dev/tty, or standard error if there is none,
     /// with no newline
     SendTty,
+    /// The log file alone, with no newline, as expect(1)'s send_log
+    SendLog,
 }
 
 impl PrintTo {
@@ -2074,6 +2190,7 @@ impl PrintTo {
             PrintTo::Eprint => "eprint",
             PrintTo::Eprintln => "eprintln",
             PrintTo::SendTty => "send_tty",
+            PrintTo::SendLog => "send_log",
         }
     }
 }
@@ -2143,6 +2260,9 @@ impl Cmd for PrintCmd {
             }
             PrintTo::SendTty => {
                 crate::ask::send_tty(|out| expr.write_to(expectb, out))?
+            }
+            PrintTo::SendLog => {
+                expectb.log_with(|expectb, out| expr.write_to(expectb, out))
             }
         }
         Ok(false)
@@ -2244,6 +2364,8 @@ impl Eprintln {
 pub struct Send {
     /// What it sends
     expr: ValueExpr,
+    /// How it is paced
+    pace: SendPace,
     /// Its bytes, joined when parsed, if they are all written in the
     /// script
     literal: Option<Vec<u8>>,
@@ -2276,18 +2398,48 @@ impl Send {
     ///
     /// The command.
     pub fn value(expr: ValueExpr) -> Send {
+        Send::paced(expr, SendPace::Plain)
+    }
+
+    /// Make a send of a value, paced as `send slow` or `send human` is.
+    ///
+    /// # Arguments
+    ///
+    /// * `expr` - The value
+    /// * `pace` - How it is paced
+    ///
+    /// # Returns
+    ///
+    /// The command.
+    pub fn paced(expr: ValueExpr, pace: SendPace) -> Send {
         let literal = expr.literal_bytes();
         Send {
             expr,
+            pace,
             literal,
             max_len: None,
         }
     }
 }
 
+/// How a send is paced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendPace {
+    /// All at once, as `send`
+    Plain,
+    /// A few bytes at a time, as `send slow`, with config slow
+    Slow,
+    /// Like a person typing, as `send human`, with config human
+    Human,
+}
+
 impl fmt::Display for Send {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "send {};", self.expr)
+        match self.pace {
+            SendPace::Plain => write!(f, "send {};", self.expr),
+            SendPace::Slow => write!(f, "send slow {};", self.expr),
+            SendPace::Human => write!(f, "send human {};", self.expr),
+        }
     }
 }
 
@@ -2498,17 +2650,44 @@ impl Cmd for Send {
         &self,
         expectb: &mut Expectb,
     ) -> Result<bool, ExpectbExecutorError> {
+        let pace = match self.pace {
+            SendPace::Plain => None,
+            SendPace::Slow => {
+                Some(expectb.slow().map(|(n, d)| Pace::Slow(n, d)))
+            }
+            SendPace::Human => Some(expectb.human().map(Pace::Human)),
+        };
+        let pace = match pace {
+            None => None,
+            Some(Some(pace)) => Some(pace),
+            Some(None) => {
+                let which = match self.pace {
+                    SendPace::Slow => "slow",
+                    _ => "human",
+                };
+                return Err(ExpectbExecutorError::AtLine(
+                    self.expr.line,
+                    format!(
+                        "send {} needs config {} to say how to pace it",
+                        which, which
+                    ),
+                ));
+            }
+        };
         if let Some(bytes) = &self.literal {
-            expectb.send_bytes(bytes, None)?;
+            expectb.send_bytes(bytes, pace)?;
             return Ok(false);
         }
         self.expr.run_calls(expectb)?;
         match self.expr.single_name() {
             // Bytes a name holds are sent from where they are
-            Some(name) if matches!(name.get(expectb), Value::Bytes(_)) => {
+            Some(name)
+                if pace.is_none()
+                    && matches!(name.get(expectb), Value::Bytes(_)) =>
+            {
                 expectb.send_slot(name.slot, &name.name)?
             }
-            _ => expectb.send_joined(&self.expr)?,
+            _ => expectb.send_joined(&self.expr, pace)?,
         }
         Ok(false)
     }
@@ -2532,9 +2711,10 @@ pub enum Setting {
     /// True to copy what is read to standard output, as expect(1)'s
     /// log_user does
     LogUser(bool),
-    /// True to match upper case letters in the input as if lower case, as
-    /// expect(1)'s -nocase does
-    Nocase(bool),
+    /// True for letters to match in either case, the input's or the
+    /// pattern's, as expect(1)'s -nocase does, in one direction, for
+    /// every expect and match after it
+    Anycase(bool),
     /// True for expect continue to keep the deadline of the command it
     /// continues, as expect(1)'s exp_continue -continue_timer does; false
     /// to start the timer again
@@ -2542,12 +2722,131 @@ pub enum Setting {
     /// Log the conversation to this file, as expect(1)'s log_file does,
     /// or None to stop
     LogFile(Option<Rc<str>>),
+    /// True for log_file to append to the file it opens; false to empty
+    /// it first, as expect(1)'s log_file -noappend does
+    LogAppend(bool),
+    /// True to log what is read even while log_user is off, as
+    /// expect(1)'s log_file -a does
+    LogAll(bool),
+    /// The most an expect or match keeps of what came, unless it gives a
+    /// max of its own, as expect(1)'s match_max, or None for no limit
+    MatchMax(Option<usize>),
     /// The bit error rate injected into what is read, from 0 to 1
     InputBer(f64),
     /// The bit error rate injected into what is written, from 0 to 1
     OutputBer(f64),
     /// The seed of the injected errors' random numbers
     BerSeed(u64),
+    /// How send slow paces what it sends: this many bytes at a time,
+    /// with this pause between, as expect(1)'s send_slow
+    Slow(usize, Duration),
+    /// How send human paces what it sends, as expect(1)'s send_human
+    Human(crate::SendHuman),
+}
+
+/// The members of config slow, in order: the members of the XTCE
+/// aggregate type /expectb/SlowType, in libexpectb's xtce/expectb.xtce.
+pub const SLOW_MEMBERS: &[&str] = &["Bytes", "Seconds"];
+
+/// The members of config human, in order: the members of the XTCE
+/// aggregate type /expectb/HumanType, in libexpectb's xtce/expectb.xtce.
+pub const HUMAN_MEMBERS: &[&str] =
+    &["Average", "WordAverage", "Variability", "Min", "Max"];
+
+/// Make the setting an aggregate config gives, as
+/// `config slow = { Bytes = 10; Seconds = 0.5; };`, checking every member.
+///
+/// # Arguments
+///
+/// * `name`    - The setting, slow or human
+/// * `members` - Each member given, by name, with its value
+///
+/// # Returns
+///
+/// The setting.
+///
+/// # Errors
+///
+/// Returns a message for a setting that isn't an aggregate, a member it
+/// doesn't have, one missing or given twice, or a value out of range.
+pub fn aggregate_setting(
+    name: &str,
+    members: &[(&str, f64)],
+) -> Result<Setting, String> {
+    let names = match name {
+        "slow" => SLOW_MEMBERS,
+        "human" => HUMAN_MEMBERS,
+        _ => {
+            return Err(format!(
+                "config {} doesn't take members; only slow and human do",
+                name
+            ))
+        }
+    };
+    let mut values = [None; 5];
+    for (member, value) in members {
+        let Some(i) = names.iter().position(|n| n == member) else {
+            return Err(format!(
+                "config {} has no member {}; its members are {}",
+                name,
+                member,
+                names.join(", ")
+            ));
+        };
+        if values[i].replace(*value).is_some() {
+            return Err(format!("{}.{} is given twice", name, member));
+        }
+    }
+    let mut got = [0.0; 5];
+    for (i, member) in names.iter().enumerate() {
+        got[i] = values[i]
+            .ok_or_else(|| format!("config {} needs {} too", name, member))?;
+        if !got[i].is_finite() || got[i] < 0.0 {
+            return Err(format!(
+                "{}.{} must be a number that isn't negative",
+                name, member
+            ));
+        }
+    }
+    if name == "slow" {
+        if got[0].fract() != 0.0 || got[0] < 1.0 || got[0] > u32::MAX as f64 {
+            return Err("slow.Bytes must be a whole number, at least 1".into());
+        }
+        let pause = Duration::try_from_secs_f64(got[1])
+            .map_err(|_| "slow.Seconds is too long".to_string())?;
+        return Ok(Setting::Slow(got[0] as usize, pause));
+    }
+    if got[2] == 0.0 {
+        return Err("human.Variability must be more than 0".into());
+    }
+    if got[4] < got[3] {
+        return Err("human.Max must be at least human.Min".into());
+    }
+    Ok(Setting::Human(crate::SendHuman {
+        average: got[0],
+        word: got[1],
+        variability: got[2],
+        min: got[3],
+        max: got[4],
+    }))
+}
+
+/// Say whether a name is a member of an aggregate setting, as
+/// `human.Average`, which `$x = config human.Average;` reads.
+///
+/// # Arguments
+///
+/// * `name` - The name
+///
+/// # Returns
+///
+/// True if it is.
+pub fn is_setting_member(name: &str) -> bool {
+    match name.split_once('.') {
+        Some(("slow", m)) => SLOW_MEMBERS.contains(&m),
+        Some(("human", m)) => HUMAN_MEMBERS.contains(&m),
+        _ => false,
+    }
 }
 
 /// The settings `$x = config name;` can read, beside those config sets.
@@ -2557,7 +2856,6 @@ pub const READ_ONLY_SETTINGS: &[&str] = &[
     "read_size",
     "max_match_memory",
     "expect_tty_max",
-    "match_max",
     "peer_host",
     "peer_port",
     "local_host",
@@ -2569,12 +2867,17 @@ pub const SETTINGS: &[&str] = &[
     "timeout",
     "max_retries",
     "log_user",
-    "nocase",
+    "anycase",
     "continue_timer",
     "log_file",
+    "log_append",
+    "log_all",
+    "match_max",
     "input_ber",
     "output_ber",
     "ber_seed",
+    "slow",
+    "human",
 ];
 
 /// Change one of expectb's settings, from this statement to the end of
@@ -2616,7 +2919,19 @@ impl fmt::Display for Config {
             Setting::LogUser(on) => {
                 write!(f, "config log_user = {};", on)
             }
-            Setting::Nocase(on) => write!(f, "config nocase = {};", on),
+            Setting::Anycase(on) => write!(f, "config anycase = {};", on),
+            Setting::Slow(bytes, pause) => write!(
+                f,
+                "config slow = {{ Bytes = {}; Seconds = {}; }};",
+                bytes,
+                pause.as_secs_f64()
+            ),
+            Setting::Human(h) => write!(
+                f,
+                "config human = {{ Average = {}; WordAverage = {}; \
+                 Variability = {}; Min = {}; Max = {}; }};",
+                h.average, h.word, h.variability, h.min, h.max
+            ),
             Setting::ContinueTimer(on) => {
                 write!(f, "config continue_timer = {};", on)
             }
@@ -2625,6 +2940,14 @@ impl fmt::Display for Config {
                 write!(f, "config output_ber = {};", ber)
             }
             Setting::BerSeed(seed) => write!(f, "config ber_seed = {};", seed),
+            Setting::LogAppend(on) => {
+                write!(f, "config log_append = {};", on)
+            }
+            Setting::LogAll(on) => write!(f, "config log_all = {};", on),
+            Setting::MatchMax(None) => write!(f, "config match_max = none;"),
+            Setting::MatchMax(Some(n)) => {
+                write!(f, "config match_max = {};", n)
+            }
             Setting::LogFile(None) => write!(f, "config log_file = none;"),
             Setting::LogFile(Some(path)) => write!(
                 f,
@@ -2642,6 +2965,13 @@ impl Cmd for Config {
         true
     }
 
+    fn match_max_setting(&self) -> Option<Option<usize>> {
+        match self.setting {
+            Setting::MatchMax(max) => Some(max),
+            _ => None,
+        }
+    }
+
     fn execute(
         &self,
         expectb: &mut Expectb,
@@ -2652,9 +2982,16 @@ impl Cmd for Config {
             }
             Setting::MaxRetries(max) => expectb.set_max_retries(*max),
             Setting::LogUser(on) => expectb.set_log_user(*on),
-            Setting::Nocase(on) => expectb.set_nocase(*on),
+            Setting::Anycase(on) => expectb.set_anycase(*on),
+            Setting::Slow(bytes, pause) => {
+                expectb.set_slow(Some((*bytes, *pause)))
+            }
+            Setting::Human(human) => expectb.set_human(Some(*human)),
             Setting::ContinueTimer(on) => expectb.set_continue_timer(*on),
             Setting::LogFile(path) => expectb.open_log_file(path.clone())?,
+            Setting::LogAppend(on) => expectb.set_log_append(*on),
+            Setting::LogAll(on) => expectb.set_log_all(*on),
+            Setting::MatchMax(max) => expectb.set_match_max(*max),
             Setting::InputBer(ber) => expectb.set_input_ber(*ber),
             Setting::OutputBer(ber) => expectb.set_output_ber(*ber),
             Setting::BerSeed(seed) => expectb.set_ber_seed(*seed),
@@ -3870,8 +4207,20 @@ impl Cmd for Assign {
             Source::Fields(_) => (NameType::Value, None),
             Source::ConfigGet(name) => {
                 vty = Ty::Unknown;
-                if !SETTINGS.contains(&name.as_str())
+                if name == "slow" || name == "human" {
+                    r.error(
+                        line,
+                        &format!(
+                            "config {} is an aggregate, which isn't a \
+                             value: read one of its members, as config {}.{}",
+                            name,
+                            name,
+                            if name == "slow" { "Bytes" } else { "Average" }
+                        ),
+                    );
+                } else if !SETTINGS.contains(&name.as_str())
                     && !READ_ONLY_SETTINGS.contains(&name.as_str())
+                    && !is_setting_member(name)
                 {
                     r.error(line, &format!("no setting \"{}\"", name));
                 }
@@ -4542,9 +4891,9 @@ fn set_xtce(
                 e => e,
             })
         }
-        XtceType::Aggregate(_) => unreachable!(
-            "internal error: an aggregate is set by its members"
-        ),
+        XtceType::Aggregate(_) => {
+            unreachable!("internal error: an aggregate is set by its members")
+        }
     }
 }
 

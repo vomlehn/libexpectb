@@ -654,10 +654,12 @@ impl Datagram {
                 Err(e) => {
                     error = ExpectbExecutorError::ConnectFailed(sockaddr, e)
                 }
-                Ok(_) => return Ok(Box::new(Datagram {
+                Ok(_) => {
+                    return Ok(Box::new(Datagram {
                         sock: local_sock,
                         last_len: None,
-                    })),
+                    }))
+                }
             };
         }
 

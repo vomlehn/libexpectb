@@ -12,10 +12,10 @@ use crate::parsing_error::ParsingError;
 //use lalrpop_util::{ErrorRecovery};
 use lalrpop_util::ParseError;
 use crate::cmd::{Assign, Break, Call, CallArg, CallExpr, Cmd, Cmds, Cond,
-    Config, CrcDecl, Exit, ExitStatus, ExpectContinue, Expect, If, Loop,
-    MatchOptions, MatchOpt, Limit, Clause, Control, ControlArg, Memory as MemoryCmd,
-    PrintCmd, PrintTo, Send, Setting, Sleep, Source, XtceSet, Pack, Unpack,
-    UnpackCmd, SpaceSystem};
+    Config, CrcDecl, Exit, ExitStatus, ExpectContinue, Expect, If, Loop, OnExit,
+    MatchOptions, MatchOpt, Limit, Clause, Control, ControlArg,
+    Memory as MemoryCmd, PrintCmd, PrintTo, Send, SendPace, Setting, Sleep,
+    Source, XtceSet, Pack, Unpack, UnpackCmd, SpaceSystem};
 use crate::xtce::XtceRef;
 use crate::functions::CrcParams;
 use crate::value::{NameRef, Piece, PrintExpr, Value};
@@ -191,6 +191,7 @@ Command: Result<Box<dyn Cmd>, ParsingError> = {
     <IfCmd>,
     <LoopCmd>,
     <MatchCmd>,
+    <OnExitCmd>,
     <PrintCmd>,
     <SendCmd>,
     <ControlCmd>,
@@ -462,6 +463,11 @@ Source: Result<Source, ParsingError> = {
     ExpectTtySecret <max:MaxOpt?> <prompt:Prompt> Semicolon=>
         Ok(Source::Ask(true, max.unwrap_or_default(), prompt)),
     Config <name:ConfigName> Semicolon=>Ok(Source::ConfigGet(name.to_string())),
+    // A member of an aggregate setting, as config human.Average
+    Config <name:ConfigName> Dot <member:Id> Semicolon=>match member {
+        Tok::Id(m)=>Ok(Source::ConfigGet(format!("{}.{}", name, m))),
+        _=>unreachable!(),
+    },
     PatternKw <pattern:ExpectExpr> Semicolon=>Ok(Source::Pattern(std::rc::Rc::new(pattern))),
     Pack <x:XtceRef> <block:(LBrace <PackEntries> RBrace)?> Semicolon=>
         Ok(Source::Pack(Pack::new(x, block))),
@@ -718,6 +724,9 @@ MatchOpts: MatchOptions = {
                 MatchOpt::Within(seconds) => options.within = Some(seconds),
                 MatchOpt::Peek if options.peek => return twice("peek is given twice"),
                 MatchOpt::Peek => options.peek = true,
+                MatchOpt::Anycase if options.anycase =>
+                    return twice("anycase is given twice"),
+                MatchOpt::Anycase => options.anycase = true,
                 MatchOpt::Max(_) if max_given => return twice("max is given twice"),
                 MatchOpt::Max(limit) => {
                     max_given = true;
@@ -758,6 +767,12 @@ MatchOpt: (MatchOpt, TokLoc<'input>) = {
     <loc:@L> <max:MaxOpt>=>(MatchOpt::Max(max), loc),
     <loc:@L> <within:WithinOpt>=>(MatchOpt::Within(within), loc),
     <loc:@L> Peek=>(MatchOpt::Peek, loc),
+    // anycase, the only match option that is a plain word
+    <loc:@L> <word:Id>=>? match word {
+        Tok::Id("anycase")=>Ok((MatchOpt::Anycase, loc)),
+        _=>Err(invalid("an expect or match option is within, peek, max or \
+                        anycase", loc)),
+    },
 }
 
 // within and its seconds
@@ -931,6 +946,14 @@ ExpectByte: ByteAtom = {
     },
 }
 
+// on_exit { ... }: the commands to run when the script ends, as
+// expect(1)'s exit -onexit gives
+OnExitCmd: Result<Box<dyn Cmd>, ParsingError> = {
+    OnExit LBrace <cmds:Commands> RBrace=>cmds.map(|cmds| {
+        Box::new(OnExit::new(cmds)) as Box<dyn Cmd>
+    }),
+}
+
 LoopCmd: Result<Box<dyn Cmd>, ParsingError> = {
     Loop LBrace <cmds:Commands> RBrace=>{
         match cmds {
@@ -1025,6 +1048,9 @@ PrintCmd: Result<Box<dyn Cmd>, ParsingError> = {
     SendTty <loc:@L> <items:Items> Semicolon=>?
         Ok(Ok(Box::new(PrintCmd::new(PrintTo::SendTty,
                                      print_items(items, loc)?)))),
+    SendLog <loc:@L> <items:Items> Semicolon=>?
+        Ok(Ok(Box::new(PrintCmd::new(PrintTo::SendLog,
+                                     print_items(items, loc)?)))),
 }
 
 
@@ -1040,6 +1066,16 @@ Prompt: PrintExpr = {
 SendCmd: Result<Box<dyn Cmd>, ParsingError> = {
     <loc:@L> Send <items:Items> Semicolon=>?
         Ok(Ok(Box::new(Send::value(value(items, loc)?)))),
+    // send slow and send human, paced by config slow and config human
+    <ploc:@L> Send <pace:Id> <loc:@L> <items:Items> Semicolon=>? {
+        let pace = match pace {
+            Tok::Id("slow")=>SendPace::Slow,
+            Tok::Id("human")=>SendPace::Human,
+            _=>return Err(invalid("send takes slow or human before what it \
+                                   sends, or neither", ploc)),
+        };
+        Ok(Ok(Box::new(Send::paced(value(items, loc)?, pace))))
+    },
 }
 
 // memory: report the memory allocated so far
@@ -1139,7 +1175,25 @@ ConfigCmd: Result<Box<dyn Cmd>, ParsingError> = {
                 _=>return Err(invalid("a whole number, or none")),
             },
             "log_user"=>Setting::LogUser(flag()?),
-            "nocase"=>Setting::Nocase(flag()?),
+            "log_append"=>Setting::LogAppend(flag()?),
+            "log_all"=>Setting::LogAll(flag()?),
+            "match_max"=>match (none, numbers.as_deref()) {
+                (true, _)=>Setting::MatchMax(None),
+                (_, Some([n])) if n.fract() == 0.0 && *n >= 1.0
+                        && *n <= u32::MAX as f64
+                    =>Setting::MatchMax(Some(*n as usize)),
+                _=>return Err(invalid(
+                    "a whole number of bytes, at least 1, or none")),
+            },
+            "anycase"=>Setting::Anycase(flag()?),
+            "nocase"=>return Err(crate::grammar_help::invalid(
+                "config nocase is now config anycase", loc)),
+            "slow" | "human"=>return Err(ParseError::User {
+                error: LexicalError::InvalidConfigValue(
+                    name, Box::leak(written.into_boxed_str()), loc,
+                    "an aggregate, in braces, \
+                     as { Bytes = 10; Seconds = 0.5; }"),
+            }),
             "continue_timer"=>Setting::ContinueTimer(flag()?),
             // A bit error rate is a chance, from 0 to 1
             "input_ber" | "output_ber"=>match numbers.as_deref() {
@@ -1164,12 +1218,44 @@ ConfigCmd: Result<Box<dyn Cmd>, ParsingError> = {
                 error: LexicalError::InvalidConfigValue(
                     name, Box::leak(written.into_boxed_str()), loc,
                     "one of the settings config sets: timeout, max_retries, \
-                     log_user, nocase, continue_timer, log_file, \
-                     input_ber, output_ber or ber_seed"),
+                     log_user, anycase, continue_timer, log_file, \
+                     log_append, log_all, match_max, input_ber, \
+                     output_ber, ber_seed, slow or human"),
             }),
         };
         Ok(Ok(Box::new(Config::new(setting))))
-    }
+    },
+    // An aggregate setting, by its members, as an XTCE aggregate is set:
+    // config human = { Average = 0.1; ... };
+    Config <name:ConfigName> Equals <loc:@L> LBrace <members:ConfigMember*>
+            RBrace Semicolon=>? {
+        let members: Vec<(&str, f64)> =
+            members.iter().map(|(n, v)| (*n, *v)).collect();
+        match crate::cmd::aggregate_setting(name, &members) {
+            Ok(setting)=>Ok(Ok(Box::new(Config::new(setting)))),
+            Err(message)=>Err(invalid_owned(message, loc)),
+        }
+    },
+}
+
+// A member of an aggregate setting and its number
+ConfigMember: (&'input str, f64) = {
+    <name:Id> Equals <value:ConfigNumber> Semicolon=>match name {
+        Tok::Id(n)=>(n, value),
+        _=>unreachable!(),
+    },
+}
+
+// A number, possibly negative, as a setting takes
+ConfigNumber: f64 = {
+    <value:Float>=>match value {
+        Tok::Float(value)=>value.parse().unwrap_or(f64::NAN),
+        _=>unreachable!(),
+    },
+    Dash <value:Float>=>match value {
+        Tok::Float(value)=>-value.parse::<f64>().unwrap_or(f64::NAN),
+        _=>unreachable!(),
+    },
 }
 
 // A setting's name: a word, or timeout, which is also a keyword
@@ -1276,6 +1362,8 @@ extern {
         Star=>Tok::Star(_),
         StarLazy=>Tok::StarLazy(_),
         SendTty=>Tok::SendTty(_),
+        SendLog=>Tok::SendLog(_),
+        OnExit=>Tok::OnExit(_),
         Text=>Tok::Text(_),
         TextString=>Tok::TextString(_),
         Timeout=>Tok::Timeout(_),

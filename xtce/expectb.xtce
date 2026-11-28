@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The structures of expectb's own settings that have several members,
+     as XTCE aggregate types. A script sets them as it sets an XTCE
+     aggregate, by its members, with no XTCE document needed:
+
+         config slow = { Bytes = 10; Seconds = 0.5; };
+         config human = { Average = 0.1; WordAverage = 0.3;
+                          Variability = 1; Min = 0.05; Max = 2; };
+
+     libexpectb's SLOW_MEMBERS and HUMAN_MEMBERS name the same members in
+     the same order, which libexpectb-xtce's tests check.
+
+     SlowType, for send slow, as expect(1)'s send_slow:
+         Bytes        the number of bytes sent at a time
+         Seconds      the pause between them
+
+     HumanType, for send human, as expect(1)'s send_human, in seconds
+     but for Variability:
+         Average      the average pause between characters
+         WordAverage  the average pause after a space, between words
+         Variability  how variable the pauses are: 0.1 is very, 10 hardly
+         Min          the shortest pause
+         Max          the longest pause -->
+<SpaceSystem xmlns="http://www.omg.org/spec/XTCE/20250214" name="expectb">
+  <TelemetryMetaData>
+    <ParameterTypeSet>
+      <IntegerParameterType name="CountType" signed="false">
+        <IntegerDataEncoding sizeInBits="32"/>
+      </IntegerParameterType>
+      <FloatParameterType name="SecondsType">
+        <FloatDataEncoding sizeInBits="64"/>
+      </FloatParameterType>
+      <AggregateParameterType name="SlowType">
+        <MemberList>
+          <Member name="Bytes" typeRef="CountType"/>
+          <Member name="Seconds" typeRef="SecondsType"/>
+        </MemberList>
+      </AggregateParameterType>
+      <AggregateParameterType name="HumanType">
+        <MemberList>
+          <Member name="Average" typeRef="SecondsType"/>
+          <Member name="WordAverage" typeRef="SecondsType"/>
+          <Member name="Variability" typeRef="SecondsType"/>
+          <Member name="Min" typeRef="SecondsType"/>
+          <Member name="Max" typeRef="SecondsType"/>
+        </MemberList>
+      </AggregateParameterType>
+    </ParameterTypeSet>
+    <ParameterSet>
+      <Parameter name="slow" parameterTypeRef="SlowType"/>
+      <Parameter name="human" parameterTypeRef="HumanType"/>
+    </ParameterSet>
+  </TelemetryMetaData>
+</SpaceSystem>

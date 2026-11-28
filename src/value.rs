@@ -877,7 +877,10 @@ impl ValueExpr {
         mut f: impl FnMut(usize, Num) -> Result<(), String>,
     ) -> Result<(), ExpectbExecutorError> {
         let not_array = || {
-            at(self.line, format!("it is set from an array of {} numbers", len))
+            at(
+                self.line,
+                format!("it is set from an array of {} numbers", len),
+            )
         };
         let [piece] = self.pieces.as_slice() else {
             return Err(not_array());
@@ -2618,7 +2621,9 @@ fn whole_xtce(
 ) -> Option<Piece> {
     match ty {
         crate::xtce::XtceType::Array(_, n) => Some(Piece::Array(
-            (0..n).map(|i| parts(format!("{}[{}]", x.path, i))).collect(),
+            (0..n)
+                .map(|i| parts(format!("{}[{}]", x.path, i)))
+                .collect(),
             x.line,
         )),
         crate::xtce::XtceType::Aggregate(id) => {

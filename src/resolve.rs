@@ -619,8 +619,10 @@ impl<'f> Resolver<'f> {
         x: &mut crate::xtce::XtceRef,
         lookup: impl Fn(
             &str,
-        )
-            -> Result<(crate::xtce::XtceId, crate::xtce::XtceType), String>,
+        ) -> Result<
+            (crate::xtce::XtceId, crate::xtce::XtceType),
+            String,
+        >,
     ) -> Option<()> {
         x.elements.clear();
         let Some(crate::xtce::XtceType::Array(_, n)) = x.ty else {

@@ -57,9 +57,8 @@ pub fn expect_tty(
                 e
             ))
         })?;
-    prompt(&mut tty)?;
-    tty.flush()?;
-
+    // Echo goes off before the prompt is printed, so that a secret typed
+    // as soon as the prompt shows, or pasted, is never echoed
     let _echo = if secret {
         let fd = tty.as_raw_fd();
         let saved = Termios::from_fd(fd)?;
@@ -70,6 +69,8 @@ pub fn expect_tty(
     } else {
         None
     };
+    prompt(&mut tty)?;
+    tty.flush()?;
 
     line.clear();
     let mut byte = [0u8; 1];

@@ -94,6 +94,10 @@ pub enum Tok<'input> {
     Star(&'input str),
     StarLazy(&'input str),
     SendTty(&'input str),
+    /// The send_log keyword
+    SendLog(&'input str),
+    /// The on_exit keyword
+    OnExit(&'input str),
     Text(&'input str),
     TextString(&'input str),
     Timeout(&'input str),
@@ -361,6 +365,8 @@ impl<'input> fmt::Display for Tok<'input> {
             | Tok::NotEq(token)
             | Tok::PatternKw(token)
             | Tok::SendTty(token)
+            | Tok::SendLog(token)
+            | Tok::OnExit(token)
             | Tok::Text(token)
             | Tok::Timeout(token)
             | Tok::True(token)
@@ -1170,6 +1176,8 @@ impl<'input> Lexer<'input> {
             "nomatch" => Tok::NoMatch(self.token()),
             "pattern" => Tok::PatternKw(self.token()),
             "send_tty" => Tok::SendTty(self.token()),
+            "send_log" => Tok::SendLog(self.token()),
+            "on_exit" => Tok::OnExit(self.token()),
             "text" => Tok::Text(self.token()),
             "timeout" => Tok::Timeout(self.token()),
             "true" => Tok::True(self.token()),

@@ -121,8 +121,24 @@ pub struct Expectb {
     /// the input, not by the time or the reads running out
     last_eof: bool,
     /// True to match letters in the input as if they were lower case, as
-    /// expect(1)'s -nocase does
-    nocase: bool,
+    /// True for letters to match in either case, from config anycase
+    anycase: bool,
+    /// True for config log_file to append to the file it opens, as
+    /// expect(1)'s log_file does; false to empty it first, as its
+    /// -noappend does
+    log_append: bool,
+    /// True to log what is read even while log_user is off, as
+    /// expect(1)'s log_file -a does
+    log_all: bool,
+    /// The commands to run when the script ends, as expect(1)'s exit
+    /// -onexit gives, from the last on_exit that ran
+    on_exit: Option<std::rc::Rc<Cmds>>,
+    /// How send slow paces what it sends, from config slow: bytes at a
+    /// time and the pause between, or None until it is set
+    slow: Option<(usize, Duration)>,
+    /// How send human paces what it sends, from config human, or None
+    /// until it is set
+    human: Option<SendHuman>,
     /// The file the conversation is logged to, as expect(1)'s log_file
     /// does, and its path
     log_file: Option<(File, std::rc::Rc<str>)>,
@@ -232,9 +248,8 @@ enum Setting<'a> {
     Text(Option<&'a [u8]>),
 }
 
-/// How to pace what is sent, as expect(1)'s send -s and send -h do. No
-/// statement uses it yet: send slow and send human are to take a value of
-/// several elements, which XTCE values will give.
+/// How to pace what is sent, as expect(1)'s send -s and send -h do, and
+/// as send slow and send human do with config slow and config human.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Pace {
     /// Send this many bytes at a time, with this pause between, as
@@ -532,7 +547,12 @@ impl Expectb {
             scratch: Vec::new(),
             capturing: false,
             last_eof: false,
-            nocase: false,
+            anycase: false,
+            log_append: true,
+            log_all: false,
+            on_exit: None,
+            slow: None,
+            human: None,
             log_file: None,
             expect_tty_max: None,
             program: Program::default(),
@@ -577,9 +597,10 @@ impl Expectb {
             if !self.io.runs_without_allocating() {
                 wrong.push(format!("the I/O object \"{}\"", self.io.io_type()));
             }
+            let match_max = self.sizing_match_max();
             wrong.extend(
                 self.cmds
-                    .parsing_only_problems(self.match_max, self.expect_tty_max),
+                    .parsing_only_problems(match_max, self.expect_tty_max),
             );
             let room = self.cmds.run_room().clone();
             if !wrong.is_empty() {
@@ -590,7 +611,7 @@ impl Expectb {
             // Room for each name's longest value, and for joining and
             // capturing the longest, now that the limits are known
             let (match_max, tty_max) = (
-                self.match_max.map(|n| n as u64),
+                match_max.map(|n| n as u64),
                 self.expect_tty_max.map(|n| n as u64),
             );
             let bytes = |size: Size| {
@@ -1188,6 +1209,7 @@ impl Expectb {
     /// # Arguments
     ///
     /// * `expr` - The value
+    /// * `pace` - How to pace it, or None to send it all at once
     ///
     /// # Errors
     ///
@@ -1196,12 +1218,13 @@ impl Expectb {
     pub(crate) fn send_joined(
         &mut self,
         expr: &value::ValueExpr,
+        pace: Option<Pace>,
     ) -> Result<(), ExpectbExecutorError> {
         let mut scratch = std::mem::take(&mut self.scratch);
         scratch.clear();
         let result = expr
             .join_into(self, &mut scratch)
-            .and_then(|_| self.send_bytes(&scratch, None));
+            .and_then(|_| self.send_bytes(&scratch, pace));
         self.scratch = scratch;
         result
     }
@@ -1238,13 +1261,14 @@ impl Expectb {
         &mut self.functions
     }
 
-    /// Set whether letters in the input match as if lower case.
+    /// Set whether letters match in either case, the input's or the
+    /// pattern's, in every expect and match, as config anycase does.
     ///
     /// # Arguments
     ///
     /// * `on` - True to match so
-    pub fn set_nocase(&mut self, on: bool) {
-        self.nocase = on;
+    pub fn set_anycase(&mut self, on: bool) {
+        self.anycase = on;
     }
 
     /// Start or stop logging the conversation to a file, as expect(1)'s
@@ -1283,7 +1307,9 @@ impl Expectb {
             None => None,
             Some(path) => {
                 let file = std::fs::OpenOptions::new()
-                    .append(true)
+                    .append(self.log_append)
+                    .write(true)
+                    .truncate(!self.log_append)
                     .create(true)
                     .open(&*path)
                     .map_err(|e| {
@@ -1293,6 +1319,57 @@ impl Expectb {
             }
         };
         Ok(())
+    }
+
+    /// Say whether config log_file appends to the file it opens, or
+    /// empties it first, as expect(1)'s log_file -noappend does.
+    ///
+    /// # Arguments
+    ///
+    /// * `on` - True to append, false to empty it
+    pub fn set_log_append(&mut self, on: bool) {
+        self.log_append = on;
+    }
+
+    /// Say whether what is read is logged even while log_user is off, as
+    /// expect(1)'s log_file -a does.
+    ///
+    /// # Arguments
+    ///
+    /// * `on` - True to log it all, false to log what log_user shows
+    pub fn set_log_all(&mut self, on: bool) {
+        self.log_all = on;
+    }
+
+    /// Set the most an expect or match keeps of what came, for those that
+    /// give no max of their own, as expect(1)'s match_max does.
+    ///
+    /// # Arguments
+    ///
+    /// * `max` - The bytes, or None for no limit
+    pub fn set_match_max(&mut self, max: Option<usize>) {
+        self.match_max = max;
+    }
+
+    /// Give the match_max memory is sized for: the largest the run starts
+    /// with or any config match_max in the script sets, or None if any of
+    /// them is none.
+    ///
+    /// # Returns
+    ///
+    /// The bytes, or None for no limit.
+    fn sizing_match_max(&self) -> Option<usize> {
+        self.cmds.most_match_max(self.match_max)
+    }
+
+    /// Record the commands to run when the script ends, in place of any
+    /// recorded before, as expect(1)'s exit -onexit does.
+    ///
+    /// # Arguments
+    ///
+    /// * `cmds` - The commands
+    pub(crate) fn set_on_exit(&mut self, cmds: std::rc::Rc<Cmds>) {
+        self.on_exit = Some(cmds);
     }
 
     /// Give the longest line expect_tty and expect_tty_secret take.
@@ -1372,7 +1449,20 @@ impl Expectb {
             ),
             "max_retries" => Setting::Number(self.max_retries.map(f64::from)),
             "log_user" => Setting::Bool(self.log_user),
-            "nocase" => Setting::Bool(self.nocase),
+            "anycase" => Setting::Bool(self.anycase),
+            "log_append" => Setting::Bool(self.log_append),
+            "log_all" => Setting::Bool(self.log_all),
+            "slow.Bytes" => Setting::Number(self.slow.map(|(n, _)| n as f64)),
+            "slow.Seconds" => {
+                Setting::Number(self.slow.map(|(_, d)| d.as_secs_f64()))
+            }
+            "human.Average" => Setting::Number(self.human.map(|h| h.average)),
+            "human.WordAverage" => Setting::Number(self.human.map(|h| h.word)),
+            "human.Variability" => {
+                Setting::Number(self.human.map(|h| h.variability))
+            }
+            "human.Min" => Setting::Number(self.human.map(|h| h.min)),
+            "human.Max" => Setting::Number(self.human.map(|h| h.max)),
             "continue_timer" => Setting::Bool(self.keep_timer),
             "input_ber" => Setting::Number(Some(self.input_errors.ber())),
             "output_ber" => Setting::Number(Some(self.output_errors.ber())),
@@ -1536,8 +1626,16 @@ impl Expectb {
     /// # Errors
     ///
     /// Returns an error if the write fails.
-    fn write_io(&mut self, bytes: &[u8]) -> Result<usize, ExpectbExecutorError> {
-        inject::write(&mut *self.io, &mut self.output_errors, &mut self.rng, bytes)
+    fn write_io(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<usize, ExpectbExecutorError> {
+        inject::write(
+            &mut *self.io,
+            &mut self.output_errors,
+            &mut self.rng,
+            bytes,
+        )
     }
 
     /// Do one of the I/O object's control actions.
@@ -1705,6 +1803,23 @@ impl Expectb {
         }
     }
 
+    /// Write output to the log file alone, if there is one, a piece at a
+    /// time, as a writer gives it, as expect(1)'s send_log does. A failure
+    /// to write is ignored, as it is for the rest of the log.
+    ///
+    /// # Arguments
+    ///
+    /// * `write` - Writes the output, given the script and where to
+    pub(crate) fn log_with(
+        &mut self,
+        write: impl FnOnce(&Expectb, &mut dyn std::io::Write) -> std::io::Result<()>,
+    ) {
+        if let Some((mut file, path)) = self.log_file.take() {
+            let _ = write(self, &mut file);
+            self.log_file = Some((file, path));
+        }
+    }
+
     /// Start capturing what the next command takes in.
     ///
     /// # Arguments
@@ -1830,6 +1945,44 @@ impl Expectb {
         self.output_errors.set_ber(ber);
     }
 
+    /// Set how send slow paces what it sends, as config slow does.
+    ///
+    /// # Arguments
+    ///
+    /// * `slow` - Bytes at a time and the pause between, or None for no
+    ///            setting, which makes send slow an error
+    pub fn set_slow(&mut self, slow: Option<(usize, Duration)>) {
+        self.slow = slow;
+    }
+
+    /// Give how send slow paces what it sends.
+    ///
+    /// # Returns
+    ///
+    /// Bytes at a time and the pause between, or None if it isn't set.
+    pub fn slow(&self) -> Option<(usize, Duration)> {
+        self.slow
+    }
+
+    /// Set how send human paces what it sends, as config human does.
+    ///
+    /// # Arguments
+    ///
+    /// * `human` - The pacing, or None for no setting, which makes send
+    ///             human an error
+    pub fn set_human(&mut self, human: Option<SendHuman>) {
+        self.human = human;
+    }
+
+    /// Give how send human paces what it sends.
+    ///
+    /// # Returns
+    ///
+    /// The pacing, or None if it isn't set.
+    pub fn human(&self) -> Option<SendHuman> {
+        self.human
+    }
+
     /// Seed the random numbers the injected errors come from, so that a
     /// run can be repeated.
     ///
@@ -1892,7 +2045,20 @@ impl Expectb {
         }
         let cmds = self.cmds.clone();
         self.run_start = alloc::counts();
+        self.on_exit = None;
         let result = cmds.execute(self);
+        // However the script ended, what on_exit gave runs, once; an exit
+        // in it gives the status, but a failure before it stays the error
+        let result = match self.on_exit.take() {
+            None => result,
+            Some(on_exit) => match (result, on_exit.execute(self)) {
+                (Err(e), _) if !matches!(e, ExpectbExecutorError::Exit(_)) => {
+                    Err(e)
+                }
+                (_, Err(e)) => Err(e),
+                (before, Ok(_)) => before,
+            },
+        };
         self.checking = false;
         match result {
             Err(ExpectbExecutorError::Exit(status)) => {
@@ -1955,7 +2121,7 @@ impl Expectb {
         if own_capture {
             self.start_capture(keep);
         }
-        let outcome = self.match_input(prog, options.within);
+        let outcome = self.match_input(prog, options.within, options.anycase);
         if options.peek && matches!(&outcome, Ok(o) if o.winner.is_some()) {
             self.buffer.unread(&self.capture);
         }
@@ -1978,8 +2144,10 @@ impl Expectb {
     /// # Arguments
     ///
     /// * `prog`   - The command's program
-    /// * `within` - The command's own timeout, if it has one, in place
-    ///              of the script's
+    /// * `within`  - The command's own timeout, if it has one, in place
+    ///               of the script's
+    /// * `anycase` - True for letters to match in either case for this
+    ///               command, as its anycase option asks
     ///
     /// # Returns
     ///
@@ -1992,6 +2160,7 @@ impl Expectb {
         &mut self,
         prog: &Program,
         within: Option<Duration>,
+        anycase: bool,
     ) -> Result<Outcome, ExpectbExecutorError> {
         let deadline = self.carry_deadline.take().or_else(|| {
             within
@@ -2009,13 +2178,9 @@ impl Expectb {
                 match self.buffer.peek() {
                     None => break,
                     Some(byte) => {
-                        // As expect(1)'s -nocase, an upper case letter in
-                        // the input matches as if it were lower case
-                        let matched = match self.nocase {
-                            true => byte.to_ascii_lowercase(),
-                            false => byte,
-                        };
-                        if self.matcher.step(prog, matched) {
+                        // With anycase, a letter matches in either case
+                        let anycase = anycase || self.anycase;
+                        if self.matcher.step(prog, byte, anycase) {
                             self.buffer.advance();
                             if self.capturing {
                                 self.capture_byte(byte);
@@ -2069,7 +2234,10 @@ impl Expectb {
                             // dropped, judged by its whole length
                             let len = self.io.message_len().unwrap_or(size);
                             if self.input_errors.drops(&mut self.rng, len) {
-                                debug!("injected: dropped a {}-byte message", len);
+                                debug!(
+                                    "injected: dropped a {}-byte message",
+                                    len
+                                );
                                 continue;
                             }
                         } else {
@@ -2080,7 +2248,10 @@ impl Expectb {
                     if self.log_user {
                         log_received(&space[..size]);
                     }
-                    if let Some((file, _)) = &mut self.log_file {
+                    // The log has what log_user shows, or all of it
+                    if let (Some((file, _)), true) =
+                        (&mut self.log_file, self.log_user || self.log_all)
+                    {
                         use std::io::Write;
                         let _ = file.write_all(&space[..size]);
                     }
@@ -2461,8 +2632,7 @@ mod tests {
         let compiled = crate::parse::compile(&script).unwrap();
         let io = crate::io::open("fd", &[&fd.to_string()]).unwrap();
         let mut expectb =
-            Expectb::new(io, compiled, &crate::RunOptions::default())
-                .unwrap();
+            Expectb::new(io, compiled, &crate::RunOptions::default()).unwrap();
         expectb.execute()
     }
 
@@ -2519,8 +2689,8 @@ mod tests {
         // A datagram longer than the read is judged by its whole length,
         // which MSG_TRUNC gives with the read itself
         let (a, b) = udp_pair();
-        let mut io = crate::io::open("fd", &[&a.as_raw_fd().to_string()])
-            .unwrap();
+        let mut io =
+            crate::io::open("fd", &[&a.as_raw_fd().to_string()]).unwrap();
         assert!(io.messages());
         b.send(&[7u8; 100]).unwrap();
         let mut buf = [0u8; 4];
@@ -2536,7 +2706,9 @@ mod tests {
         // On a stream, a rate of 1 flips every bit, both ways
         let (a, mut b) = std::os::unix::net::UnixStream::pair().unwrap();
         let fd = a.as_raw_fd();
-        assert!(!crate::io::open("fd", &[&fd.to_string()]).unwrap().messages());
+        assert!(!crate::io::open("fd", &[&fd.to_string()])
+            .unwrap()
+            .messages());
         run_on_fd("config output_ber = 1; send \"ab\";", fd).unwrap();
         let mut buf = [0u8; 2];
         b.read_exact(&mut buf).unwrap();
@@ -2808,7 +2980,10 @@ mod tests {
             &self,
             _container: crate::xtce::XtceId,
         ) -> Result<(String, Vec<String>), String> {
-            Ok(("Msg".to_string(), vec!["Seq".to_string(), "Data".to_string()]))
+            Ok((
+                "Msg".to_string(),
+                vec!["Seq".to_string(), "Data".to_string()],
+            ))
         }
 
         fn check(

@@ -222,8 +222,10 @@ pub trait Xtce {
     /// # Errors
     ///
     /// Returns a message if the handle isn't an aggregate's.
-    fn members(&self, aggregate: XtceId)
-        -> Result<Vec<(String, XtceType)>, String>;
+    fn members(
+        &self,
+        aggregate: XtceId,
+    ) -> Result<Vec<(String, XtceType)>, String>;
 
     /// Give a container's name and its entries' names, in the order they
     /// are packed, including those of the containers it restricts, for
@@ -240,8 +242,10 @@ pub trait Xtce {
     /// # Errors
     ///
     /// Returns a message if they can't be given.
-    fn entries(&self, container: XtceId)
-        -> Result<(String, Vec<String>), String>;
+    fn entries(
+        &self,
+        container: XtceId,
+    ) -> Result<(String, Vec<String>), String>;
 
     /// Check that bytes are a container, or one of those that restrict
     /// it, without setting any parameter's current value, as a script

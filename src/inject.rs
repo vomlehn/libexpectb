@@ -284,7 +284,8 @@ mod tests {
         let mut errors = BitErrors::default();
         errors.set_ber(1e-3);
         let mut rng = Rng::new(3);
-        let dropped = (0..10_000).filter(|_| errors.drops(&mut rng, 125)).count();
+        let dropped =
+            (0..10_000).filter(|_| errors.drops(&mut rng, 125)).count();
         assert!((6000..6650).contains(&dropped), "{}", dropped);
         errors.set_ber(0.0);
         assert!(!errors.drops(&mut rng, 125));

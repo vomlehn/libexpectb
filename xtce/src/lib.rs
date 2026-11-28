@@ -1,5 +1,5 @@
 //! Reading XTCE documents for libexpectb's scripts, with tcs-xtce's
-//! run-time codec, tcs-xtce-dynamic.
+//! run-time codec, tcs-dynxtce.
 //!
 //! libexpectb doesn't read XTCE itself: it takes an Xtce, which this
 //! crate makes. A program reads a document once, as an [`XtceDoc`], and
@@ -21,10 +21,10 @@ use libexpectb::expr::{Num, NumKind, NumType, Order, Prim, Raw};
 use libexpectb::xtce::{Xtce, XtceId, XtceType, XtceValue};
 use std::cell::RefCell;
 use std::rc::Rc;
-use tcs_xtce::buffer::Buffer;
-use tcs_xtce_dynamic::{
+use tcs_dynxtce::{
     Datum, Mission, NodeId, Scratch, SlotId, SpaceSystemId, Store,
 };
+use tcs_xtce::buffer::Buffer;
 use tcs_xtce_model::model::{self, Encoding};
 
 /// An XTCE document, read and resolved: the mission it describes, which
@@ -80,7 +80,7 @@ impl XtceDoc {
     }
 }
 
-/// A mission's XTCE, as tcs-xtce-dynamic reads it, with the current value
+/// A mission's XTCE, as tcs-dynxtce reads it, with the current value
 /// of each of its parameters: what one script's `${...}` names come from.
 /// It implements libexpectb's Xtce, so a script is compiled with it,
 /// borrowed, then run with it, given to Expectb::set_xtce().
@@ -996,6 +996,31 @@ mod tests {
             .unwrap_or_else(|| panic!("{} compiles", script))
             .to_string();
             assert!(e.contains(message), "{}: {}", script, e);
+        }
+    }
+
+    #[test]
+    fn test_setting_structures() {
+        // config slow and config human have the members of the aggregate
+        // types expectb.xtce defines, in the same order
+        let xtce = std::fs::read(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("expectb.xtce"),
+        )
+        .unwrap();
+        let codec = XtceDoc::read(&xtce).unwrap().codec();
+        for (path, names) in [
+            ("/expectb/slow", libexpectb::cmd::SLOW_MEMBERS),
+            ("/expectb/human", libexpectb::cmd::HUMAN_MEMBERS),
+        ] {
+            let (_, ty) = codec.parameter(None, path).unwrap();
+            let XtceType::Aggregate(id) = ty else {
+                panic!("{} isn't an aggregate", path);
+            };
+            let members = codec.members(id).unwrap();
+            let got: Vec<&str> =
+                members.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(got, names, "{}", path);
+            assert!(members.iter().all(|(_, t)| matches!(t, XtceType::Num(_))));
         }
     }
 

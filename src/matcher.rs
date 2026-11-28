@@ -279,8 +279,10 @@ impl Matcher {
     ///
     /// # Arguments
     ///
-    /// * `prog` - The program given to start()
-    /// * `byte` - The byte
+    /// * `prog`    - The program given to start()
+    /// * `byte`    - The byte
+    /// * `anycase` - True for a letter to match the pattern in either
+    ///               case, as config anycase and the anycase option ask
     ///
     /// # Returns
     ///
@@ -288,7 +290,7 @@ impl Matcher {
     /// horn is still searching, so it is skipped; false if every thread
     /// failed on it, which leaves it for the next command and decides
     /// this one.
-    pub fn step(&mut self, prog: &Program, byte: u8) -> bool {
+    pub fn step(&mut self, prog: &Program, byte: u8, anycase: bool) -> bool {
         if self.decided {
             return false;
         }
@@ -307,7 +309,13 @@ impl Matcher {
                 let start = self.clist.starts[index];
                 index += 1;
                 let advances = match prog.insts()[pc as usize] {
-                    Inst::Byte(atom) => atom.matches(byte),
+                    // With anycase, a letter matches in either case
+                    Inst::Byte(atom) => {
+                        atom.matches(byte)
+                            || (anycase
+                                && byte.is_ascii_alphabetic()
+                                && atom.matches(byte ^ 0x20))
+                    }
                     Inst::Any => true,
                     _ => false,
                 };
@@ -672,7 +680,7 @@ mod tests {
         let stack_capacity = matcher.stack.capacity();
         matcher.start(&prog);
         for byte in input {
-            if matcher.is_decided() || !matcher.step(&prog, *byte) {
+            if matcher.is_decided() || !matcher.step(&prog, *byte, false) {
                 break;
             }
         }
@@ -855,7 +863,7 @@ mod tests {
         let mut matcher = Matcher::new(&sizing);
         matcher.start(&prog);
         for n in 0..300u32 {
-            matcher.step(&prog, (n % 200) as u8);
+            matcher.step(&prog, (n % 200) as u8, false);
         }
         let tail = matcher.looked_at();
         assert_eq!(tail.len(), super::TAIL_SIZE);

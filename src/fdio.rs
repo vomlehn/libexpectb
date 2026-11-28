@@ -915,7 +915,12 @@ impl Input for FdIo {
                     let flags = libc::MSG_TRUNC;
                     // SAFETY: buf is valid for buf.len() bytes
                     let n = unsafe {
-                        libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), flags)
+                        libc::recv(
+                            fd,
+                            buf.as_mut_ptr().cast(),
+                            buf.len(),
+                            flags,
+                        )
                     };
                     match n {
                         n if n < 0 => Err(std::io::Error::last_os_error()),
