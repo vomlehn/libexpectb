@@ -14,7 +14,9 @@ use lalrpop_util::ParseError;
 use crate::cmd::{Assign, Break, Call, CallArg, CallExpr, Cmd, Cmds, Cond,
     Config, CrcDecl, Exit, ExitStatus, ExpectContinue, Expect, If, Loop,
     MatchOptions, MatchOpt, Limit, Clause, Control, ControlArg, Memory as MemoryCmd,
-    PrintCmd, PrintTo, Send, Setting, Sleep, Source};
+    PrintCmd, PrintTo, Send, Setting, Sleep, Source, XtceSet, Pack, Unpack,
+    UnpackCmd};
+use crate::xtce::XtceRef;
 use crate::functions::CrcParams;
 use crate::value::{NameRef, Piece, PrintExpr, Value};
 use crate::expr::{BinOp, Num, Type};
@@ -193,6 +195,43 @@ Command: Result<Box<dyn Cmd>, ParsingError> = {
     <ControlCmd>,
     <MemoryCmd>,
     <SleepCmd>,
+    <XtceSetCmd>,
+    <UnpackStmt>,
+}
+
+// ${path} = value; sets an XTCE parameter's current value
+XtceSetCmd: Result<Box<dyn Cmd>, ParsingError> = {
+    <loc:@L> <x:XtceRef> Equals <vloc:@L> <items:Items> Semicolon=>? {
+        Ok(Ok(Box::new(XtceSet::new(x, value(items, vloc)?))))
+    },
+}
+
+// A bare unpack, which ends the script if the bytes don't decode
+UnpackStmt: Result<Box<dyn Cmd>, ParsingError> = {
+    <u:UnpackExpr> Semicolon=>Ok(Box::new(UnpackCmd(u))),
+}
+
+UnpackExpr: Unpack = {
+    Unpack <x:XtceRef> <loc:@L> <items:Items>=>? {
+        Ok(Unpack::new(x, value(items, loc)?))
+    },
+}
+
+// The path of an XTCE name, without its ${ and }
+XtceRef: XtceRef = {
+    <loc:@L> <x:XtceName>=>match x {
+        Tok::XtceName(x)=>XtceRef::new(&x[2..x.len() - 1], loc.lineno()),
+        _=>unreachable!(),
+    },
+}
+
+// The block of a pack: each entry of the container, by the name the
+// container gives it, and its value
+PackEntry: (XtceRef, crate::value::ValueExpr) = {
+    <loc:@L> <name:Id> Equals <vloc:@L> <items:Items> Semicolon=>? {
+        let name = match name { Tok::Id(n)=>n, _=>unreachable!() };
+        Ok((XtceRef::new(name, loc.lineno()), value(items, vloc)?))
+    },
 }
 
 // A block of commands in braces
@@ -359,6 +398,9 @@ Source: Result<Source, ParsingError> = {
         Ok(Source::Ask(true, max.unwrap_or_default(), prompt)),
     Config <name:ConfigName> Semicolon=>Ok(Source::ConfigGet(name.to_string())),
     PatternKw <pattern:ExpectExpr> Semicolon=>Ok(Source::Pattern(std::rc::Rc::new(pattern))),
+    Pack <x:XtceRef> <block:(LBrace <PackEntry*> RBrace)?> Semicolon=>
+        Ok(Source::Pack(Pack::new(x, block))),
+    <u:UnpackExpr> Semicolon=>Ok(Source::Unpack(u)),
 }
 
 // call f(...);, whose result isn't kept
@@ -457,6 +499,7 @@ Item: Item<'input> = {
     },
     <loc:@L> <call:CallExpr>=>
         Item::Operand(Piece::Call(Box::new(call), usize::MAX), loc),
+    <loc:@L> <x:XtceRef>=>Item::Operand(Piece::Xtce(x), loc),
     <loc:@L> <op:Operator>=>Item::Op(op, loc),
     <loc:@L> As <ty:Type>=>Item::As(ty, loc),
     <loc:@L> LParen <items:Items> RParen=>Item::Paren(items, loc),
@@ -1166,6 +1209,9 @@ extern {
         CaretEq=>Tok::CaretEq(_),
         ShlEq=>Tok::ShlEq(_),
         ShrEq=>Tok::ShrEq(_),
+        XtceName=>Tok::XtceName(_),
+        Pack=>Tok::Pack(_),
+        Unpack=>Tok::Unpack(_),
         Invalid=>Tok::Invalid(_),
     }
 }

@@ -399,6 +399,35 @@ for
 .Fn run ;
 those runs aren't checked, since such programs don't install the
 allocator.
+.Pp
+A script that names XTCE parameters and containers, written
+.Li ${/SC/Tlm/Temp} ,
+is compiled with
+.Fn libexpectb::parse::compile_with_xtce ,
+which takes, besides what
+.Fn compile_with
+does, an
+.Vt Option<&dyn libexpectb::xtce::Xtce>
+that the names are looked up in, and run with the same XTCE given to
+.Fn Expectb::set_xtce
+before
+.Fn execute .
+libexpectb doesn't read XTCE itself, so as not to depend on an XTCE
+codec: a program implements the
+.Vt Xtce
+trait with one, such as tcs-xtce's run-time codec.
+Its methods look a parameter, a container, or one of a container's
+entries up by its path, giving a handle, an
+.Vt XtceId ,
+and a parameter's
+.Vt XtceType ,
+a built-in number type or bytes of a longest length; and, given a
+handle, get and set a parameter's current value, an
+.Vt XtceValue ,
+pack a container from the current values, and unpack bytes as one,
+setting the current values of its parameters if they decode.
+.Pa test/ping-xtce
+in expectb's source implements it with tcs-xtce.
 .Sh RETURN VALUES
 .Fn eb_script_parse
 returns

@@ -12,6 +12,7 @@ use crate::send::SendExpr;
 use crate::value::{
     NameRef, NameType, Piece, PrintExpr, PrintPiece, Ty, Value, ValueExpr,
 };
+use crate::xtce::{XtceRef, XtceType, XtceValue};
 use crate::{BytesKind, Expectb, ExpectbExecutorError, Keep};
 use std::fmt;
 use std::io::{stderr, Write};
@@ -3324,6 +3325,11 @@ pub enum Source {
     ConfigGet(String),
     /// A pattern, shared with the name it is bound to
     Pattern(Rc<Pattern>),
+    /// An XTCE container, packed
+    Pack(Pack),
+    /// Bytes unpacked as an XTCE container: the bytes, or nomatch with
+    /// them if they don't decode
+    Unpack(Unpack),
 }
 
 /// `$name = ...;`: bind a name to a value.
@@ -3549,6 +3555,8 @@ impl fmt::Display for Assign {
             }
             Source::ConfigGet(name) => write!(f, "config {};", name),
             Source::Pattern(p) => write!(f, "pattern {};", p),
+            Source::Pack(p) => write!(f, "{};", p),
+            Source::Unpack(u) => write!(f, "{};", u),
         }
     }
 }
@@ -3569,6 +3577,7 @@ impl Cmd for Assign {
             }
             Source::Call(c) => c.bounded,
             Source::Ask(..) => self.max_len.is_some(),
+            Source::Pack(_) | Source::Unpack(_) => self.max_len.is_some(),
             Source::Loop(_)
             | Source::Env(..)
             | Source::ConfigGet(_)
@@ -3650,6 +3659,14 @@ impl Cmd for Assign {
                 return Ok(false);
             }
             Source::Pattern(p) => Value::Pattern(Rc::clone(p)),
+            Source::Pack(p) => {
+                p.pack_into(expectb, slot)?;
+                return Ok(false);
+            }
+            Source::Unpack(u) => {
+                u.unpack_into(expectb, Some(slot))?;
+                return Ok(false);
+            }
         };
         expectb.set_value(self.target.slot, value);
         Ok(false)
@@ -3733,6 +3750,8 @@ impl Cmd for Assign {
                 }
                 (NameType::Value, max)
             }
+            Source::Pack(p) => (NameType::Value, p.resolve_pack(r)),
+            Source::Unpack(u) => (NameType::Value, u.resolve_unpack(r)),
             Source::ConfigGet(name) => {
                 vty = Ty::Unknown;
                 if !SETTINGS.contains(&name.as_str())
@@ -4249,5 +4268,376 @@ impl Cmd for Memory {
         expectb.write_memory_report(&mut err, "since")?;
         writeln!(err)?;
         Ok(false)
+    }
+}
+
+/// Set an XTCE parameter's current value from a value worked out in the
+/// script: a number given the parameter's type, or bytes joined.
+///
+/// # Arguments
+///
+/// * `expectb` - The running script
+/// * `target`  - The parameter, resolved
+/// * `value`   - The value
+///
+/// # Errors
+///
+/// Returns an error if the value doesn't fit the parameter, or working it
+/// out fails.
+fn set_xtce(
+    expectb: &mut Expectb,
+    target: &XtceRef,
+    value: &ValueExpr,
+) -> Result<(), ExpectbExecutorError> {
+    value.run_calls(expectb)?;
+    let failed = |m: String| {
+        ExpectbExecutorError::AtLine(target.line, format!("{}: {}", target, m))
+    };
+    match target.ty.expect("internal error: XTCE name not resolved") {
+        XtceType::Num(t) => {
+            let n = value.number(expectb)?.fit(t).map_err(failed)?;
+            let mut xtce = expectb.take_xtce(target.line)?;
+            let result = xtce.set(target.id, XtceValue::Num(n));
+            expectb.put_xtce(xtce);
+            result.map_err(failed)
+        }
+        XtceType::Bytes(_) => {
+            let mut scratch = expectb.take_scratch();
+            let joined = value.join_into(expectb, &mut scratch);
+            let result = joined.and_then(|_| {
+                let mut xtce = expectb.take_xtce(target.line)?;
+                let set = xtce.set(target.id, XtceValue::Bytes(&scratch));
+                expectb.put_xtce(xtce);
+                set.map_err(failed)
+            });
+            expectb.put_scratch(scratch);
+            result
+        }
+    }
+}
+
+/// Resolve the parameter and the value of a setting of an XTCE parameter,
+/// reporting a value known not to fit its type.
+///
+/// # Arguments
+///
+/// * `r`      - The resolver
+/// * `target` - The parameter, resolved already
+/// * `value`  - The value
+fn resolve_xtce_value(
+    r: &mut Resolver,
+    target: &XtceRef,
+    value: &mut ValueExpr,
+) {
+    let info = match target.ty {
+        Some(XtceType::Bytes(_)) => {
+            let len = value.resolve_bytes(r);
+            if let Some(len) = len {
+                r.note_scratch(len);
+            }
+            return;
+        }
+        _ => value.resolve(r),
+    };
+    if let Some(XtceType::Num(t)) = target.ty {
+        check_typed(r, info.ty, Type::Num(t), value.line);
+    }
+}
+
+/// `${/SC/Tlm/Temp} = value;`: set an XTCE parameter's current value.
+#[derive(Clone, Debug)]
+pub struct XtceSet {
+    /// The parameter
+    target: XtceRef,
+    /// Its value
+    value: ValueExpr,
+}
+
+impl XtceSet {
+    /// Make a setting of an XTCE parameter.
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The parameter
+    /// * `value`  - Its value
+    ///
+    /// # Returns
+    ///
+    /// The command.
+    pub fn new(target: XtceRef, value: ValueExpr) -> XtceSet {
+        XtceSet { target, value }
+    }
+}
+
+impl fmt::Display for XtceSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} = {};", self.target, self.value)
+    }
+}
+
+impl Cmd for XtceSet {
+    /// The XTCE holds the value, in room of its own
+    fn runs_without_allocating(&self) -> bool {
+        true
+    }
+
+    fn execute(
+        &self,
+        expectb: &mut Expectb,
+    ) -> Result<bool, ExpectbExecutorError> {
+        set_xtce(expectb, &self.target, &self.value)?;
+        Ok(false)
+    }
+
+    fn resolve(&mut self, r: &mut Resolver) {
+        if r.xtce_parameter(&mut self.target).is_some() {
+            resolve_xtce_value(r, &self.target, &mut self.value);
+        } else {
+            self.value.resolve(r);
+        }
+    }
+}
+
+/// `pack ${container} { name = value; ... }`: pack an XTCE container from
+/// its parameters' current values, after setting those the block gives.
+#[derive(Clone, Debug)]
+pub struct Pack {
+    /// The container
+    container: XtceRef,
+    /// The entries the block sets, each with its value
+    entries: Vec<(XtceRef, ValueExpr)>,
+    /// Whether the block is written
+    block: bool,
+}
+
+impl Pack {
+    /// Make a packing of a container.
+    ///
+    /// # Arguments
+    ///
+    /// * `container` - The container
+    /// * `entries`   - The entries the block sets, each with its value, or
+    ///                 None for no block
+    ///
+    /// # Returns
+    ///
+    /// The packing.
+    pub fn new(
+        container: XtceRef,
+        entries: Option<Vec<(XtceRef, ValueExpr)>>,
+    ) -> Pack {
+        Pack {
+            container,
+            block: entries.is_some(),
+            entries: entries.unwrap_or_default(),
+        }
+    }
+
+    /// Resolve the container and the block's entries.
+    ///
+    /// # Arguments
+    ///
+    /// * `r` - The resolver
+    ///
+    /// # Returns
+    ///
+    /// The most bytes it packs into, if that is known.
+    fn resolve_pack(&mut self, r: &mut Resolver) -> Option<Size> {
+        let max = r.xtce_container(&mut self.container);
+        for (name, value) in &mut self.entries {
+            match max.is_some() && r.xtce_entry(&self.container, name).is_some()
+            {
+                true => resolve_xtce_value(r, name, value),
+                false => {
+                    value.resolve(r);
+                }
+            }
+        }
+        let max = max.flatten().map(|n| Size::bytes(n as u64));
+        if let Some(max) = max {
+            r.note_scratch(max);
+        }
+        max
+    }
+
+    /// Set the block's entries, then pack the container into a slot.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    /// * `slot`    - The slot
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a value doesn't fit, or the container can't be
+    /// packed.
+    fn pack_into(
+        &self,
+        expectb: &mut Expectb,
+        slot: usize,
+    ) -> Result<(), ExpectbExecutorError> {
+        for (name, value) in &self.entries {
+            set_xtce(expectb, name, value)?;
+        }
+        let line = self.container.line;
+        let mut xtce = expectb.take_xtce(line)?;
+        let mut scratch = expectb.take_scratch();
+        let packed = xtce.pack(self.container.id, &mut scratch);
+        expectb.put_xtce(xtce);
+        if packed.is_ok() {
+            expectb.store_bytes(slot, BytesKind::Bytes, &scratch);
+        }
+        expectb.put_scratch(scratch);
+        packed.map_err(|m| {
+            ExpectbExecutorError::AtLine(
+                line,
+                format!("{} can't be packed: {}", self.container, m),
+            )
+        })
+    }
+}
+
+impl fmt::Display for Pack {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "pack {}", self.container)?;
+        if self.block {
+            write!(f, " {{")?;
+            for (name, value) in &self.entries {
+                write!(f, " {} = {};", name.path, value)?;
+            }
+            write!(f, " }}")?;
+        }
+        Ok(())
+    }
+}
+
+/// `unpack ${container} value;`: unpack bytes as an XTCE container,
+/// setting its parameters' current values if they decode.
+#[derive(Clone, Debug)]
+pub struct Unpack {
+    /// The container
+    container: XtceRef,
+    /// The bytes
+    value: ValueExpr,
+}
+
+impl Unpack {
+    /// Make an unpacking.
+    ///
+    /// # Arguments
+    ///
+    /// * `container` - The container
+    /// * `value`     - The bytes
+    ///
+    /// # Returns
+    ///
+    /// The unpacking.
+    pub fn new(container: XtceRef, value: ValueExpr) -> Unpack {
+        Unpack { container, value }
+    }
+
+    /// Resolve the container and the bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `r` - The resolver
+    ///
+    /// # Returns
+    ///
+    /// The longest the bytes can be, if that is known.
+    fn resolve_unpack(&mut self, r: &mut Resolver) -> Option<Size> {
+        r.xtce_container(&mut self.container);
+        let len = self.value.resolve_bytes(r);
+        if let Some(len) = len {
+            r.note_scratch(len);
+        }
+        len
+    }
+
+    /// Unpack the bytes, and store them in a slot: of kind bytes if they
+    /// decode, and nomatch if they don't.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    /// * `slot`    - The slot, or None for a bare unpack, which fails if
+    ///               the bytes don't decode
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if working out the bytes fails, or, for a bare
+    /// unpack, if they don't decode.
+    fn unpack_into(
+        &self,
+        expectb: &mut Expectb,
+        slot: Option<usize>,
+    ) -> Result<(), ExpectbExecutorError> {
+        self.value.run_calls(expectb)?;
+        let line = self.container.line;
+        let mut scratch = expectb.take_scratch();
+        let result =
+            self.value.join_into(expectb, &mut scratch).and_then(|_| {
+                let mut xtce = expectb.take_xtce(line)?;
+                let unpacked = xtce.unpack(self.container.id, &scratch);
+                expectb.put_xtce(xtce);
+                Ok(unpacked)
+            });
+        let outcome = match result {
+            Err(e) => Err(e),
+            Ok(unpacked) => {
+                match (slot, &unpacked) {
+                    (Some(slot), Ok(())) => {
+                        expectb.store_bytes(slot, BytesKind::Bytes, &scratch)
+                    }
+                    (Some(slot), Err(_)) => {
+                        expectb.store_bytes(slot, BytesKind::NoMatch, &scratch)
+                    }
+                    (None, _) => {}
+                }
+                match (slot, unpacked) {
+                    (None, Err(m)) => Err(ExpectbExecutorError::AtLine(
+                        line,
+                        format!("the bytes aren't a {}: {}", self.container, m),
+                    )),
+                    _ => Ok(()),
+                }
+            }
+        };
+        expectb.put_scratch(scratch);
+        outcome
+    }
+}
+
+impl fmt::Display for Unpack {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "unpack {} {}", self.container, self.value)
+    }
+}
+
+impl fmt::Display for UnpackCmd {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{};", self.0)
+    }
+}
+
+/// A bare `unpack ...;`, which ends the script if the bytes don't decode.
+#[derive(Clone, Debug)]
+pub struct UnpackCmd(pub Unpack);
+
+impl Cmd for UnpackCmd {
+    fn runs_without_allocating(&self) -> bool {
+        true
+    }
+
+    fn execute(
+        &self,
+        expectb: &mut Expectb,
+    ) -> Result<bool, ExpectbExecutorError> {
+        self.0.unpack_into(expectb, None)?;
+        Ok(false)
+    }
+
+    fn resolve(&mut self, r: &mut Resolver) {
+        self.0.resolve_unpack(r);
     }
 }

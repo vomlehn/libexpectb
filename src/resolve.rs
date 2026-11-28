@@ -322,6 +322,8 @@ struct Binding {
 
 /// The state of resolving a script's names.
 pub struct Resolver<'f> {
+    /// The XTCE the script's `${...}` names are looked up in, if any
+    xtce: Option<&'f dyn crate::xtce::Xtce>,
     /// The longest value each slot was found to hold by the pass before,
     /// by slot: a slot is never given less, so that what reads a slot's
     /// size before a later assignment widens it sees the widest
@@ -388,6 +390,7 @@ impl<'f> Resolver<'f> {
     /// The resolver.
     pub fn new(functions: &'f Functions, overrides: Overrides) -> Resolver<'f> {
         Resolver {
+            xtce: None,
             floor: Vec::new(),
             frames: vec![Vec::new()],
             crcs: vec![Vec::new()],
@@ -473,6 +476,135 @@ impl<'f> Resolver<'f> {
     pub fn with_floor(mut self, floor: Vec<Option<Size>>) -> Resolver<'f> {
         self.floor = floor;
         self
+    }
+
+    /// Look the script's `${...}` names up in an XTCE.
+    ///
+    /// # Arguments
+    ///
+    /// * `xtce` - The XTCE, or None if there is none
+    ///
+    /// # Returns
+    ///
+    /// The resolver.
+    pub fn with_xtce(
+        mut self,
+        xtce: Option<&'f dyn crate::xtce::Xtce>,
+    ) -> Resolver<'f> {
+        self.xtce = xtce;
+        self
+    }
+
+    /// Give the XTCE the script's names are looked up in, reporting it if
+    /// there is none.
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - The name, for the error
+    ///
+    /// # Returns
+    ///
+    /// The XTCE, or None.
+    fn xtce_for(
+        &mut self,
+        x: &crate::xtce::XtceRef,
+    ) -> Option<&'f dyn crate::xtce::Xtce> {
+        if self.xtce.is_none() {
+            self.error(
+                x.line,
+                &format!(
+                    "{} is an XTCE name, but no XTCE document was given",
+                    x
+                ),
+            );
+        }
+        self.xtce
+    }
+
+    /// Resolve an XTCE parameter's name.
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - The name, whose handle and type are set
+    ///
+    /// # Returns
+    ///
+    /// The type of its value, or None if it isn't a parameter.
+    pub fn xtce_parameter(
+        &mut self,
+        x: &mut crate::xtce::XtceRef,
+    ) -> Option<crate::xtce::XtceType> {
+        let xtce = self.xtce_for(x)?;
+        match xtce.parameter(&x.path) {
+            Ok((id, ty)) => {
+                x.id = id;
+                x.ty = Some(ty);
+                Some(ty)
+            }
+            Err(message) => {
+                self.error(x.line, &format!("{}: {}", x, message));
+                None
+            }
+        }
+    }
+
+    /// Resolve an XTCE container's name.
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - The name, whose handle is set
+    ///
+    /// # Returns
+    ///
+    /// The most bytes it packs into, if that is known, or None if it
+    /// isn't a container.
+    pub fn xtce_container(
+        &mut self,
+        x: &mut crate::xtce::XtceRef,
+    ) -> Option<Option<usize>> {
+        let xtce = self.xtce_for(x)?;
+        match xtce.container(&x.path) {
+            Ok((id, max)) => {
+                x.id = id;
+                Some(max)
+            }
+            Err(message) => {
+                self.error(x.line, &format!("{}: {}", x, message));
+                None
+            }
+        }
+    }
+
+    /// Resolve the name of one of an XTCE container's entries.
+    ///
+    /// # Arguments
+    ///
+    /// * `container` - The container, resolved
+    /// * `x`         - The entry's name, whose handle and type are set
+    ///
+    /// # Returns
+    ///
+    /// The type of its value, or None if the container has no such entry.
+    pub fn xtce_entry(
+        &mut self,
+        container: &crate::xtce::XtceRef,
+        x: &mut crate::xtce::XtceRef,
+    ) -> Option<crate::xtce::XtceType> {
+        let xtce = self.xtce_for(x)?;
+        match xtce.entry(container.id, &x.path) {
+            Ok((id, ty)) => {
+                x.id = id;
+                x.ty = Some(ty);
+                Some(ty)
+            }
+            Err(message) => {
+                self.error(
+                    x.line,
+                    &format!("{} in {}: {}", x.path, container, message),
+                );
+                None
+            }
+        }
     }
 
     /// Give the longest value each slot holds, of every kind, to start

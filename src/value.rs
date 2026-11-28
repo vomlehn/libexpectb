@@ -334,6 +334,8 @@ pub enum Piece {
     /// A call, with the slot its result is stored in when the expression
     /// is worked out
     Call(Box<CallExpr>, usize),
+    /// An XTCE parameter's current value
+    Xtce(crate::xtce::XtceRef),
 }
 
 /// How tightly a piece that is no operator binds
@@ -543,6 +545,7 @@ impl fmt::Display for Piece {
             }
             Piece::Group(v) => write!(f, "({})", v),
             Piece::Call(c, _) => write!(f, "{}", c),
+            Piece::Xtce(x) => write!(f, "{}", x),
         }
     }
 }
@@ -756,6 +759,29 @@ impl ValueExpr {
         match self.pieces.as_slice() {
             [piece] => truth(piece, expectb, self.line),
             _ => Err(at(self.line, "a bool is wanted, not bytes".to_string())),
+        }
+    }
+
+    /// Work out a value that must be a number.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    ///
+    /// # Returns
+    ///
+    /// The number.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if it isn't a number, or working it out fails.
+    pub(crate) fn number(
+        &self,
+        expectb: &Expectb,
+    ) -> Result<Num, ExpectbExecutorError> {
+        match self.pieces.as_slice() {
+            [piece] => num(piece, expectb, self.line),
+            _ => Err(at(self.line, "a number is wanted, not bytes".into())),
         }
     }
 
@@ -1493,6 +1519,13 @@ pub(crate) fn eval<'a>(
         Piece::Literal(b) => Ev::Bytes(BytesEv::flat(b)),
         Piece::Name(name) => value_ev(name.get(expectb)),
         Piece::Call(_, slot) => value_ev(expectb.value(*slot)),
+        Piece::Xtce(x) => match expectb.xtce_get(x.id) {
+            Some(crate::xtce::XtceValue::Num(n)) => Ev::Num(n),
+            Some(crate::xtce::XtceValue::Bytes(b)) => {
+                Ev::Bytes(BytesEv::flat(b))
+            }
+            None => return Err(at(x.line, format!("{} has no value yet", x))),
+        },
         Piece::Kind(kind) => Ev::Other(kind),
         Piece::Number(n) => Ev::Num(*n),
         Piece::Unary(op, x, l) => {
@@ -2108,6 +2141,16 @@ fn resolve_piece(piece: &mut Piece, r: &mut Resolver) -> Info {
         },
         Piece::Kind(_) => Info::new(Ty::Other, Some(Size::default())),
         Piece::Number(n) => Info::new(Ty::Num(n.kind), num_len(n.kind)),
+        Piece::Xtce(x) => match r.xtce_parameter(x) {
+            Some(crate::xtce::XtceType::Num(t)) => {
+                let kind = NumKind::Typed(t);
+                Info::new(Ty::Num(kind), num_len(kind))
+            }
+            Some(crate::xtce::XtceType::Bytes(n)) => {
+                Info::new(Ty::Bytes, Some(Size::bytes(n as u64)))
+            }
+            None => Info::new(Ty::Unknown, Some(Size::default())),
+        },
         Piece::Call(call, slot) => {
             let max_len = call.resolve(r);
             *slot = r.new_slot(crate::value::NameType::Value, max_len);

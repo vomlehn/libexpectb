@@ -1,0 +1,195 @@
+//! What a script's XTCE comes from: a program that runs scripts naming
+//! XTCE parameters and containers, written `${/SC/Tlm/Temp}`, gives
+//! libexpectb an [`Xtce`], which reads the XTCE document, resolves the
+//! names, holds each parameter's current value, and packs and unpacks
+//! containers. libexpectb itself doesn't read XTCE, so that it doesn't
+//! depend on an XTCE codec; a program implements this trait with one,
+//! such as tcs-xtce's run-time codec.
+//!
+//! A script is compiled with the Xtce borrowed, to look its names up,
+//! and run with it owned, to use them.
+
+use crate::expr::{Num, NumType};
+
+/// A handle for a parameter, or a container, that an [`Xtce`] gives when
+/// a name is looked up, and takes back to use it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct XtceId(pub usize);
+
+/// The type of a parameter's value, as a script holds it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum XtceType {
+    /// A number of a built-in type, with the size and byte order of its
+    /// encoding
+    Num(NumType),
+    /// Bytes, of at most this many
+    Bytes(usize),
+}
+
+/// A parameter's value, as a script gives or reads it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum XtceValue<'a> {
+    /// A number, of the parameter's type
+    Num(Num),
+    /// Bytes
+    Bytes(&'a [u8]),
+}
+
+/// What a script's XTCE comes from: names, current values, and packing
+/// and unpacking. A name is an absolute XTCE path, such as
+/// `/SC/Tlm/Temp`, or one relative to the top, such as `SC/Tlm/Temp`,
+/// resolved by XTCE's own rules.
+pub trait Xtce {
+    /// Look a parameter up.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Its path
+    ///
+    /// # Returns
+    ///
+    /// Its handle and the type of its value.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if there is no such parameter, or its type is
+    /// one a script can't hold.
+    fn parameter(&self, path: &str) -> Result<(XtceId, XtceType), String>;
+
+    /// Look a container up.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Its path
+    ///
+    /// # Returns
+    ///
+    /// Its handle, and the most bytes it packs into, if that is known.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if there is no such container.
+    fn container(&self, path: &str) -> Result<(XtceId, Option<usize>), String>;
+
+    /// Look up one of a container's entries, by the name its entry list,
+    /// or one of the containers it restricts, gives it.
+    ///
+    /// # Arguments
+    ///
+    /// * `container` - The container's handle
+    /// * `name`      - The entry's name
+    ///
+    /// # Returns
+    ///
+    /// The handle of the parameter it is, and the type of its value.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if the container has no such entry.
+    fn entry(
+        &self,
+        container: XtceId,
+        name: &str,
+    ) -> Result<(XtceId, XtceType), String>;
+
+    /// Give a parameter's current value.
+    ///
+    /// # Arguments
+    ///
+    /// * `parameter` - Its handle
+    ///
+    /// # Returns
+    ///
+    /// The value, or None if it has none yet.
+    fn get(&self, parameter: XtceId) -> Option<XtceValue<'_>>;
+
+    /// Set a parameter's current value.
+    ///
+    /// # Arguments
+    ///
+    /// * `parameter` - Its handle
+    /// * `value`     - The value
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if the value doesn't fit the parameter.
+    fn set(
+        &mut self,
+        parameter: XtceId,
+        value: XtceValue<'_>,
+    ) -> Result<(), String>;
+
+    /// Pack a container from its parameters' current values, the codec
+    /// filling in what the XTCE fixes, such as restriction criteria.
+    ///
+    /// # Arguments
+    ///
+    /// * `container` - Its handle
+    /// * `out`       - Where the bytes go, cleared first
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if a value is missing or doesn't fit.
+    fn pack(
+        &mut self,
+        container: XtceId,
+        out: &mut Vec<u8>,
+    ) -> Result<(), String>;
+
+    /// Unpack bytes as a container, or as one of those that restrict it,
+    /// setting the current value of every parameter it holds if they
+    /// decode, and of none if they don't.
+    ///
+    /// # Arguments
+    ///
+    /// * `container` - Its handle
+    /// * `bytes`     - The bytes, which must be exactly one container
+    ///
+    /// # Errors
+    ///
+    /// Returns a message saying why they don't decode.
+    fn unpack(&mut self, container: XtceId, bytes: &[u8])
+        -> Result<(), String>;
+}
+
+/// A use of an XTCE name in a script, resolved to its handle when the
+/// script is parsed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct XtceRef {
+    /// The path, as the script writes it, between `${` and `}`
+    pub path: String,
+    /// The line it is on
+    pub line: usize,
+    /// Its handle, once resolved
+    pub id: XtceId,
+    /// The type of a parameter's value, once resolved; None for a
+    /// container
+    pub ty: Option<XtceType>,
+}
+
+impl XtceRef {
+    /// Make a use of an XTCE name, not yet resolved.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The path
+    /// * `line` - The line it is on
+    ///
+    /// # Returns
+    ///
+    /// The use.
+    pub fn new(path: &str, line: usize) -> XtceRef {
+        XtceRef {
+            path: path.to_string(),
+            line,
+            id: XtceId(usize::MAX),
+            ty: None,
+        }
+    }
+}
+
+impl std::fmt::Display for XtceRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "${{{}}}", self.path)
+    }
+}

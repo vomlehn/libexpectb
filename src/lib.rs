@@ -42,6 +42,7 @@ pub mod resolve;
 pub mod send;
 pub mod socket;
 pub mod value;
+pub mod xtce;
 
 use crate::functions::Functions;
 use crate::value::Value;
@@ -84,6 +85,9 @@ pub struct Expectb {
     keep_timer: bool,
     /// The value of each name the script binds, by slot
     values: Vec<Value>,
+    /// The XTCE the script's `${...}` names come from, if the program
+    /// gave one
+    xtce: Option<Box<dyn xtce::Xtce>>,
     /// The functions the script may call
     functions: Functions,
     /// The bytes consumed by the command matching now, kept when it
@@ -502,6 +506,7 @@ impl Expectb {
             log_user: false,
             keep_timer: false,
             values,
+            xtce: None,
             functions: Functions::builtin(),
             capture: Vec::new(),
             spare: vec![Vec::new(); slots],
@@ -869,6 +874,68 @@ impl Expectb {
     /// # Returns
     ///
     /// The value.
+    /// Give the script the XTCE its `${...}` names come from: the one it
+    /// was compiled with.
+    ///
+    /// # Arguments
+    ///
+    /// * `xtce` - The XTCE
+    pub fn set_xtce(&mut self, xtce: Box<dyn xtce::Xtce>) {
+        self.xtce = Some(xtce);
+    }
+
+    /// Give an XTCE parameter's current value.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The parameter's handle
+    ///
+    /// # Returns
+    ///
+    /// The value, or None if it has none, or there is no XTCE.
+    pub(crate) fn xtce_get(
+        &self,
+        id: xtce::XtceId,
+    ) -> Option<xtce::XtceValue<'_>> {
+        self.xtce.as_ref()?.get(id)
+    }
+
+    /// Take the XTCE out, to use it while the script's values are worked
+    /// out; put_xtce() puts it back.
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The line using it, for the error
+    ///
+    /// # Returns
+    ///
+    /// The XTCE.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the program gave none.
+    pub(crate) fn take_xtce(
+        &mut self,
+        line: usize,
+    ) -> Result<Box<dyn xtce::Xtce>, ExpectbExecutorError> {
+        self.xtce.take().ok_or_else(|| {
+            ExpectbExecutorError::AtLine(
+                line,
+                "the script uses XTCE, but no XTCE was given to run it with"
+                    .to_string(),
+            )
+        })
+    }
+
+    /// Put back the XTCE take_xtce() took.
+    ///
+    /// # Arguments
+    ///
+    /// * `xtce` - The XTCE
+    pub(crate) fn put_xtce(&mut self, xtce: Box<dyn xtce::Xtce>) {
+        self.xtce = Some(xtce);
+    }
+
     pub fn value(&self, slot: usize) -> &Value {
         &self.values[slot]
     }
@@ -2379,6 +2446,203 @@ mod tests {
             Err(e) => panic!("{}", e),
             Ok(_) => panic!("overriding compiled"),
         }
+    }
+
+    /// An XTCE of one container, /M/Msg: a u16be, /M/Seq, then two bytes,
+    /// /M/Data. It unpacks four bytes whose first isn't ff.
+    #[derive(Default)]
+    struct MockXtce {
+        /// /M/Seq's current value
+        seq: Option<crate::expr::Num>,
+        /// /M/Data's current value
+        data: Option<Vec<u8>>,
+    }
+
+    impl crate::xtce::Xtce for MockXtce {
+        fn parameter(
+            &self,
+            path: &str,
+        ) -> Result<(crate::xtce::XtceId, crate::xtce::XtceType), String>
+        {
+            use crate::xtce::{XtceId, XtceType};
+            match path {
+                "/M/Seq" => Ok((
+                    XtceId(0),
+                    XtceType::Num(crate::expr::NumType::parse("u16be").unwrap()),
+                )),
+                "/M/Data" => Ok((XtceId(1), XtceType::Bytes(2))),
+                _ => Err("no such parameter".to_string()),
+            }
+        }
+
+        fn container(
+            &self,
+            path: &str,
+        ) -> Result<(crate::xtce::XtceId, Option<usize>), String> {
+            match path {
+                "/M/Msg" => Ok((crate::xtce::XtceId(2), Some(4))),
+                _ => Err("no such container".to_string()),
+            }
+        }
+
+        fn entry(
+            &self,
+            _container: crate::xtce::XtceId,
+            name: &str,
+        ) -> Result<(crate::xtce::XtceId, crate::xtce::XtceType), String>
+        {
+            self.parameter(&format!("/M/{}", name))
+        }
+
+        fn get(
+            &self,
+            parameter: crate::xtce::XtceId,
+        ) -> Option<crate::xtce::XtceValue<'_>> {
+            use crate::xtce::XtceValue;
+            match parameter.0 {
+                0 => self.seq.map(XtceValue::Num),
+                _ => self.data.as_deref().map(XtceValue::Bytes),
+            }
+        }
+
+        fn set(
+            &mut self,
+            parameter: crate::xtce::XtceId,
+            value: crate::xtce::XtceValue<'_>,
+        ) -> Result<(), String> {
+            use crate::xtce::XtceValue;
+            match (parameter.0, value) {
+                (0, XtceValue::Num(n)) => self.seq = Some(n),
+                (1, XtceValue::Bytes(b)) if b.len() == 2 => {
+                    self.data = Some(b.to_vec())
+                }
+                _ => return Err("doesn't fit".to_string()),
+            }
+            Ok(())
+        }
+
+        fn pack(
+            &mut self,
+            _container: crate::xtce::XtceId,
+            out: &mut Vec<u8>,
+        ) -> Result<(), String> {
+            let mut word = [0u8; 8];
+            let seq = self.seq.ok_or("no Seq")?;
+            seq.encode(&mut word)?;
+            out.clear();
+            out.extend_from_slice(&word[..2]);
+            out.extend_from_slice(self.data.as_deref().ok_or("no Data")?);
+            Ok(())
+        }
+
+        fn unpack(
+            &mut self,
+            _container: crate::xtce::XtceId,
+            bytes: &[u8],
+        ) -> Result<(), String> {
+            if bytes.len() != 4 || bytes[0] == 0xff {
+                return Err("not a Msg".to_string());
+            }
+            let t = crate::expr::NumType::parse("u16be").unwrap();
+            self.seq = Some(crate::expr::Num::decode(&bytes[..2], t)?);
+            self.data = Some(bytes[2..].to_vec());
+            Ok(())
+        }
+    }
+
+    /// Compile a script with MockXtce.
+    ///
+    /// # Arguments
+    ///
+    /// * `script` - The script
+    ///
+    /// # Returns
+    ///
+    /// The commands, or the error.
+    fn compile_xtce(script: &str) -> Result<Cmds, String> {
+        crate::parse::compile_with_xtce(
+            script,
+            &crate::parse::CompileOptions::default(),
+            &crate::functions::Functions::builtin(),
+            &[],
+            Some(&MockXtce::default()),
+        )
+        .map(|c| c.cmds)
+        .map_err(|e| e.to_string())
+    }
+
+    /// Run a script with MockXtce and the given input chunks.
+    ///
+    /// # Arguments
+    ///
+    /// * `script` - The script
+    /// * `input`  - The chunks each read returns
+    ///
+    /// # Returns
+    ///
+    /// The result and everything that was sent.
+    fn run_xtce(
+        script: &str,
+        input: Vec<&[u8]>,
+    ) -> (Result<crate::Ending, ExpectbExecutorError>, Vec<u8>) {
+        let output = Rc::new(RefCell::new(Vec::new()));
+        let io = MockIo {
+            input: input.into_iter().map(|c| Some(c.to_vec())).collect(),
+            output: output.clone(),
+        };
+        let cmds = compile_xtce(script).unwrap();
+        let mut expectb =
+            Expectb::new(Box::new(io), cmds, &test_options(None)).unwrap();
+        expectb.set_xtce(Box::new(MockXtce::default()));
+        let result = expectb.execute();
+        let output = output.borrow().clone();
+        (result, output)
+    }
+
+    #[test]
+    fn test_xtce() {
+        // Parameters are set and read, a container packed from them and
+        // what came unpacked into them
+        let (result, output) = run_xtce(
+            "${/M/Seq} = 0x0102; $m = pack ${/M/Msg} { Data = \"ab\"; }; \
+             send $m; $n = ${/M/Seq} + 1; send $n; \
+             $raw = expect .{4}; $r = unpack ${/M/Msg} $raw; \
+             if $r != nomatch && ${/M/Seq} == 7 { send ${/M/Data}; } \
+             $bad = expect .{4}; $r = unpack ${/M/Msg} $bad; \
+             if $r == nomatch { send \"n\"; } \
+             unpack ${/M/Msg} $bad;",
+            vec![b"\x00\x07xy", b"\xff\x00\x00\x00"],
+        );
+        assert_eq!(output, b"\x01\x02ab\x01\x03xyn");
+        let message = format!("{:?}", result);
+        assert!(message.contains("aren't a ${/M/Msg}"), "{}", message);
+        // Errors found when the script is parsed
+        for (script, want) in [
+            ("${/M/Nope} = 1;", "no such parameter"),
+            ("$x = pack ${/M/Nope};", "no such container"),
+            ("$x = pack ${/M/Msg} { Nope = 1; };", "Nope in ${/M/Msg}"),
+            ("${/M/Seq} = \"a\";", "can't be given the type u16be"),
+            ("send ${/M/Seq} + 1.5;", "can't meet"),
+        ] {
+            let message = compile_xtce(script).err().unwrap();
+            assert!(message.contains(want), "{}: {}", script, message);
+        }
+        // With no XTCE, an XTCE name is an error
+        let message = crate::parse::compile_with_options(
+            "${/M/Seq} = 1;",
+            &crate::parse::CompileOptions::default(),
+            &[],
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(message.contains("no XTCE document was given"), "{}", message);
+        // Commands are written back as they are written
+        let script = "${/M/Seq} = 1;\n$m = pack ${/M/Msg} { Data = \"ab\"; };\
+                      \nunpack ${/M/Msg} $m;";
+        let once = compile_xtce(script).unwrap().to_string();
+        assert_eq!(compile_xtce(&once).unwrap().to_string(), once);
+        assert!(once.contains("pack ${/M/Msg} { Data = hex [61 62]; }"), "{}", once);
     }
 
     /// The counting allocator, for the tests of --mem-alloc

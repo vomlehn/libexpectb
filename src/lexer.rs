@@ -138,6 +138,12 @@ pub enum Tok<'input> {
     LBracket(&'input str),
     /// `as`, a conversion
     As(&'input str),
+    /// `${path}`, an XTCE name, with its `${` and `}`
+    XtceName(&'input str),
+    /// `pack`
+    Pack(&'input str),
+    /// `unpack`
+    Unpack(&'input str),
     /// `+=`
     PlusEq(&'input str),
     /// `-=`
@@ -419,6 +425,9 @@ impl<'input> fmt::Display for Tok<'input> {
             | Tok::DotDotEq(token)
             | Tok::LBracket(token)
             | Tok::As(token)
+            | Tok::XtceName(token)
+            | Tok::Pack(token)
+            | Tok::Unpack(token)
             | Tok::PlusEq(token)
             | Tok::MinusEq(token)
             | Tok::StarEq(token)
@@ -479,8 +488,7 @@ pub enum LexicalError<'input> {
     )]
     ReservedInPrint(char, TokLoc<'input>),
     #[error(
-        "{0}XTCE names, written ${{...}}, need an XTCE document, which \
-         isn't supported yet"
+        "{0}An XTCE name, written ${{...}}, ends with }} on the same line"
     )]
     XtceName(TokLoc<'input>),
     #[error("{1}The environment variable {0} isn't set")]
@@ -1142,6 +1150,8 @@ impl<'input> Lexer<'input> {
             "expect_tty_secret" => Tok::ExpectTtySecret(self.token()),
             "break" => Tok::Break(self.token()),
             "as" => Tok::As(self.token()),
+            "pack" => Tok::Pack(self.token()),
+            "unpack" => Tok::Unpack(self.token()),
             "call" => Tok::Call(self.token()),
             "crc" => Tok::Crc(self.token()),
             "else" => Tok::Else(self.token()),
@@ -1489,9 +1499,31 @@ impl<'input> Iterator for Lexer<'input> {
                                 )),
                             }));
                         }
+                        // ${path} is an XTCE name, which runs to the }
                         Some('{') => {
+                            self.discard_char();
+                            loop {
+                                match self.cur_char() {
+                                    Some('}') => break,
+                                    None | Some('\n') => {
+                                        return Some(ParserItem::from(
+                                            LexerItem {
+                                                res: Err(
+                                                    LexicalError::XtceName(
+                                                        self.tok_loc(),
+                                                    ),
+                                                ),
+                                            },
+                                        ))
+                                    }
+                                    Some(_) => self.discard_char(),
+                                }
+                            }
+                            self.discard_char();
+                            self.cur_char(); // Move cur_loc past the token
                             return Some(ParserItem::from(LexerItem {
-                                res: Err(LexicalError::XtceName(
+                                res: Ok((
+                                    Tok::XtceName(self.token()),
                                     self.tok_loc(),
                                 )),
                             }));

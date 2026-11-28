@@ -197,6 +197,38 @@ pub fn compile_with(
     functions: &Functions,
     variables: &[(&str, Value)],
 ) -> Result<Compiled, CompileError> {
+    compile_with_xtce(input, options, functions, variables, None)
+}
+
+/// Compile a script that may name XTCE parameters and containers, as
+/// compile_with() does, looking its `${...}` names up in an XTCE. The
+/// script is then run with the same XTCE, given with
+/// Expectb::set_xtce().
+///
+/// # Arguments
+///
+/// * `input`     - The text of the script
+/// * `options`   - How it is compiled
+/// * `functions` - The functions it may call
+/// * `variables` - The variables it starts with
+/// * `xtce`      - The XTCE its names come from, or None for none, so
+///                 that naming one is an error
+///
+/// # Returns
+///
+/// The compiled script.
+///
+/// # Errors
+///
+/// As compile_with(), and `Resolve` for an XTCE name the XTCE doesn't
+/// have.
+pub fn compile_with_xtce(
+    input: &str,
+    options: &CompileOptions,
+    functions: &Functions,
+    variables: &[(&str, Value)],
+    xtce: Option<&dyn crate::xtce::Xtce>,
+) -> Result<Compiled, CompileError> {
     let mut checked = Vec::with_capacity(variables.len());
     for (name, value) in variables {
         checked.push((variable_name(name)?, value.clone()));
@@ -211,7 +243,8 @@ pub fn compile_with(
         Ok(Ok(cmds)) => cmds,
     };
     let mut cmds = cmds;
-    let resolver = resolve_settled(&mut cmds, functions, options, &checked);
+    let resolver =
+        resolve_settled(&mut cmds, functions, xtce, options, &checked);
     cmds.set_match_limit(options.max_match_memory);
     if !resolver.errors().is_empty() {
         return Err(CompileError::Resolve(resolver.errors().join("\n")));
@@ -243,6 +276,7 @@ const MAX_PASSES: usize = 8;
 ///
 /// * `cmds`      - The script
 /// * `functions` - The functions it may call
+/// * `xtce`      - The XTCE its names come from, if any
 /// * `options`   - How it is compiled
 /// * `variables` - The variables given to it
 ///
@@ -252,13 +286,15 @@ const MAX_PASSES: usize = 8;
 fn resolve_settled<'f>(
     cmds: &mut Cmds,
     functions: &'f Functions,
+    xtce: Option<&'f dyn crate::xtce::Xtce>,
     options: &CompileOptions,
     variables: &[(&str, Value)],
 ) -> Resolver<'f> {
     let mut floor = Vec::new();
     for pass in 0.. {
         let mut resolver = Resolver::new(functions, options.overrides)
-            .with_floor(floor.clone());
+            .with_floor(floor.clone())
+            .with_xtce(xtce);
         cmds.resolve_script(&mut resolver, variables);
         let lens = resolver.slot_lens();
         if lens == floor || !resolver.errors().is_empty() {
