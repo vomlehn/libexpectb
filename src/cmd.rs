@@ -2,6 +2,7 @@
 //! displayed in script syntax, resolved once the script is parsed, so
 //! that its names are bound to slots and its calls checked, and executed.
 
+use crate::expr::{BinOp, NumKind, Type};
 use crate::functions::{crc_call, Arg, ArgKind, Context, CrcParams, MAX_ARGS};
 use crate::matcher::{MatchSizing, Outcome};
 use crate::nfa::Program;
@@ -9,7 +10,7 @@ use crate::pattern::Pattern;
 use crate::resolve::{self, FunctionRef, Resolver, RunRoom, Size};
 use crate::send::SendExpr;
 use crate::value::{
-    NameRef, NameType, Piece, PrintExpr, PrintPiece, Value, ValueExpr,
+    NameRef, NameType, Piece, PrintExpr, PrintPiece, Ty, Value, ValueExpr,
 };
 use crate::{BytesKind, Expectb, ExpectbExecutorError, Keep};
 use std::fmt;
@@ -37,6 +38,9 @@ pub struct Cmds {
     /// The longest value each slot can hold, if known, set on the
     /// script's outermost block when its names are resolved
     slot_sizes: Vec<Option<Size>>,
+    /// The most elements of an array each slot can hold, set with
+    /// slot_sizes
+    slot_elems: Vec<usize>,
     /// The most bytes a command joins in the scratch buffer, set with
     /// slot_sizes
     scratch_size: Size,
@@ -62,6 +66,7 @@ impl Cmds {
             controls: Vec::new(),
             places: Vec::new(),
             slot_sizes: Vec::new(),
+            slot_elems: Vec::new(),
             scratch_size: Size::default(),
             match_limit: None,
             run_room: RunRoom::default(),
@@ -194,6 +199,15 @@ impl Cmds {
         &self.slot_sizes
     }
 
+    /// Give the most elements of an array each slot can hold.
+    ///
+    /// # Returns
+    ///
+    /// The counts, by slot.
+    pub fn slot_elems(&self) -> &[usize] {
+        &self.slot_elems
+    }
+
     /// Record the limit on the matcher's memory the script was compiled
     /// with.
     ///
@@ -292,6 +306,7 @@ impl Cmds {
         self.slots = r.slot_count();
         self.controls = r.controls().to_vec();
         self.slot_sizes = r.slot_sizes();
+        self.slot_elems = r.slot_elems();
         self.scratch_size = r.scratch_size();
         self.run_room = r.run_room();
     }
@@ -399,6 +414,7 @@ impl Clone for Cmds {
             controls: self.controls.clone(),
             places: self.places.clone(),
             slot_sizes: self.slot_sizes.clone(),
+            slot_elems: self.slot_elems.clone(),
             scratch_size: self.scratch_size,
             match_limit: self.match_limit,
             run_room: self.run_room.clone(),
@@ -519,30 +535,6 @@ fn program_sizing(prog: &Program) -> MatchSizing {
     MatchSizing::for_program(prog.insts().len() as u64, prog.horns() as u64)
 }
 
-/// Resolve the names of a value written in a script, which must hold
-/// values, not patterns.
-///
-/// # Arguments
-///
-/// * `r`     - The resolver
-/// * `value` - The value
-///
-/// # Returns
-///
-/// The longest the value can be, if known.
-fn resolve_value(r: &mut Resolver, value: &mut ValueExpr) -> Option<Size> {
-    let mut total = Some(Size::default());
-    for piece in &mut value.pieces {
-        let len = match piece {
-            Piece::Literal(bytes) => Some(Size::bytes(bytes.len() as u64)),
-            Piece::Name(name) => r.lookup_value(name).and_then(|i| i.max_len),
-            _ => Some(Size::default()),
-        };
-        total = resolve::plus(total, len);
-    }
-    total
-}
-
 /// Resolve the names of what a print statement or a prompt prints.
 ///
 /// # Arguments
@@ -550,16 +542,7 @@ fn resolve_value(r: &mut Resolver, value: &mut ValueExpr) -> Option<Size> {
 /// * `r`     - The resolver
 /// * `print` - What it prints
 fn resolve_print(r: &mut Resolver, print: &mut PrintExpr) {
-    for piece in &mut print.pieces {
-        match piece {
-            PrintPiece::Text(_) => {}
-            PrintPiece::Value(v) | PrintPiece::AsText(v) => {
-                for name in v.names_mut() {
-                    r.lookup(name);
-                }
-            }
-        }
-    }
+    print.resolve(r);
 }
 
 /// Leave a loop, or end the script outside one, giving the loop a value
@@ -639,19 +622,26 @@ impl Cmd for Break {
         expectb: &mut Expectb,
     ) -> Result<bool, ExpectbExecutorError> {
         if let (Some(value), Some(slot)) = (&self.value, self.target) {
-            value.store(expectb, slot)?;
+            value.run_calls(expectb)?;
+            value.store(expectb, slot, None)?;
         }
         Ok(true)
     }
 
     fn resolve(&mut self, r: &mut Resolver) {
         let mut max_len = None;
+        let mut vty = Ty::Unknown;
         if let Some(value) = &mut self.value {
-            max_len = resolve_value(r, value);
+            let info = value.resolve(r);
+            max_len = info.len;
+            vty = stored_type(info.ty, None);
             self.bounded = max_len.is_some();
         }
         if let (Some(Some(slot)), Some(_)) = (r.innermost_loop(), &self.value) {
+            let first = r.slot(slot).max_len == Some(Size::default())
+                && r.slot(slot).vty == Ty::Unknown;
             r.widen_slot(slot, max_len);
+            r.widen_slot_type(slot, vty, first);
         }
         match (r.innermost_loop(), &self.value) {
             (None, Some(_)) => {
@@ -2431,16 +2421,21 @@ impl Cmd for Send {
     ) -> Result<bool, ExpectbExecutorError> {
         if let Some(bytes) = &self.literal {
             expectb.send_bytes(bytes, None)?;
-        } else if let Some(name) = self.expr.single_name() {
-            expectb.send_slot(name.slot, &name.name)?;
-        } else {
-            expectb.send_joined(&self.expr)?;
+            return Ok(false);
+        }
+        self.expr.run_calls(expectb)?;
+        match self.expr.single_name() {
+            // Bytes a name holds are sent from where they are
+            Some(name) if matches!(name.get(expectb), Value::Bytes(_)) => {
+                expectb.send_slot(name.slot, &name.name)?
+            }
+            _ => expectb.send_joined(&self.expr)?,
         }
         Ok(false)
     }
 
     fn resolve(&mut self, r: &mut Resolver) {
-        self.max_len = resolve_value(r, &mut self.expr);
+        self.max_len = self.expr.resolve_bytes(r);
         if let Some(max_len) = self.max_len {
             r.note_scratch(max_len);
         }
@@ -2617,34 +2612,28 @@ impl Cmd for Sleep {
     }
 }
 
-/// A comparison, `a == b` or `a != b`.
+/// The condition of an `if`: an expression that must give a bool.
 #[derive(Clone, Debug)]
 pub struct Cond {
-    /// The left side
-    left: ValueExpr,
-    /// True for `!=`
-    not: bool,
-    /// The right side
-    right: ValueExpr,
+    /// The expression, a single piece
+    value: ValueExpr,
 }
 
 impl Cond {
-    /// Make a comparison.
+    /// Make a condition.
     ///
     /// # Arguments
     ///
-    /// * `left`  - The left side
-    /// * `not`   - True for `!=`, false for `==`
-    /// * `right` - The right side
+    /// * `value` - The expression, a single piece
     ///
     /// # Returns
     ///
-    /// The comparison.
-    pub fn new(left: ValueExpr, not: bool, right: ValueExpr) -> Cond {
-        Cond { left, not, right }
+    /// The condition.
+    pub fn new(value: ValueExpr) -> Cond {
+        Cond { value }
     }
 
-    /// Work out the comparison.
+    /// Work out the condition, running any calls in it first.
     ///
     /// # Arguments
     ///
@@ -2656,17 +2645,45 @@ impl Cond {
     ///
     /// # Errors
     ///
-    /// Returns an error if a side's pieces can't be joined.
-    fn holds(&self, expectb: &Expectb) -> Result<bool, ExpectbExecutorError> {
-        let equal = self.left.equals_expr(&self.right, expectb)?;
-        Ok(equal != self.not)
+    /// Returns an error if it isn't a bool, or working it out fails.
+    fn holds(
+        &self,
+        expectb: &mut Expectb,
+    ) -> Result<bool, ExpectbExecutorError> {
+        self.value.run_calls(expectb)?;
+        self.value.truth(expectb)
+    }
+
+    /// Resolve the condition's names, reporting a condition known not to
+    /// be a bool.
+    ///
+    /// # Arguments
+    ///
+    /// * `r` - The resolver
+    fn resolve(&mut self, r: &mut Resolver) {
+        let info = self.value.resolve(r);
+        let wrong = match info.ty {
+            Ty::Num(NumKind::Typed(t)) => {
+                (t.prim != crate::expr::Prim::Bool).then(|| t.to_string())
+            }
+            Ty::Num(k) => Some(k.to_string()),
+            Ty::Bytes => Some("bytes".to_string()),
+            Ty::Other => Some("a kind".to_string()),
+            Ty::Array(..) => Some("an array".to_string()),
+            Ty::Unknown => None,
+        };
+        if let Some(wrong) = wrong {
+            r.error(
+                self.value.line,
+                &format!("if takes a bool, such as $a == $b, not {}", wrong),
+            );
+        }
     }
 }
 
 impl fmt::Display for Cond {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let op = if self.not { "!=" } else { "==" };
-        write!(f, "{} {} {}", self.left, op, self.right)
+        write!(f, "{}", self.value)
     }
 }
 
@@ -2746,8 +2763,7 @@ impl Cmd for If {
 
     fn resolve(&mut self, r: &mut Resolver) {
         for (cond, cmds) in &mut self.branches {
-            resolve_value(r, &mut cond.left);
-            resolve_value(r, &mut cond.right);
+            cond.resolve(r);
             resolve_block(r, cmds);
         }
         if let Some(otherwise) = &mut self.otherwise {
@@ -2823,7 +2839,7 @@ impl CallExpr {
     /// # Returns
     ///
     /// The longest result the function gives, if known.
-    fn resolve(&mut self, r: &mut Resolver) -> Option<Size> {
+    pub(crate) fn resolve(&mut self, r: &mut Resolver) -> Option<Size> {
         let mut kinds = Vec::new();
         // The longest of each argument that is joined, or nothing
         let mut joined = Vec::new();
@@ -2832,21 +2848,12 @@ impl CallExpr {
         for arg in &mut self.args {
             match arg {
                 CallArg::Value(v) => {
-                    // received takes a value of any kind, so its names are
-                    // looked up without requiring bytes
-                    let mut len = Some(Size::default());
-                    for piece in &mut v.pieces {
-                        let piece_len = match piece {
-                            Piece::Literal(b) => {
-                                Some(Size::bytes(b.len() as u64))
-                            }
-                            Piece::Name(name) => {
-                                r.lookup(name).and_then(|i| i.max_len)
-                            }
-                            _ => Some(Size::default()),
-                        };
-                        len = resolve::plus(len, piece_len);
-                    }
+                    // A value passed as it is may be of any kind; one
+                    // joined must be bytes
+                    let len = match single_value(v) {
+                        true => v.resolve(r).len,
+                        false => v.resolve_bytes(r),
+                    };
                     if kinds.is_empty() {
                         first_len = len;
                     }
@@ -2933,7 +2940,12 @@ impl CallExpr {
                 MAX_ARGS
             )));
         }
-        // Numbers and none, written in the script, as values
+        for arg in &self.args {
+            if let CallArg::Value(v) = arg {
+                v.run_calls(expectb)?;
+            }
+        }
+        // Numbers written in the script, as values
         let mut scalars: [Value; MAX_ARGS] =
             std::array::from_fn(|_| Value::NoneValue);
         let mut joined = expectb.take_call_args();
@@ -2945,22 +2957,21 @@ impl CallExpr {
             let CallArg::Value(v) = arg else {
                 continue;
             };
-            match v.pieces.as_slice() {
-                [Piece::Name(_)] | [Piece::Kind(_)] => {}
-                [Piece::Number(n)] => scalars[i] = Value::Number(*n),
-                [Piece::NoneValue] => scalars[i] = Value::NoneValue,
-                _ => {
-                    if !matches!(joined[i], Value::Bytes(_)) {
-                        joined[i] = Value::Bytes(Vec::new());
-                    }
-                    if let Value::Bytes(buffer) = &mut joined[i] {
-                        buffer.clear();
-                        prepared = v.join_into(expectb, buffer);
-                    }
-                    if prepared.is_err() {
-                        break;
-                    }
+            if single_value(v) {
+                if let [Piece::Number(n)] = v.pieces.as_slice() {
+                    scalars[i] = Value::Number(n.as_f64().unwrap_or(f64::NAN));
                 }
+                continue;
+            }
+            if !matches!(joined[i], Value::Bytes(_)) {
+                joined[i] = Value::Bytes(Vec::new());
+            }
+            if let Value::Bytes(buffer) = &mut joined[i] {
+                buffer.clear();
+                prepared = v.join_into(expectb, buffer);
+            }
+            if prepared.is_err() {
+                break;
             }
         }
         let result = prepared.and_then(|_| {
@@ -2972,9 +2983,10 @@ impl CallExpr {
                     CallArg::Value(v) => match v.pieces.as_slice() {
                         [Piece::Name(name)] => Arg::Value(name.get(expectb)),
                         [Piece::Kind(kind)] => Arg::Value(kind),
-                        [Piece::Number(_)] | [Piece::NoneValue] => {
-                            Arg::Value(&scalars[i])
+                        [Piece::Call(_, slot)] => {
+                            Arg::Value(expectb.value(*slot))
                         }
+                        _ if single_value(v) => Arg::Value(&scalars[i]),
                         _ => Arg::Value(&joined[i]),
                     },
                 };
@@ -3042,6 +3054,34 @@ impl CallExpr {
     }
 }
 
+impl CallExpr {
+    /// Make the call and store its result in a slot, as an assignment
+    /// of it does: bytes, with the truncation received() passes on, or a
+    /// number.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    /// * `slot`    - The slot
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the call fails.
+    pub(crate) fn store_result(
+        &self,
+        expectb: &mut Expectb,
+        slot: usize,
+    ) -> Result<(), ExpectbExecutorError> {
+        self.call(expectb, |expectb, called| match called {
+            Called::Bytes(out, truncated) => {
+                expectb.store_bytes(slot, BytesKind::Bytes, out);
+                expectb.set_truncated(slot, truncated);
+            }
+            Called::Number(n) => expectb.set_value(slot, Value::Number(n)),
+        })
+    }
+}
+
 impl fmt::Display for CallExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "call {}(", self.name)?;
@@ -3075,15 +3115,14 @@ enum Called<'a> {
 ///
 /// # Returns
 ///
-/// True for a single name, kind, number or none.
+/// True for a single name, kind or call, or a number written in the
+/// script with no type, which is passed as a number.
 fn single_value(v: &ValueExpr) -> bool {
-    matches!(
-        v.pieces.as_slice(),
-        [Piece::Name(_)]
-            | [Piece::Kind(_)]
-            | [Piece::Number(_)]
-            | [Piece::NoneValue]
-    )
+    match v.pieces.as_slice() {
+        [Piece::Name(_)] | [Piece::Kind(_)] | [Piece::Call(..)] => true,
+        [Piece::Number(n)] => !matches!(n.kind, NumKind::Typed(_)),
+        _ => false,
+    }
 }
 
 /// `call f(...);`, whose result isn't kept.
@@ -3249,6 +3288,11 @@ pub struct Assign {
     source: Source,
     /// The longest value it can be, once resolved, if that is known
     max_len: Option<Size>,
+    /// The type it is given, after `:`, if any
+    ty: Option<Type>,
+    /// The operator, for an assignment such as `+=`, which is written as
+    /// the name and the operator applied to it
+    op: Option<BinOp>,
 }
 
 impl Assign {
@@ -3267,13 +3311,170 @@ impl Assign {
             target,
             source,
             max_len: None,
+            ty: None,
+            op: None,
+        }
+    }
+
+    /// Make an assignment that may give the name a type, as
+    /// `$x: u16be = 1;`.
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The name bound
+    /// * `ty`     - The type, if any
+    /// * `source` - Where its value comes from
+    ///
+    /// # Returns
+    ///
+    /// The statement.
+    ///
+    /// # Errors
+    ///
+    /// Returns what is wrong if the source gives bytes and the type isn't
+    /// bytes.
+    pub fn typed(
+        target: NameRef,
+        ty: Option<Type>,
+        source: Source,
+    ) -> Result<Assign, &'static str> {
+        let line = target.line;
+        let source = match (ty, source) {
+            (None, source) | (Some(Type::Bytes), source) => source,
+            (Some(_), Source::Value(v)) => Source::Value(v),
+            (Some(_), Source::Call(c)) => Source::Value(ValueExpr::at_line(
+                vec![Piece::Call(Box::new(c), usize::MAX)],
+                line,
+            )),
+            (Some(_), _) => {
+                return Err(
+                    "only a value worked out from an expression can be \
+                     given a number or array type; this gives bytes",
+                )
+            }
+        };
+        Ok(Assign {
+            ty,
+            ..Assign::new(target, source)
+        })
+    }
+
+    /// Make an assignment with an operator, as `$x += 1;`, which binds
+    /// the name anew to the operator applied to its value.
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The name bound
+    /// * `op`     - The operator
+    /// * `rhs`    - The right side
+    /// * `line`   - The line it is on
+    ///
+    /// # Returns
+    ///
+    /// The statement.
+    pub fn compound(
+        target: NameRef,
+        op: BinOp,
+        rhs: Piece,
+        line: usize,
+    ) -> Assign {
+        let left = Piece::Name(NameRef::new(&target.name, target.line));
+        let value = Piece::Binary(op, Box::new(left), Box::new(rhs), line);
+        Assign {
+            op: Some(op),
+            ..Assign::new(
+                target,
+                Source::Value(ValueExpr::at_line(vec![value], line)),
+            )
         }
     }
 }
 
+/// Give the type a value is stored with: the assignment's, or the one it
+/// has, with a number written in the script made an i64 or an f64.
+///
+/// # Arguments
+///
+/// * `ty`       - The value's type
+/// * `declared` - The assignment's type, if any
+///
+/// # Returns
+///
+/// The type stored.
+fn stored_type(ty: Ty, declared: Option<Type>) -> Ty {
+    let settle = |k: NumKind| match k {
+        NumKind::Int => {
+            NumKind::Typed(crate::expr::NumType::plain(crate::expr::Prim::I64))
+        }
+        NumKind::Float => {
+            NumKind::Typed(crate::expr::NumType::plain(crate::expr::Prim::F64))
+        }
+        k => k,
+    };
+    match (declared, ty) {
+        (Some(Type::Num(t)), _) => Ty::Num(NumKind::Typed(t)),
+        (Some(Type::Array(t, n)), _) => Ty::Array(Some(NumKind::Typed(t)), n),
+        (Some(Type::Bytes), _) => Ty::Bytes,
+        (None, Ty::Num(k)) => Ty::Num(settle(k)),
+        (None, Ty::Array(k, n)) => Ty::Array(k.map(settle), n),
+        (None, ty) => ty,
+    }
+}
+
+/// Report a value known not to fit the type an assignment gives it.
+///
+/// # Arguments
+///
+/// * `r`    - The resolver
+/// * `ty`   - The value's type
+/// * `want` - The assignment's type
+/// * `line` - The line
+fn check_typed(r: &mut Resolver, ty: Ty, want: Type, line: usize) {
+    let fits = |k: NumKind, t: crate::expr::NumType| match k {
+        NumKind::Typed(x) => x == t,
+        NumKind::Int => t.prim != crate::expr::Prim::Bool,
+        NumKind::Float => t.prim.is_float(),
+    };
+    let found = match (want, ty) {
+        (_, Ty::Unknown) => return,
+        (Type::Bytes, Ty::Bytes | Ty::Other) => return,
+        (Type::Num(t), Ty::Num(k)) if fits(k, t) => return,
+        (Type::Array(t, _), Ty::Array(None, _)) => {
+            let _ = t;
+            return;
+        }
+        (Type::Array(t, _), Ty::Array(Some(k), _)) if fits(k, t) => return,
+        (_, Ty::Num(k)) => format!("a {}", k),
+        (_, Ty::Array(Some(k), n)) => format!("a [{}; {}]", k, n),
+        (_, Ty::Array(None, _)) => "an array".to_string(),
+        (_, Ty::Bytes) => "bytes".to_string(),
+        (_, Ty::Other) => "a kind".to_string(),
+    };
+    let hint = match (want, ty) {
+        (Type::Num(_), Ty::Bytes) => ": read bytes as a number with as",
+        (_, Ty::Num(NumKind::Typed(_)) | Ty::Array(..)) => {
+            ": convert it with as"
+        }
+        _ => "",
+    };
+    r.error(
+        line,
+        &format!("{} can't be given the type {}{}", found, want, hint),
+    );
+}
+
 impl fmt::Display for Assign {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} = ", self.target)?;
+        if let (Some(op), Source::Value(v)) = (self.op, &self.source) {
+            if let [Piece::Binary(_, _, rhs, _)] = v.pieces.as_slice() {
+                return write!(f, "{} {}= {};", self.target, op.symbol(), rhs);
+            }
+        }
+        write!(f, "{}", self.target)?;
+        if let Some(ty) = self.ty {
+            write!(f, ": {}", ty)?;
+        }
+        write!(f, " = ")?;
         match &self.source {
             Source::Value(v) => write!(f, "{};", v),
             Source::Expect(e) => write!(f, "{}", e),
@@ -3339,7 +3540,8 @@ impl Cmd for Assign {
         let value = match &self.source {
             // These store their value in the name's own buffer
             Source::Value(v) => {
-                v.store(expectb, slot)?;
+                v.run_calls(expectb)?;
+                v.store(expectb, slot, self.ty)?;
                 return Ok(false);
             }
             Source::Expect(e) => {
@@ -3404,13 +3606,31 @@ impl Cmd for Assign {
 
     fn resolve(&mut self, r: &mut Resolver) {
         let line = self.target.line;
+        let mut vty = Ty::Bytes;
         let (ty, max_len) = match &mut self.source {
-            Source::Value(v) => (NameType::Value, resolve_value(r, v)),
+            Source::Value(v) => {
+                let info = v.resolve(r);
+                if let Some(want) = self.ty {
+                    check_typed(r, info.ty, want, v.line);
+                }
+                vty = stored_type(info.ty, self.ty);
+                let len = match vty {
+                    Ty::Num(NumKind::Typed(t)) => {
+                        Some(Size::bytes(t.prim.size() as u64))
+                    }
+                    Ty::Array(Some(NumKind::Typed(t)), n) => {
+                        Some(Size::bytes((t.prim.size() * n) as u64))
+                    }
+                    _ => info.len,
+                };
+                (NameType::Value, len)
+            }
             Source::Expect(e) => (NameType::Value, e.resolve_expect(r, true)),
             Source::Match(m) => {
                 // The match binds the name once its patterns are
                 // resolved, so that its clauses see it
                 self.max_len = m.resolve_match(r, Some(&mut self.target));
+                r.set_slot_type(self.target.slot, Ty::Bytes);
                 return;
             }
             Source::Loop(l) => {
@@ -3421,7 +3641,10 @@ impl Cmd for Assign {
                 r.bind(&mut self.target, slot);
                 return;
             }
-            Source::Call(c) => (NameType::Value, c.resolve(r)),
+            Source::Call(c) => {
+                vty = Ty::Unknown;
+                (NameType::Value, c.resolve(r))
+            }
             Source::Env(_, bytes) => {
                 (NameType::Value, Some(Size::bytes(bytes.len() as u64)))
             }
@@ -3438,6 +3661,7 @@ impl Cmd for Assign {
                 (NameType::Value, max)
             }
             Source::ConfigGet(name) => {
+                vty = Ty::Unknown;
                 if !SETTINGS.contains(&name.as_str())
                     && !READ_ONLY_SETTINGS.contains(&name.as_str())
                 {
@@ -3458,6 +3682,7 @@ impl Cmd for Assign {
         };
         self.max_len = max_len;
         r.bind_new(&mut self.target, ty, max_len);
+        r.set_slot_type(self.target.slot, vty);
     }
 
     fn match_sizing(&self) -> MatchSizing {

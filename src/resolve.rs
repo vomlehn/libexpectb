@@ -4,7 +4,7 @@
 //! isn't bound, or a call of an unknown function, is a parse error.
 
 use crate::functions::{ArgKind, CrcParams, Functions};
-use crate::value::{NameRef, NameType};
+use crate::value::{NameRef, NameType, Ty};
 
 /// The longest a value can be, in bytes, when the script is parsed: a
 /// number of bytes, plus a number of times each limit that is only known
@@ -205,6 +205,10 @@ pub struct SlotInfo {
     /// The most instructions its value compiles into when a pattern uses
     /// it, if that is known: one a byte for bytes
     pub insts: Option<Size>,
+    /// The type of its value, as far as the parser can tell
+    pub vty: Ty,
+    /// The most elements of an array it can hold
+    pub elems: usize,
 }
 
 /// The room the matcher and the program compiled while a script runs need,
@@ -406,6 +410,51 @@ impl<'f> Resolver<'f> {
     /// * `insts` - The instructions, or None if there is no limit
     pub fn set_slot_insts(&mut self, slot: usize, insts: Option<Size>) {
         self.slots[slot].insts = insts;
+    }
+
+    /// Set the type of the value a slot holds, as far as the parser can
+    /// tell, and the most elements of an array it holds.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - The slot
+    /// * `vty`  - The type
+    pub fn set_slot_type(&mut self, slot: usize, vty: Ty) {
+        let info = &mut self.slots[slot];
+        info.vty = vty;
+        if let Ty::Array(_, n) = vty {
+            info.elems = info.elems.max(n);
+        }
+    }
+
+    /// Widen what a slot can hold to take a value of another type too,
+    /// as a loop's breaks give: a type that differs is not known.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot`  - The slot
+    /// * `vty`   - The type
+    /// * `first` - True if this is the first value given to the slot
+    pub fn widen_slot_type(&mut self, slot: usize, vty: Ty, first: bool) {
+        let have = self.slots[slot].vty;
+        let wider = match (first, have == vty) {
+            (true, _) | (_, true) => vty,
+            _ => Ty::Unknown,
+        };
+        self.set_slot_type(slot, wider);
+        if let Ty::Array(_, n) = vty {
+            let info = &mut self.slots[slot];
+            info.elems = info.elems.max(n);
+        }
+    }
+
+    /// Give the most elements of an array each slot can hold.
+    ///
+    /// # Returns
+    ///
+    /// The counts, by slot.
+    pub fn slot_elems(&self) -> Vec<usize> {
+        self.slots.iter().map(|s| s.elems).collect()
     }
 
     /// Set the longest value a slot can hold, once it is worked out after
@@ -663,7 +712,13 @@ impl<'f> Resolver<'f> {
             NameType::Value => max_len,
             NameType::Pattern => None,
         };
-        self.slots.push(SlotInfo { ty, max_len, insts });
+        self.slots.push(SlotInfo {
+            ty,
+            max_len,
+            insts,
+            vty: Ty::Unknown,
+            elems: 0,
+        });
         self.slots.len() - 1
     }
 

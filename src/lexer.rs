@@ -106,6 +106,58 @@ pub enum Tok<'input> {
     Memory(&'input str),
     Io(&'input str),
     Peek(&'input str),
+    /// `/`
+    Slash(&'input str),
+    /// `%`
+    Percent(&'input str),
+    /// `&`
+    Amp(&'input str),
+    /// `&&`
+    AndAnd(&'input str),
+    /// `||`
+    OrOr(&'input str),
+    /// `!`
+    Bang(&'input str),
+    /// `<`
+    Lt(&'input str),
+    /// `<=`
+    Le(&'input str),
+    /// `>`
+    Gt(&'input str),
+    /// `>=`
+    Ge(&'input str),
+    /// `<<`
+    Shl(&'input str),
+    /// `>>`
+    Shr(&'input str),
+    /// `..`, a range
+    DotDot(&'input str),
+    /// `..=`, an inclusive range
+    DotDotEq(&'input str),
+    /// `[`, an array or an index
+    LBracket(&'input str),
+    /// `as`, a conversion
+    As(&'input str),
+    /// `+=`
+    PlusEq(&'input str),
+    /// `-=`
+    MinusEq(&'input str),
+    /// `*=`
+    StarEq(&'input str),
+    /// `/=`
+    SlashEq(&'input str),
+    /// `%=`
+    PercentEq(&'input str),
+    /// `&=`
+    AmpEq(&'input str),
+    /// `|=`
+    BarEq(&'input str),
+    /// `^=`
+    CaretEq(&'input str),
+    /// `<<=`
+    ShlEq(&'input str),
+    /// `>>=`
+    ShrEq(&'input str),
     Invalid(LexicalError<'input>),
 }
 
@@ -351,6 +403,32 @@ impl<'input> fmt::Display for Tok<'input> {
             | Tok::StarLazy(token)
             | Tok::TextString(token)
             | Tok::Try(token)
+            | Tok::Slash(token)
+            | Tok::Percent(token)
+            | Tok::Amp(token)
+            | Tok::AndAnd(token)
+            | Tok::OrOr(token)
+            | Tok::Bang(token)
+            | Tok::Lt(token)
+            | Tok::Le(token)
+            | Tok::Gt(token)
+            | Tok::Ge(token)
+            | Tok::Shl(token)
+            | Tok::Shr(token)
+            | Tok::DotDot(token)
+            | Tok::DotDotEq(token)
+            | Tok::LBracket(token)
+            | Tok::As(token)
+            | Tok::PlusEq(token)
+            | Tok::MinusEq(token)
+            | Tok::StarEq(token)
+            | Tok::SlashEq(token)
+            | Tok::PercentEq(token)
+            | Tok::AmpEq(token)
+            | Tok::BarEq(token)
+            | Tok::CaretEq(token)
+            | Tok::ShlEq(token)
+            | Tok::ShrEq(token)
             | Tok::Integer(token) => write!(f, "{}", token),
             Tok::Invalid(lexical_error) => write!(f, "{}", lexical_error),
         }
@@ -765,55 +843,109 @@ impl<'input> Lexer<'input> {
         self.start();
 
         match c {
-            // 0x starts a hex number, as in a CRC's polynomial
-            '0' if self.cur_char() == Some('x') => {
+            // 0x starts a hex number and 0b a binary one, as in Rust, with
+            // _ allowed between digits
+            '0' if matches!(self.cur_char(), Some('x') | Some('b')) => {
+                let radix = match self.cur_char() {
+                    Some('x') => 16,
+                    _ => 2,
+                };
                 self.discard_char();
                 while let Some(c) = self.cur_char() {
-                    if !c.is_ascii_hexdigit() {
+                    if !c.is_digit(radix) && c != '_' {
                         break;
                     }
                     self.discard_char();
                 }
-                return LexerItem {
+                LexerItem {
                     res: Ok((Tok::Integer(self.token()), self.tok_loc())),
-                };
+                }
             }
-            '0'..='9' => return self.number_digit(),
-            '-' | '+' => return self.number_sign(),
-            '.' => return self.number_dot(),
+            '0'..='9' => self.number_digit(),
+            '.' => self.number_dot(),
             c => panic!("internal error: unexpected character {:?}", c),
         }
     }
 
-    // The first character was a sign, either plus or minus. We allow a digit
-    // or a dot after this.
-    fn number_sign(&mut self) -> LexerItem<'input> {
-        let c = self.cur_char();
+    /// Give the character after the current one, without reading it.
+    ///
+    /// # Returns
+    ///
+    /// The character, or None at the end of the input.
+    fn peek_after(&mut self) -> Option<char> {
+        self.cur_char();
+        self.chars.clone().next().map(|(_, c)| c)
+    }
 
-        match c {
-            None => return self.invalid(),
-            Some('0'..='9') => {
-                self.discard_char();
-                return self.number_digit();
-            }
-            Some('.') => {
-                self.discard_char();
-            }
-            Some(_) => return self.invalid(),
+    /// Take the current character if it is the one given, once start()
+    /// has been called on an operator's first character.
+    ///
+    /// # Arguments
+    ///
+    /// * `c` - The character
+    ///
+    /// # Returns
+    ///
+    /// True if it was taken.
+    fn take(&mut self, c: char) -> bool {
+        if self.cur_char() != Some(c) {
+            return false;
         }
+        self.discard_char();
+        self.cur_char(); // Move cur_loc past the token
+        true
+    }
 
-        // We have a sign, followed by a dot. We need to have at least one
-        // digit next
-        let c = self.cur_char();
+    /// Make a token of the characters read since start().
+    ///
+    /// # Arguments
+    ///
+    /// * `make` - Makes the token from its text
+    ///
+    /// # Returns
+    ///
+    /// The token, ready for the parser.
+    fn made(
+        &mut self,
+        make: fn(&'input str) -> Tok<'input>,
+    ) -> Option<ParserItem<'input>> {
+        Some(ParserItem::from(LexerItem {
+            res: Ok((make(self.token()), self.tok_loc())),
+        }))
+    }
 
-        match c {
-            None => self.invalid(),
-            Some('0'..='9') => {
-                self.discard_char();
-                self.number_digit()
+    /// Lex an operator whose first character has been read: it may be
+    /// followed by a character that makes a longer operator, or by `=`,
+    /// for an assignment operator.
+    ///
+    /// # Arguments
+    ///
+    /// * `one`    - Makes the operator alone
+    /// * `assign` - Makes it followed by `=`, if that is a token
+    /// * `longer` - A second character and what it makes
+    ///
+    /// # Returns
+    ///
+    /// The token, ready for the parser.
+    fn operator(
+        &mut self,
+        one: fn(&'input str) -> Tok<'input>,
+        assign: Option<fn(&'input str) -> Tok<'input>>,
+        longer: Option<(char, fn(&'input str) -> Tok<'input>)>,
+    ) -> Option<ParserItem<'input>> {
+        self.start();
+        if let Some((c, make)) = longer {
+            if self.take(c) {
+                return self.made(make);
             }
-            Some(_) => return self.invalid(),
         }
+        if let Some(make) = assign {
+            if self.take('=') {
+                return self.made(make);
+            }
+        }
+        self.cur_char(); // Move cur_loc past the token
+        self.made(one)
     }
 
     // We have at least one digit to the left of any possible period so far,
@@ -829,8 +961,15 @@ impl<'input> Lexer<'input> {
                         res: Ok((number, self.tok_loc())),
                     };
                 }
-                Some('0'..='9') => {
+                Some('0'..='9') | Some('_') => {
                     self.discard_char();
+                }
+                // 1..2 is a range, not the number 1. followed by .2
+                Some('.') if self.peek_after() == Some('.') => {
+                    let number = Tok::Float(self.token());
+                    return LexerItem {
+                        res: Ok((number, self.tok_loc())),
+                    };
                 }
                 Some('.') => {
                     self.discard_char();
@@ -863,7 +1002,7 @@ impl<'input> Lexer<'input> {
                         res: Ok((number, self.tok_loc())),
                     };
                 }
-                Some('0'..='9') => {
+                Some('0'..='9') | Some('_') => {
                     self.discard_char();
                 }
                 Some('e') | Some('E') => {
@@ -1002,6 +1141,7 @@ impl<'input> Lexer<'input> {
             "expect_tty" => Tok::ExpectTty(self.token()),
             "expect_tty_secret" => Tok::ExpectTtySecret(self.token()),
             "break" => Tok::Break(self.token()),
+            "as" => Tok::As(self.token()),
             "call" => Tok::Call(self.token()),
             "crc" => Tok::Crc(self.token()),
             "else" => Tok::Else(self.token()),
@@ -1252,10 +1392,55 @@ impl<'input> Iterator for Lexer<'input> {
                     }));
                 }
                 Some('|') => {
-                    let (token, tok_loc) = self.single_char_token();
-                    return Some(ParserItem::from(LexerItem {
-                        res: Ok((Tok::Bar(token), tok_loc)),
-                    }));
+                    return self.operator(
+                        Tok::Bar,
+                        Some(Tok::BarEq),
+                        Some(('|', Tok::OrOr)),
+                    )
+                }
+                Some('&') => {
+                    return self.operator(
+                        Tok::Amp,
+                        Some(Tok::AmpEq),
+                        Some(('&', Tok::AndAnd)),
+                    )
+                }
+                Some('/') => {
+                    return self.operator(Tok::Slash, Some(Tok::SlashEq), None)
+                }
+                Some('%') => {
+                    return self.operator(
+                        Tok::Percent,
+                        Some(Tok::PercentEq),
+                        None,
+                    )
+                }
+                Some('-') => {
+                    return self.operator(Tok::Dash, Some(Tok::MinusEq), None)
+                }
+                // <, <=, << and <<=, and the same for >
+                Some(c @ ('<' | '>')) => {
+                    self.start();
+                    let (one, eq, two, two_eq): (
+                        fn(&'input str) -> Tok<'input>,
+                        fn(&'input str) -> Tok<'input>,
+                        fn(&'input str) -> Tok<'input>,
+                        fn(&'input str) -> Tok<'input>,
+                    ) = match c {
+                        '<' => (Tok::Lt, Tok::Le, Tok::Shl, Tok::ShlEq),
+                        _ => (Tok::Gt, Tok::Ge, Tok::Shr, Tok::ShrEq),
+                    };
+                    if self.take(c) {
+                        return match self.take('=') {
+                            true => self.made(two_eq),
+                            false => self.made(two),
+                        };
+                    }
+                    if self.take('=') {
+                        return self.made(eq);
+                    }
+                    self.cur_char(); // Move cur_loc past the token
+                    return self.made(one);
                 }
                 // = is assignment, and == equality
                 Some('=') => {
@@ -1272,17 +1457,9 @@ impl<'input> Iterator for Lexer<'input> {
                         res: Ok((tok, self.tok_loc())),
                     }));
                 }
-                // != is inequality; a lone ! is reserved
+                // != is inequality, and a lone ! is not
                 Some('!') => {
-                    self.start();
-                    if let Some('=') = self.cur_char() {
-                        self.discard_char();
-                        self.cur_char();
-                        return Some(ParserItem::from(LexerItem {
-                            res: Ok((Tok::NotEq(self.token()), self.tok_loc())),
-                        }));
-                    }
-                    return Some(ParserItem::from(self.invalid()));
+                    return self.operator(Tok::Bang, Some(Tok::NotEq), None)
                 }
                 Some(',') => {
                     let (token, tok_loc) = self.single_char_token();
@@ -1291,10 +1468,7 @@ impl<'input> Iterator for Lexer<'input> {
                     }));
                 }
                 Some('^') => {
-                    let (token, tok_loc) = self.single_char_token();
-                    return Some(ParserItem::from(LexerItem {
-                        res: Ok((Tok::Caret(token), tok_loc)),
-                    }));
+                    return self.operator(Tok::Caret, Some(Tok::CaretEq), None)
                 }
                 // A $ followed by a letter or _ starts a name, and by { an
                 // XTCE name; any other $ is the end anchor
@@ -1332,12 +1506,11 @@ impl<'input> Iterator for Lexer<'input> {
                     }));
                 }
                 Some('*') => {
-                    let parts = self.maybe_two_char_token('?');
-                    return Some(Self::one_or_two(
-                        parts,
+                    return self.operator(
                         Tok::Star,
-                        Tok::StarLazy,
-                    ));
+                        Some(Tok::StarEq),
+                        Some(('?', Tok::StarLazy)),
+                    )
                 }
                 Some('?') => {
                     let parts = self.maybe_two_char_token('?');
@@ -1347,31 +1520,28 @@ impl<'input> Iterator for Lexer<'input> {
                         Tok::QuestionLazy,
                     ));
                 }
-                // A + or . followed by a digit (or, for +, a .) starts a
-                // number, and otherwise is an operator
                 Some('+') => {
-                    self.start();
-                    match self.cur_char() {
-                        Some('0'..='9') | Some('.') => {
-                            return Some(ParserItem::from(self.number_sign()))
-                        }
-                        _ => {}
-                    }
-                    let parts = self.maybe_two_char_token_started('?');
-                    return Some(Self::one_or_two(
-                        parts,
+                    return self.operator(
                         Tok::Plus,
-                        Tok::PlusLazy,
-                    ));
+                        Some(Tok::PlusEq),
+                        Some(('?', Tok::PlusLazy)),
+                    )
                 }
+                // A . followed by a digit starts a number; .. is a range,
+                // and ..= an inclusive one
                 Some('.') => {
                     self.start();
                     if let Some('0'..='9') = self.cur_char() {
                         return Some(ParserItem::from(self.number_dot()));
                     }
-                    return Some(ParserItem::from(LexerItem {
-                        res: Ok((Tok::Dot(self.token()), self.tok_loc())),
-                    }));
+                    if self.take('.') {
+                        return match self.take('=') {
+                            true => self.made(Tok::DotDotEq),
+                            false => self.made(Tok::DotDot),
+                        };
+                    }
+                    self.cur_char(); // Move cur_loc past the token
+                    return self.made(Tok::Dot);
                 }
                 Some('}') => {
                     let (token, tok_loc) = self.single_char_token();
@@ -1389,19 +1559,15 @@ impl<'input> Iterator for Lexer<'input> {
                 Some(' ') | Some('\t') => self.skip_whitespace(),
                 Some('#') => self.comment(),
                 Some('[') => {
-                    let (_, tok_loc) = self.single_char_token();
+                    let (token, tok_loc) = self.single_char_token();
                     return Some(ParserItem::from(LexerItem {
-                        res: Err(LexicalError::Invalid(
-                            "a byte string says its base: hex [...], dec \
-                             [...] or bin [...]",
-                            tok_loc,
-                        )),
+                        res: Ok((Tok::LBracket(token), tok_loc)),
                     }));
                 }
                 Some('a'..='z') | Some('A'..='Z') | Some('_') => {
                     return Some(ParserItem::from(self.keyword()))
                 }
-                Some(c @ ('0'..='9' | '-')) => {
+                Some(c @ '0'..='9') => {
                     return Some(ParserItem::from(self.number(c)))
                 }
                 Some(_) => {
@@ -1837,8 +2003,13 @@ mod test {
         assert!(tokens.iter().any(|t| t.is_err()));
         let tokens: Vec<_> = Lexer::new("bin [2]").collect();
         assert!(tokens.iter().any(|t| t.is_err()));
-        let tokens: Vec<_> = Lexer::new("[01]").collect();
-        assert!(matches!(tokens[0], Err(super::LexicalError::Invalid(_, _))));
+        // A bare [ starts an array or an index, not a byte string
+        let tokens: Vec<Tok> =
+            Lexer::new("[01]").map(|t| t.unwrap().1).collect();
+        assert_eq!(
+            tokens,
+            vec![Tok::LBracket("["), Tok::Float("01"), Tok::RBracket("]")]
+        );
         let tokens: Vec<_> = Lexer::new("hex 01").collect();
         assert!(matches!(tokens[0], Err(super::LexicalError::Invalid(_, _))));
         assert_eq!(
@@ -1881,7 +2052,59 @@ mod test {
                 Tok::Digits("39", 16),
                 Tok::RBracket("]"),
                 Tok::Float(".5"),
-                Tok::Float("+1"),
+                Tok::Plus("+"),
+                Tok::Float("1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_lexer_operators() {
+        let input = "- -= + += * *= / /= % %= & && &= | || |= ^ ^= ! != \
+                     < <= << <<= > >= >> >>= .. ..= [ as 1..2 0x_ff 0b10 1_000";
+        let tokens: Vec<Tok> =
+            Lexer::new(&input).map(|t| t.unwrap().1).collect();
+        assert_eq!(
+            tokens,
+            vec![
+                Tok::Dash("-"),
+                Tok::MinusEq("-="),
+                Tok::Plus("+"),
+                Tok::PlusEq("+="),
+                Tok::Star("*"),
+                Tok::StarEq("*="),
+                Tok::Slash("/"),
+                Tok::SlashEq("/="),
+                Tok::Percent("%"),
+                Tok::PercentEq("%="),
+                Tok::Amp("&"),
+                Tok::AndAnd("&&"),
+                Tok::AmpEq("&="),
+                Tok::Bar("|"),
+                Tok::OrOr("||"),
+                Tok::BarEq("|="),
+                Tok::Caret("^"),
+                Tok::CaretEq("^="),
+                Tok::Bang("!"),
+                Tok::NotEq("!="),
+                Tok::Lt("<"),
+                Tok::Le("<="),
+                Tok::Shl("<<"),
+                Tok::ShlEq("<<="),
+                Tok::Gt(">"),
+                Tok::Ge(">="),
+                Tok::Shr(">>"),
+                Tok::ShrEq(">>="),
+                Tok::DotDot(".."),
+                Tok::DotDotEq("..="),
+                Tok::LBracket("["),
+                Tok::As("as"),
+                Tok::Float("1"),
+                Tok::DotDot(".."),
+                Tok::Float("2"),
+                Tok::Integer("0x_ff"),
+                Tok::Integer("0b10"),
+                Tok::Float("1_000"),
             ]
         );
     }

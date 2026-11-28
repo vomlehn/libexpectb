@@ -3,10 +3,23 @@
 //!
 //! A value is bytes, or the result of an expect or match that didn't
 //! match, which keeps the bytes that came: `nomatch`, `timeout` or `eof`.
-//! `config` gives numbers and `none`, and `pattern` binds a pattern.
+//! It may also be a number of a built-in type, or an array of them, as
+//! expressions give; `config` gives numbers and `none`, and `pattern`
+//! binds a pattern.
+//!
+//! An expression is worked out over views of what it uses, borrowed from
+//! the names and the script, so that joining, slicing and comparing
+//! copy nothing: only storing a value in a name, or sending it, copies
+//! its bytes, into room made before the script runs.
 
+use crate::cmd::CallExpr;
+use crate::expr::{
+    common_kind, unify_kinds, BinOp, Num, NumKind, NumType, Prim, Type, UnOp,
+    AS_PRECEDENCE, UNARY_PRECEDENCE,
+};
 use crate::pattern::Pattern;
-use crate::{Expectb, ExpectbExecutorError};
+use crate::resolve::{self, Resolver, Size};
+use crate::{BytesKind, Expectb, ExpectbExecutorError};
 use std::fmt;
 use std::rc::Rc;
 
@@ -23,6 +36,10 @@ pub enum Value {
     Eof(Vec<u8>),
     /// A number, from config
     Number(f64),
+    /// A number of a built-in type, as an expression gives
+    Num(Num),
+    /// An array of numbers of one type, as an expression gives
+    Array(ArrayValue),
     /// No value, as config gives for a setting with no limit
     NoneValue,
     /// A pattern, bound with `pattern`, shared so that binding it again
@@ -30,12 +47,21 @@ pub enum Value {
     Pattern(Rc<Pattern>),
 }
 
+/// An array of numbers of one type.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArrayValue {
+    /// The type of every element
+    pub elem: NumType,
+    /// The elements, each of that type
+    pub data: Vec<Num>,
+}
+
 impl Value {
     /// Give up the bytes of a value of a kind that holds them.
     ///
     /// # Returns
     ///
-    /// The bytes, or None for a number, none or a pattern.
+    /// The bytes, or None for a value that has none.
     pub fn into_bytes(self) -> Option<Vec<u8>> {
         match self {
             Value::Bytes(b)
@@ -46,8 +72,7 @@ impl Value {
         }
     }
 
-    /// Give the bytes that go with a value of any kind but a number, none
-    /// or a pattern.
+    /// Give the bytes that go with a value of a kind that holds them.
     ///
     /// # Returns
     ///
@@ -73,7 +98,8 @@ impl Value {
             Value::NoMatch(_) => "nomatch",
             Value::Timeout(_) => "timeout",
             Value::Eof(_) => "eof",
-            Value::Number(_) => "a number",
+            Value::Number(_) | Value::Num(_) => "a number",
+            Value::Array(_) => "an array",
             Value::NoneValue => "none",
             Value::Pattern(_) => "a pattern",
         }
@@ -91,13 +117,21 @@ impl Value {
     ///
     /// True if they are equal.
     pub fn equals(&self, other: &Value) -> bool {
+        let num = |v: &Value| match v {
+            Value::Number(x) => Some(Num::f64(*x)),
+            Value::Num(n) => Some(*n),
+            _ => None,
+        };
+        if let (Some(a), Some(b)) = (num(self), num(other)) {
+            return a.binary(BinOp::Eq, b).is_ok_and(|r| r == Num::bool(true));
+        }
         match (self, other) {
             (Value::Bytes(a), Value::Bytes(b)) => a == b,
             (Value::NoMatch(_), Value::NoMatch(_))
             | (Value::Timeout(_), Value::Timeout(_))
             | (Value::Eof(_), Value::Eof(_))
             | (Value::NoneValue, Value::NoneValue) => true,
-            (Value::Number(a), Value::Number(b)) => a == b,
+            (Value::Array(a), Value::Array(b)) => a == b,
             _ => false,
         }
     }
@@ -143,6 +177,27 @@ pub(crate) fn fmt_hex(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
     write!(f, "]")
 }
 
+/// Write the elements of an array, as `[1, 2, 3]`.
+///
+/// # Arguments
+///
+/// * `f`    - Where to write
+/// * `nums` - The elements
+///
+/// # Errors
+///
+/// Returns an error if the writing fails.
+fn fmt_nums(f: &mut dyn fmt::Write, nums: &[Num]) -> fmt::Result {
+    write!(f, "[")?;
+    for (i, n) in nums.iter().enumerate() {
+        if i > 0 {
+            write!(f, ", ")?;
+        }
+        write!(f, "{}", n)?;
+    }
+    write!(f, "]")
+}
+
 impl fmt::Display for Value {
     /// Write a value as print shows it: bytes in hex, a kind other than
     /// bytes as its word followed by its bytes, numbers in decimal.
@@ -157,6 +212,8 @@ impl fmt::Display for Value {
                 write!(f, "{}", *n as i64)
             }
             Value::Number(n) => write!(f, "{}", n),
+            Value::Num(n) => write!(f, "{}", n),
+            Value::Array(a) => fmt_nums(f, &a.data),
             Value::NoneValue => write!(f, "none"),
             Value::Pattern(p) => write!(f, "{}", p),
         }
@@ -170,6 +227,23 @@ pub enum NameType {
     Value,
     /// A pattern, bound with `pattern`
     Pattern,
+}
+
+/// The type of a value, as far as the parser can tell, for the errors
+/// it can find before the script runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Ty {
+    /// Not known until the script runs, as a call's result isn't
+    Unknown,
+    /// Bytes, or nomatch, timeout or eof with their bytes
+    Bytes,
+    /// The word for a kind, or none
+    Other,
+    /// A number
+    Num(NumKind),
+    /// An array of numbers, with its element type if that is known, and
+    /// its longest length
+    Array(Option<NumKind>, usize),
 }
 
 /// A use of a name in the script, resolved to the slot that holds its
@@ -223,27 +297,295 @@ impl fmt::Display for NameRef {
     }
 }
 
-/// One piece of a value written in a script.
-#[derive(Clone, Debug, PartialEq)]
+/// An expression: one piece of a value written in a script. Pieces
+/// written next to each other are joined.
+#[derive(Clone, Debug)]
 pub enum Piece {
     /// Bytes written in the script, from a hex or text string
     Literal(Vec<u8>),
     /// A name's value
     Name(NameRef),
-    /// The word for a kind, `nomatch`, `timeout` or `eof`, for comparing
+    /// The word for a kind, `nomatch`, `timeout` or `eof`, or `none`,
+    /// for comparing
     Kind(Value),
-    /// A number, for comparing with what config gives
-    Number(f64),
-    /// `none`, for comparing with what config gives
-    NoneValue,
+    /// A number written in the script, or `true` or `false`
+    Number(Num),
+    /// A unary operator, with the line it is on
+    Unary(UnOp, Box<Piece>, usize),
+    /// A binary operator, with the line it is on
+    Binary(BinOp, Box<Piece>, Box<Piece>, usize),
+    /// A conversion with `as`, with the line it is on
+    As(Box<Piece>, Type, usize),
+    /// Indexing, `a[i]`, with the line it is on
+    Index(Box<Piece>, Box<Piece>, usize),
+    /// A slice, `a[i..j]`: the bounds, each optional, whether the end is
+    /// inclusive, and the line it is on
+    Slice(
+        Box<Piece>,
+        Option<Box<Piece>>,
+        Option<Box<Piece>>,
+        bool,
+        usize,
+    ),
+    /// An array, `[a, b, c]`, with the line it is on
+    Array(Vec<Piece>, usize),
+    /// Pieces joined inside parentheses
+    Group(ValueExpr),
+    /// A call, with the slot its result is stored in when the expression
+    /// is worked out
+    Call(Box<CallExpr>, usize),
+}
+
+/// How tightly a piece that is no operator binds
+const ATOM_PRECEDENCE: u8 = 13;
+
+/// How tightly indexing binds
+const INDEX_PRECEDENCE: u8 = 12;
+
+impl Piece {
+    /// Give how tightly the piece binds, to know where Display needs
+    /// parentheses.
+    ///
+    /// # Returns
+    ///
+    /// The precedence.
+    fn precedence(&self) -> u8 {
+        match self {
+            Piece::Binary(op, ..) => op.precedence(),
+            Piece::As(..) => AS_PRECEDENCE,
+            Piece::Unary(..) => UNARY_PRECEDENCE,
+            Piece::Index(..) | Piece::Slice(..) => INDEX_PRECEDENCE,
+            _ => ATOM_PRECEDENCE,
+        }
+    }
+
+    /// Say whether the piece, written as Display writes it, starts with
+    /// `-` or `[`, which after another piece would continue that one
+    /// rather than start a new piece.
+    ///
+    /// # Returns
+    ///
+    /// True if it does.
+    fn starts_ambiguously(&self) -> bool {
+        match self {
+            Piece::Unary(UnOp::Neg, ..) | Piece::Array(..) => true,
+            Piece::Binary(op, a, ..) => {
+                a.precedence() >= op.precedence() && a.starts_ambiguously()
+            }
+            Piece::As(x, ..) => {
+                x.precedence() >= AS_PRECEDENCE && x.starts_ambiguously()
+            }
+            Piece::Index(b, ..) | Piece::Slice(b, ..) => b.starts_ambiguously(),
+            _ => false,
+        }
+    }
+
+    /// Write the piece, in parentheses if it binds less tightly than its
+    /// place needs.
+    ///
+    /// # Arguments
+    ///
+    /// * `f`   - Where to write
+    /// * `min` - How tightly its place needs it to bind
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the writing fails.
+    fn fmt_at(&self, f: &mut fmt::Formatter<'_>, min: u8) -> fmt::Result {
+        match self.precedence() < min {
+            true => write!(f, "({})", self),
+            false => write!(f, "{}", self),
+        }
+    }
+
+    /// Say whether the piece has a call in it.
+    ///
+    /// # Returns
+    ///
+    /// True if it does.
+    fn has_call(&self) -> bool {
+        match self {
+            Piece::Call(..) => true,
+            Piece::Unary(_, x, _) | Piece::As(x, _, _) => x.has_call(),
+            Piece::Binary(_, a, b, _) | Piece::Index(a, b, _) => {
+                a.has_call() || b.has_call()
+            }
+            Piece::Slice(b, s, t, _, _) => {
+                b.has_call()
+                    || s.as_ref().is_some_and(|s| s.has_call())
+                    || t.as_ref().is_some_and(|t| t.has_call())
+            }
+            Piece::Array(ps, _) => ps.iter().any(Piece::has_call),
+            Piece::Group(v) => v.pieces.iter().any(Piece::has_call),
+            _ => false,
+        }
+    }
+
+    /// Visit each name the piece uses, and each call's result.
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Called with the slot of each
+    fn for_each_slot(&self, f: &mut dyn FnMut(usize)) {
+        match self {
+            Piece::Name(n) => f(n.slot),
+            Piece::Call(_, slot) => f(*slot),
+            Piece::Unary(_, x, _) | Piece::As(x, _, _) => x.for_each_slot(f),
+            Piece::Binary(_, a, b, _) | Piece::Index(a, b, _) => {
+                a.for_each_slot(f);
+                b.for_each_slot(f);
+            }
+            Piece::Slice(b, s, t, _, _) => {
+                b.for_each_slot(f);
+                if let Some(s) = s {
+                    s.for_each_slot(f);
+                }
+                if let Some(t) = t {
+                    t.for_each_slot(f);
+                }
+            }
+            Piece::Array(ps, _) => ps.iter().for_each(|p| p.for_each_slot(f)),
+            Piece::Group(v) => v.pieces.iter().for_each(|p| p.for_each_slot(f)),
+            _ => {}
+        }
+    }
+
+    /// Work out the piece when the script is parsed, if it is made only
+    /// of numbers written in the script, as `within`, `max` and `sleep`
+    /// take.
+    ///
+    /// # Returns
+    ///
+    /// The number.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if it isn't a constant number, or working it out
+    /// fails.
+    pub fn constant(&self) -> Result<Num, String> {
+        match self {
+            Piece::Number(n) => Ok(*n),
+            Piece::Unary(op, x, _) => x.constant()?.unary(*op),
+            Piece::Binary(BinOp::And | BinOp::Or, ..) => {
+                Err("a constant number is wanted, not a bool".to_string())
+            }
+            Piece::Binary(op, a, b, _) => {
+                a.constant()?.binary(*op, b.constant()?)
+            }
+            Piece::As(x, Type::Num(t), _) => x.constant()?.cast(*t),
+            Piece::Group(v) => match v.pieces.as_slice() {
+                [p] => p.constant(),
+                _ => Err("a constant number is wanted, not bytes".to_string()),
+            },
+            _ => Err("a number, or numbers and operators, is wanted here; \
+                      names and bytes aren't known until the script runs"
+                .to_string()),
+        }
+    }
+}
+
+impl fmt::Display for Piece {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Piece::Literal(b) => fmt_hex(f, b),
+            Piece::Name(name) => write!(f, "{}", name),
+            Piece::Kind(kind) => write!(f, "{}", kind.kind_word()),
+            Piece::Number(n) => match n.kind {
+                NumKind::Float if n.to_string().contains(['.', 'e']) => {
+                    write!(f, "{}", n)
+                }
+                NumKind::Float => write!(f, "{}.0", n),
+                _ => write!(f, "{}", n),
+            },
+            Piece::Unary(op, x, _) => {
+                write!(f, "{}", op.symbol())?;
+                x.fmt_at(f, UNARY_PRECEDENCE)
+            }
+            Piece::Binary(op, a, b, _) => {
+                let p = op.precedence();
+                let left = match op.is_comparison() {
+                    true => p + 1,
+                    false => p,
+                };
+                a.fmt_at(f, left)?;
+                write!(f, " {} ", op.symbol())?;
+                b.fmt_at(f, p + 1)
+            }
+            Piece::As(x, ty, _) => {
+                x.fmt_at(f, AS_PRECEDENCE)?;
+                write!(f, " as {}", ty)
+            }
+            Piece::Index(b, i, _) => {
+                b.fmt_at(f, INDEX_PRECEDENCE)?;
+                write!(f, "[{}]", i)
+            }
+            Piece::Slice(b, s, t, inclusive, _) => {
+                b.fmt_at(f, INDEX_PRECEDENCE)?;
+                write!(f, "[")?;
+                if let Some(s) = s {
+                    write!(f, "{}", s)?;
+                }
+                write!(f, "{}", if *inclusive { "..=" } else { ".." })?;
+                if let Some(t) = t {
+                    write!(f, "{}", t)?;
+                }
+                write!(f, "]")
+            }
+            Piece::Array(ps, _) => {
+                write!(f, "[")?;
+                for (i, p) in ps.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", p)?;
+                }
+                write!(f, "]")
+            }
+            Piece::Group(v) => write!(f, "({})", v),
+            Piece::Call(c, _) => write!(f, "{}", c),
+        }
+    }
 }
 
 /// A value written in a script: one or more pieces, joined.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct ValueExpr {
     /// The pieces, in order
     pub pieces: Vec<Piece>,
+    /// The line it is on, for errors
+    pub line: usize,
 }
+
+/// What the parser can tell about a value.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Info {
+    /// Its type
+    pub ty: Ty,
+    /// The longest it can be as bytes, or None if that isn't known
+    pub len: Option<Size>,
+}
+
+impl Info {
+    /// Make what is known of a value.
+    ///
+    /// # Arguments
+    ///
+    /// * `ty`  - Its type
+    /// * `len` - The longest it can be as bytes
+    ///
+    /// # Returns
+    ///
+    /// The information.
+    fn new(ty: Ty, len: Option<Size>) -> Info {
+        Info { ty, len }
+    }
+}
+
+/// The type of a bool
+const BOOL: NumKind = NumKind::Typed(NumType::plain(Prim::Bool));
+
+/// The type of a byte
+const U8: NumType = NumType::plain(Prim::U8);
 
 impl ValueExpr {
     /// Make a value from its pieces.
@@ -256,242 +598,24 @@ impl ValueExpr {
     ///
     /// The value expression.
     pub fn new(pieces: Vec<Piece>) -> ValueExpr {
-        ValueExpr { pieces }
+        ValueExpr { pieces, line: 0 }
     }
 
-    /// Give the names the value uses, to resolve them.
+    /// Make a value from its pieces, on a line.
+    ///
+    /// # Arguments
+    ///
+    /// * `pieces` - The pieces
+    /// * `line`   - The line it is on
     ///
     /// # Returns
     ///
-    /// The names.
-    pub fn names_mut(&mut self) -> impl Iterator<Item = &mut NameRef> {
-        self.pieces.iter_mut().flat_map(|piece| match piece {
-            Piece::Name(name) => vec![name],
-            _ => Vec::new(),
-        })
+    /// The value expression.
+    pub fn at_line(pieces: Vec<Piece>, line: usize) -> ValueExpr {
+        ValueExpr { pieces, line }
     }
 
-    /// Work out the value. A single piece gives its value, of whatever
-    /// kind; several are joined, and must all be bytes.
-    ///
-    /// # Arguments
-    ///
-    /// * `expectb` - The running script
-    ///
-    /// # Returns
-    ///
-    /// The value.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error naming a piece that isn't bytes, when pieces are
-    /// joined.
-    pub fn eval(
-        &self,
-        expectb: &Expectb,
-    ) -> Result<Value, ExpectbExecutorError> {
-        if let [piece] = self.pieces.as_slice() {
-            return Ok(piece_value(piece, expectb).clone_value());
-        }
-        Ok(Value::Bytes(self.eval_bytes(expectb)?))
-    }
-
-    /// Compare with another value, as == does, without copying either,
-    /// when each is a single piece, as most comparisons are.
-    ///
-    /// # Arguments
-    ///
-    /// * `other`   - The other value
-    /// * `expectb` - The running script
-    ///
-    /// # Returns
-    ///
-    /// Whether they are equal, or None if either has several pieces.
-    pub fn single_equals(
-        &self,
-        other: &ValueExpr,
-        expectb: &Expectb,
-    ) -> Option<bool> {
-        match (self.pieces.as_slice(), other.pieces.as_slice()) {
-            ([a], [b]) => {
-                Some(piece_value(a, expectb).equals(&piece_value(b, expectb)))
-            }
-            _ => None,
-        }
-    }
-
-    /// Compare with another value, as == does, without copying either:
-    /// a value of several pieces is bytes, the pieces joined, and must be
-    /// all bytes.
-    ///
-    /// # Arguments
-    ///
-    /// * `other`   - The other value
-    /// * `expectb` - The running script
-    ///
-    /// # Returns
-    ///
-    /// Whether they are equal.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error naming a piece that isn't bytes, in a value of
-    /// several pieces.
-    pub(crate) fn equals_expr(
-        &self,
-        other: &ValueExpr,
-        expectb: &Expectb,
-    ) -> Result<bool, ExpectbExecutorError> {
-        if let Some(equal) = self.single_equals(other, expectb) {
-            return Ok(equal);
-        }
-        let left = self.bytes_view(expectb)?;
-        let right = other.bytes_view(expectb)?;
-        Ok(left
-            && right
-            && concat_equal(self.slices(expectb), other.slices(expectb)))
-    }
-
-    /// Check that the value can be taken as bytes, as a value of several
-    /// pieces must be.
-    ///
-    /// # Arguments
-    ///
-    /// * `expectb` - The running script
-    ///
-    /// # Returns
-    ///
-    /// True if it is bytes; false for a single piece of another kind.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error naming a piece that isn't bytes, in a value of
-    /// several pieces.
-    fn bytes_view(
-        &self,
-        expectb: &Expectb,
-    ) -> Result<bool, ExpectbExecutorError> {
-        if let [piece] = self.pieces.as_slice() {
-            return Ok(piece_bytes(piece, expectb).is_some());
-        }
-        self.check_bytes(expectb)?;
-        Ok(true)
-    }
-
-    /// Check that every piece is bytes, as joining them needs.
-    ///
-    /// # Arguments
-    ///
-    /// * `expectb` - The running script
-    ///
-    /// # Errors
-    ///
-    /// Returns an error naming the first piece that isn't bytes.
-    pub(crate) fn check_bytes(
-        &self,
-        expectb: &Expectb,
-    ) -> Result<(), ExpectbExecutorError> {
-        for piece in &self.pieces {
-            if piece_bytes(piece, expectb).is_none() {
-                return Err(ExpectbExecutorError::NotBytes(
-                    piece_name(piece),
-                    piece_value(piece, expectb)
-                        .clone_value()
-                        .kind_word()
-                        .to_string(),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// Give the bytes of each piece, an empty slice for one that isn't
-    /// bytes.
-    ///
-    /// # Arguments
-    ///
-    /// * `expectb` - The running script
-    ///
-    /// # Returns
-    ///
-    /// The slices, in order.
-    pub(crate) fn slices<'a>(
-        &'a self,
-        expectb: &'a Expectb,
-    ) -> impl Iterator<Item = &'a [u8]> + 'a {
-        self.pieces
-            .iter()
-            .map(move |piece| piece_bytes(piece, expectb).unwrap_or(&[]))
-    }
-
-    /// Write the value as print shows it, without joining it: a single
-    /// piece as its value, several pieces as the hex of their bytes.
-    ///
-    /// # Arguments
-    ///
-    /// * `expectb` - The running script
-    /// * `out`     - Where to write
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if writing fails. The pieces must have been
-    /// checked first.
-    fn write_shown(
-        &self,
-        expectb: &Expectb,
-        out: &mut dyn std::io::Write,
-    ) -> std::io::Result<()> {
-        if let [piece] = self.pieces.as_slice() {
-            return match piece_value(piece, expectb) {
-                PieceValue::Literal(b) => write_hex(out, std::iter::once(b)),
-                PieceValue::Borrowed(v) => write!(out, "{}", v),
-                PieceValue::Owned(v) => write!(out, "{}", v),
-            };
-        }
-        write_hex(out, self.slices(expectb))
-    }
-
-    /// Write the value's bytes as they are, as text() does, without
-    /// joining it: a single piece of a kind other than bytes as its word,
-    /// a space, then its bytes.
-    ///
-    /// # Arguments
-    ///
-    /// * `expectb` - The running script
-    /// * `out`     - Where to write
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if writing fails. The pieces must have been
-    /// checked first.
-    fn write_text(
-        &self,
-        expectb: &Expectb,
-        out: &mut dyn std::io::Write,
-    ) -> std::io::Result<()> {
-        if let [piece] = self.pieces.as_slice() {
-            let value = match piece_value(piece, expectb) {
-                PieceValue::Literal(b) => return out.write_all(b),
-                PieceValue::Borrowed(v) => v,
-                PieceValue::Owned(v) => return write!(out, "{}", v),
-            };
-            return match value {
-                Value::Bytes(b) => out.write_all(b),
-                Value::NoMatch(b) | Value::Timeout(b) | Value::Eof(b) => {
-                    write!(out, "{} ", value.kind_word())?;
-                    out.write_all(b)
-                }
-                other => write!(out, "{}", other),
-            };
-        }
-        for slice in self.slices(expectb) {
-            out.write_all(slice)?;
-        }
-        Ok(())
-    }
-
-    /// Say whether the value is a single piece, which comparing doesn't
-    /// copy.
+    /// Say whether the value is a single piece.
     ///
     /// # Returns
     ///
@@ -500,11 +624,12 @@ impl ValueExpr {
         self.pieces.len() == 1
     }
 
-    /// Give the bytes of a value written wholly in the script, joined.
+    /// Give the bytes of a value written wholly in the script, as hex and
+    /// text strings.
     ///
     /// # Returns
     ///
-    /// The bytes, or None if a piece isn't written in the script.
+    /// The bytes, or None if any piece is something else.
     pub fn literal_bytes(&self) -> Option<Vec<u8>> {
         let mut bytes = Vec::new();
         for piece in &self.pieces {
@@ -516,7 +641,7 @@ impl ValueExpr {
         Some(bytes)
     }
 
-    /// Give the name the value is, if it is just one.
+    /// Give the name, if the value is just one name.
     ///
     /// # Returns
     ///
@@ -528,66 +653,71 @@ impl ValueExpr {
         }
     }
 
-    /// Work out the value and store it in a slot, reusing the slot's
-    /// buffer, so that nothing is allocated when it has room.
+    /// Resolve the names and calls the value uses, and find what the
+    /// parser can tell of it, reporting the errors of type it finds.
+    ///
+    /// # Arguments
+    ///
+    /// * `r` - The resolver
+    ///
+    /// # Returns
+    ///
+    /// What is known of the value.
+    pub(crate) fn resolve(&mut self, r: &mut Resolver) -> Info {
+        let line = self.line;
+        if let [piece] = self.pieces.as_mut_slice() {
+            return resolve_piece(piece, r);
+        }
+        let mut len = Some(Size::default());
+        for piece in &mut self.pieces {
+            let info = resolve_piece(piece, r);
+            check_joinable(r, info, line);
+            len = resolve::plus(len, info.len);
+        }
+        Info::new(Ty::Bytes, len)
+    }
+
+    /// Resolve the value as bytes to send or join: as resolve(), and a
+    /// single piece must be bytes too.
+    ///
+    /// # Arguments
+    ///
+    /// * `r` - The resolver
+    ///
+    /// # Returns
+    ///
+    /// The longest it can be, or None if that isn't known.
+    pub(crate) fn resolve_bytes(&mut self, r: &mut Resolver) -> Option<Size> {
+        let info = self.resolve(r);
+        if self.is_single() {
+            check_joinable(r, info, self.line);
+        }
+        info.len
+    }
+
+    /// Run the calls in the value, in order, storing each result for the
+    /// value to use: a call on the right of `&&` or `||` runs only if the
+    /// left side doesn't decide it.
     ///
     /// # Arguments
     ///
     /// * `expectb` - The running script
-    /// * `slot`    - The slot
     ///
     /// # Errors
     ///
-    /// Returns an error naming a piece that isn't bytes, when pieces are
-    /// joined.
-    pub(crate) fn store(
+    /// Returns an error if a call fails.
+    pub(crate) fn run_calls(
         &self,
         expectb: &mut Expectb,
-        slot: usize,
     ) -> Result<(), ExpectbExecutorError> {
-        let truncated = self.any_truncated(expectb);
-        if let [piece] = self.pieces.as_slice() {
-            // Bytes written in the script go straight in; a value with no
-            // bytes is stored as it is, as copying it allocates nothing
-            if let Piece::Literal(bytes) = piece {
-                expectb.store_bytes(slot, crate::BytesKind::Bytes, bytes);
-                return Ok(());
-            }
-            let value = piece_value(piece, expectb);
-            if value.as_bytes_of_kind().is_none() {
-                let value = value.clone_value();
-                expectb.set_value(slot, value);
-                return Ok(());
-            }
-            // A name's bytes, which may be the slot's own, go through the
-            // scratch buffer, keeping their kind
-            let kind = piece_value(piece, expectb)
-                .as_bytes_of_kind()
-                .map(|(kind, _)| kind)
-                .expect("internal error: no bytes");
-            expectb.store_joined(slot, |expectb, out| {
-                if let Some((_, bytes)) =
-                    piece_value(piece, expectb).as_bytes_of_kind()
-                {
-                    out.extend_from_slice(bytes);
-                }
-                Ok(())
-            })?;
-            if kind != crate::BytesKind::Bytes {
-                let bytes = expectb.take_value_bytes(slot);
-                expectb.set_value(slot, kind.wrap(bytes));
-            }
-            expectb.set_truncated(slot, truncated);
-            return Ok(());
+        for piece in &self.pieces {
+            run_calls(piece, expectb)?;
         }
-        expectb
-            .store_joined(slot, |expectb, out| self.join_into(expectb, out))?;
-        expectb.set_truncated(slot, truncated);
         Ok(())
     }
 
-    /// Say whether any name the value uses holds a value that lost its
-    /// oldest bytes, so that a value made from it is marked too.
+    /// Say whether any name the value uses holds bytes cut short because
+    /// they were more than max keeps.
     ///
     /// # Arguments
     ///
@@ -597,405 +727,195 @@ impl ValueExpr {
     ///
     /// True if one does.
     fn any_truncated(&self, expectb: &Expectb) -> bool {
-        self.pieces.iter().any(|piece| match piece {
-            Piece::Name(name) => expectb.is_truncated(name.slot),
-            _ => false,
-        })
+        let mut truncated = false;
+        for piece in &self.pieces {
+            piece.for_each_slot(&mut |slot| {
+                truncated |= expectb.is_truncated(slot)
+            });
+        }
+        truncated
     }
 
-    /// Join the value's pieces, which must all be bytes, onto a buffer.
+    /// Work out a value that must be a bool, as `if` takes.
     ///
     /// # Arguments
     ///
     /// * `expectb` - The running script
-    /// * `out`     - The buffer
+    ///
+    /// # Returns
+    ///
+    /// The bool.
     ///
     /// # Errors
     ///
-    /// Returns an error naming a piece that isn't bytes.
+    /// Returns an error if it isn't a bool, or working it out fails.
+    pub(crate) fn truth(
+        &self,
+        expectb: &Expectb,
+    ) -> Result<bool, ExpectbExecutorError> {
+        match self.pieces.as_slice() {
+            [piece] => truth(piece, expectb, self.line),
+            _ => Err(at(self.line, "a bool is wanted, not bytes".to_string())),
+        }
+    }
+
+    /// Join the value's pieces as bytes, each number in its byte order.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    /// * `out`     - Where the bytes go
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming a piece that isn't bytes and has no bytes
+    /// to give, or if working out a piece fails.
     pub(crate) fn join_into(
         &self,
         expectb: &Expectb,
         out: &mut Vec<u8>,
     ) -> Result<(), ExpectbExecutorError> {
-        {
-            for piece in &self.pieces {
-                match piece_value(piece, expectb) {
-                    PieceValue::Borrowed(Value::Bytes(b)) => {
-                        out.extend_from_slice(b)
-                    }
-                    PieceValue::Owned(Value::Bytes(b)) => {
-                        out.extend_from_slice(&b)
-                    }
-                    PieceValue::Literal(b) => out.extend_from_slice(b),
-                    other => {
-                        return Err(ExpectbExecutorError::NotBytes(
-                            piece_name(piece),
-                            other.clone_value().kind_word().to_string(),
-                        ))
-                    }
+        for piece in &self.pieces {
+            piece_bytes(piece, expectb, self.line)?.visit(
+                expectb,
+                &mut |chunk| {
+                    out.extend_from_slice(chunk);
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Store the value in a name's slot, in the room made for it, giving
+    /// it a type if the assignment has one.
+    ///
+    /// A single piece keeps its kind: a number stays a number, and a
+    /// name's nomatch stays a nomatch. Pieces joined are bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    /// * `slot`    - The name's slot
+    /// * `ty`      - The type the assignment gives it, if any
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the value doesn't have, or can't be given, the
+    /// type, or working it out fails.
+    pub(crate) fn store(
+        &self,
+        expectb: &mut Expectb,
+        slot: usize,
+        ty: Option<Type>,
+    ) -> Result<(), ExpectbExecutorError> {
+        let line = self.line;
+        let truncated = self.any_truncated(expectb);
+        let bytes_ok = matches!(ty, None | Some(Type::Bytes));
+        let [piece] = self.pieces.as_slice() else {
+            if !bytes_ok {
+                return Err(at(
+                    line,
+                    format!(
+                        "pieces joined are bytes, so they can't be a {}",
+                        ty.expect("internal error: no type")
+                    ),
+                ));
+            }
+            expectb.store_joined(slot, |expectb, out| {
+                self.join_into(expectb, out)
+            })?;
+            expectb.set_truncated(slot, truncated);
+            return Ok(());
+        };
+        // Bytes written in the script go straight in
+        if let (Piece::Literal(bytes), true) = (piece, bytes_ok) {
+            expectb.store_bytes(slot, BytesKind::Bytes, bytes);
+            return Ok(());
+        }
+        let not_bytes = |what: &str| {
+            Err(at(
+                line,
+                format!(
+                    "{} can't be given the type {}",
+                    what,
+                    ty.expect("internal error: no type")
+                ),
+            ))
+        };
+        // A number from config, copied from a name, stays as it is
+        if let (None, Some(&Value::Number(x))) = (ty, copied(piece, expectb)) {
+            expectb.set_value(slot, Value::Number(x));
+            return Ok(());
+        }
+        let kind = match eval(piece, expectb, line)? {
+            Ev::Num(n) => {
+                let n = match ty {
+                    None => n.settle(),
+                    Some(Type::Num(t)) => n.fit(t),
+                    Some(_) => return not_bytes("a number"),
                 }
+                .map_err(|m| at(line, m))?;
+                expectb.set_value(slot, Value::Num(n));
+                return Ok(());
+            }
+            Ev::Array(a) => {
+                let (elem, len) = (array_type(a, ty, expectb, line)?, a.len);
+                return expectb.store_nums(slot, elem, |expectb, out| {
+                    let Ev::Array(a) = eval(piece, expectb, line)? else {
+                        unreachable!("internal error: no longer an array")
+                    };
+                    for i in 0..len {
+                        out.push(
+                            a.get(i, expectb)?
+                                .fit(elem)
+                                .map_err(|m| at(line, m))?,
+                        );
+                    }
+                    Ok(())
+                });
+            }
+            Ev::Other(_) | Ev::Bytes(_) if !bytes_ok => {
+                return not_bytes("bytes")
+            }
+            Ev::Other(v) => match BytesKind::of(v) {
+                Some(kind) => kind,
+                None => {
+                    // none, or a pattern: copying it allocates nothing
+                    let v = v.clone();
+                    expectb.set_value(slot, v);
+                    return Ok(());
+                }
+            },
+            Ev::Bytes(_) => BytesKind::Bytes,
+        };
+        // Bytes, which may be the slot's own, go through the scratch
+        // buffer, keeping their kind
+        expectb.store_joined(slot, |expectb, out| {
+            match eval(piece, expectb, line)? {
+                Ev::Other(v) => {
+                    out.extend_from_slice(v.received().unwrap_or(&[]))
+                }
+                ev => to_bytes(ev, piece, expectb, line)?.visit(
+                    expectb,
+                    &mut |c| {
+                        out.extend_from_slice(c);
+                        Ok(())
+                    },
+                )?,
             }
             Ok(())
+        })?;
+        if kind != BytesKind::Bytes {
+            let bytes = expectb.take_value_bytes(slot);
+            expectb.set_value(slot, kind.wrap(bytes));
         }
-    }
-
-    /// Work out the value as bytes, as send and patterns need.
-    ///
-    /// # Arguments
-    ///
-    /// * `expectb` - The running script
-    ///
-    /// # Returns
-    ///
-    /// The bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error naming a piece that isn't bytes.
-    pub fn eval_bytes(
-        &self,
-        expectb: &Expectb,
-    ) -> Result<Vec<u8>, ExpectbExecutorError> {
-        let mut bytes = Vec::new();
-        for piece in &self.pieces {
-            match piece_value(piece, expectb) {
-                PieceValue::Borrowed(Value::Bytes(b)) => {
-                    bytes.extend_from_slice(b)
-                }
-                PieceValue::Owned(Value::Bytes(b)) => {
-                    bytes.extend_from_slice(&b)
-                }
-                PieceValue::Literal(b) => bytes.extend_from_slice(b),
-                other => {
-                    return Err(ExpectbExecutorError::NotBytes(
-                        piece_name(piece),
-                        other.clone_value().kind_word().to_string(),
-                    ))
-                }
-            }
-        }
-        Ok(bytes)
-    }
-}
-
-/// The value of one piece, borrowed where it can be.
-enum PieceValue<'a> {
-    /// Bytes written in the script
-    Literal(&'a [u8]),
-    /// A value held by a name
-    Borrowed(&'a Value),
-    /// A value made for the piece
-    Owned(Value),
-}
-
-impl PieceValue<'_> {
-    /// Compare with another, as Value::equals does, without copying.
-    ///
-    /// # Arguments
-    ///
-    /// * `other` - The other
-    ///
-    /// # Returns
-    ///
-    /// True if they are equal.
-    fn equals(&self, other: &PieceValue) -> bool {
-        match (self.as_bytes(), other.as_bytes()) {
-            (Some(a), Some(b)) => a == b,
-            (None, None) => match (self.as_value(), other.as_value()) {
-                (Some(a), Some(b)) => a.equals(b),
-                _ => false,
-            },
-            _ => false,
-        }
-    }
-
-    /// Give the kind and bytes of a value of a kind that holds bytes.
-    ///
-    /// # Returns
-    ///
-    /// The kind and the bytes, or None for a number, none or a pattern.
-    fn as_bytes_of_kind(&self) -> Option<(crate::BytesKind, &[u8])> {
-        match self {
-            PieceValue::Literal(b) => Some((crate::BytesKind::Bytes, b)),
-            PieceValue::Borrowed(v) => {
-                Some((crate::BytesKind::of(v)?, v.received()?))
-            }
-            PieceValue::Owned(v) => {
-                Some((crate::BytesKind::of(v)?, v.received()?))
-            }
-        }
-    }
-
-    /// Give the bytes, if the value is bytes.
-    ///
-    /// # Returns
-    ///
-    /// The bytes, or None.
-    fn as_bytes(&self) -> Option<&[u8]> {
-        match self {
-            PieceValue::Literal(b) => Some(b),
-            PieceValue::Borrowed(Value::Bytes(b)) => Some(b),
-            PieceValue::Owned(Value::Bytes(b)) => Some(b),
-            _ => None,
-        }
-    }
-
-    /// Give the value, for one that isn't written in the script.
-    ///
-    /// # Returns
-    ///
-    /// The value, or None for one written in the script, which is bytes.
-    fn as_value(&self) -> Option<&Value> {
-        match self {
-            PieceValue::Literal(_) => None,
-            PieceValue::Borrowed(v) => Some(v),
-            PieceValue::Owned(v) => Some(v),
-        }
-    }
-
-    /// Give the value, copied.
-    ///
-    /// # Returns
-    ///
-    /// The value.
-    fn clone_value(&self) -> Value {
-        match self {
-            PieceValue::Literal(b) => Value::Bytes(b.to_vec()),
-            PieceValue::Borrowed(v) => (*v).clone(),
-            PieceValue::Owned(v) => v.clone(),
-        }
-    }
-}
-
-/// Compare two sequences of slices as if each were joined.
-///
-/// # Arguments
-///
-/// * `a` - The first
-/// * `b` - The second
-///
-/// # Returns
-///
-/// True if their bytes are the same.
-fn concat_equal<'a>(
-    mut a: impl Iterator<Item = &'a [u8]>,
-    mut b: impl Iterator<Item = &'a [u8]>,
-) -> bool {
-    let (mut x, mut y): (&[u8], &[u8]) = (&[], &[]);
-    loop {
-        while x.is_empty() {
-            match a.next() {
-                Some(next) => x = next,
-                None => break,
-            }
-        }
-        while y.is_empty() {
-            match b.next() {
-                Some(next) => y = next,
-                None => break,
-            }
-        }
-        match (x.is_empty(), y.is_empty()) {
-            (true, true) => return true,
-            (true, false) | (false, true) => return false,
-            (false, false) => {}
-        }
-        let n = x.len().min(y.len());
-        if x[..n] != y[..n] {
-            return false;
-        }
-        x = &x[n..];
-        y = &y[n..];
-    }
-}
-
-/// Write slices of bytes as one hex string, as `hex [61 62]`.
-///
-/// # Arguments
-///
-/// * `out`    - Where to write
-/// * `slices` - The bytes
-///
-/// # Errors
-///
-/// Returns an error if writing fails.
-fn write_hex<'a>(
-    out: &mut dyn std::io::Write,
-    slices: impl Iterator<Item = &'a [u8]>,
-) -> std::io::Result<()> {
-    out.write_all(b"hex [")?;
-    let mut first = true;
-    for byte in slices.flatten() {
-        match first {
-            true => write!(out, "{:02x}", byte)?,
-            false => write!(out, " {:02x}", byte)?,
-        }
-        first = false;
-    }
-    out.write_all(b"]")
-}
-
-/// Give a piece's bytes, if it is bytes.
-///
-/// # Arguments
-///
-/// * `piece`   - The piece
-/// * `expectb` - The running script
-///
-/// # Returns
-///
-/// The bytes, or None for a piece of another kind.
-fn piece_bytes<'a>(piece: &'a Piece, expectb: &'a Expectb) -> Option<&'a [u8]> {
-    match piece {
-        Piece::Literal(b) => Some(b),
-        Piece::Name(name) => match name.get(expectb) {
-            Value::Bytes(b) => Some(b),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// Give a piece's value.
-///
-/// # Arguments
-///
-/// * `piece`   - The piece
-/// * `expectb` - The running script
-///
-/// # Returns
-///
-/// The value.
-fn piece_value<'a>(piece: &'a Piece, expectb: &'a Expectb) -> PieceValue<'a> {
-    match piece {
-        Piece::Literal(b) => PieceValue::Literal(b),
-        Piece::Name(name) => PieceValue::Borrowed(name.get(expectb)),
-        Piece::Kind(kind) => PieceValue::Borrowed(kind),
-        Piece::Number(n) => PieceValue::Owned(Value::Number(*n)),
-        Piece::NoneValue => PieceValue::Owned(Value::NoneValue),
-    }
-}
-
-/// Describe a piece for an error message.
-///
-/// # Arguments
-///
-/// * `piece` - The piece
-///
-/// # Returns
-///
-/// The description, such as "$x".
-fn piece_name(piece: &Piece) -> String {
-    match piece {
-        other => format!("{}", PieceDisplay(other)),
-    }
-}
-
-/// A piece, written as in a script.
-struct PieceDisplay<'a>(&'a Piece);
-
-impl fmt::Display for PieceDisplay<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            Piece::Literal(b) => fmt_hex(f, b),
-            Piece::Name(name) => write!(f, "{}", name),
-            Piece::Kind(kind) => write!(f, "{}", kind.kind_word()),
-            Piece::Number(n) => write!(f, "{}", Value::Number(*n)),
-            Piece::NoneValue => write!(f, "none"),
-        }
-    }
-}
-
-impl fmt::Display for ValueExpr {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (i, piece) in self.pieces.iter().enumerate() {
-            if i > 0 {
-                write!(f, " ")?;
-            }
-            write!(f, "{}", PieceDisplay(piece))?;
-        }
-        Ok(())
-    }
-}
-
-/// One piece of what a print statement, or an ask's prompt, prints.
-#[derive(Clone, Debug, PartialEq)]
-pub enum PrintPiece {
-    /// Text written in the script
-    Text(String),
-    /// A value, printed in hex as print shows values
-    Value(ValueExpr),
-    /// `text(value)`: a value's bytes, printed as they are
-    AsText(ValueExpr),
-}
-
-/// The pieces of a print statement, or of an ask's prompt.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PrintExpr {
-    /// The pieces, in order
-    pub pieces: Vec<PrintPiece>,
-}
-
-impl PrintExpr {
-    /// Make a print expression.
-    ///
-    /// # Arguments
-    ///
-    /// * `pieces` - The pieces
-    ///
-    /// # Returns
-    ///
-    /// The expression.
-    pub fn new(pieces: Vec<PrintPiece>) -> PrintExpr {
-        PrintExpr { pieces }
-    }
-
-    /// Give the names it uses, to resolve them.
-    ///
-    /// # Returns
-    ///
-    /// The names.
-    pub fn names_mut(&mut self) -> Vec<&mut NameRef> {
-        let mut names = Vec::new();
-        for piece in &mut self.pieces {
-            match piece {
-                PrintPiece::Text(_) => {}
-                PrintPiece::Value(v) | PrintPiece::AsText(v) => {
-                    names.extend(v.names_mut())
-                }
-            }
-        }
-        names
-    }
-
-    /// Check that every value printed can be worked out, so that nothing
-    /// is printed if one can't.
-    ///
-    /// # Arguments
-    ///
-    /// * `expectb` - The running script
-    ///
-    /// # Errors
-    ///
-    /// Returns an error naming a piece that isn't bytes, in a value of
-    /// several pieces.
-    pub(crate) fn check(
-        &self,
-        expectb: &Expectb,
-    ) -> Result<(), ExpectbExecutorError> {
-        for piece in &self.pieces {
-            if let PrintPiece::Value(v) | PrintPiece::AsText(v) = piece {
-                if !v.is_single() {
-                    v.check_bytes(expectb)?;
-                }
-            }
-        }
+        expectb.set_truncated(slot, truncated);
         Ok(())
     }
 
-    /// Write what is printed, a piece at a time, so that nothing is
-    /// joined or copied.
+    /// Write the value as print shows it: bytes in hex, numbers in
+    /// decimal, and pieces joined as bytes.
     ///
     /// # Arguments
     ///
@@ -1004,13 +924,1545 @@ impl PrintExpr {
     ///
     /// # Errors
     ///
-    /// Returns an error if writing fails. check() must have been called
-    /// first.
+    /// Returns an error if working out the value, or the writing, fails.
+    fn write_shown(
+        &self,
+        expectb: &Expectb,
+        out: &mut dyn std::io::Write,
+    ) -> Result<(), ExpectbExecutorError> {
+        if let [piece] = self.pieces.as_slice() {
+            match eval(piece, expectb, self.line)? {
+                Ev::Bytes(b) => return write_hex(out, b, expectb),
+                Ev::Other(v) => write!(out, "{}", v)?,
+                Ev::Num(n) => write!(out, "{}", n)?,
+                Ev::Array(a) => write_array(out, a, expectb)?,
+            }
+            return Ok(());
+        }
+        let mut first = true;
+        out.write_all(b"hex [")?;
+        for piece in &self.pieces {
+            piece_bytes(piece, expectb, self.line)?.visit(
+                expectb,
+                &mut |chunk| {
+                    for byte in chunk {
+                        match first {
+                            true => write!(out, "{:02x}", byte)?,
+                            false => write!(out, " {:02x}", byte)?,
+                        }
+                        first = false;
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        out.write_all(b"]")?;
+        Ok(())
+    }
+
+    /// Write the value as `text()` shows it: bytes as they are, a kind
+    /// other than bytes as its word, a space, then its bytes, and numbers
+    /// in decimal.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    /// * `out`     - Where to write
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if working out the value, or the writing, fails.
+    fn write_text(
+        &self,
+        expectb: &Expectb,
+        out: &mut dyn std::io::Write,
+    ) -> Result<(), ExpectbExecutorError> {
+        if let [piece] = self.pieces.as_slice() {
+            match eval(piece, expectb, self.line)? {
+                Ev::Other(v) => match v.received() {
+                    Some(b) => {
+                        write!(out, "{} ", v.kind_word())?;
+                        out.write_all(b)?;
+                    }
+                    None => write!(out, "{}", v)?,
+                },
+                Ev::Num(n) => write!(out, "{}", n)?,
+                Ev::Array(a) => write_array(out, a, expectb)?,
+                Ev::Bytes(b) => b.visit(expectb, &mut |chunk| {
+                    out.write_all(chunk)?;
+                    Ok(())
+                })?,
+            }
+            return Ok(());
+        }
+        for piece in &self.pieces {
+            piece_bytes(piece, expectb, self.line)?.visit(
+                expectb,
+                &mut |chunk| {
+                    out.write_all(chunk)?;
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for ValueExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, piece) in self.pieces.iter().enumerate() {
+            match (i, piece.starts_ambiguously()) {
+                (0, _) => write!(f, "{}", piece)?,
+                (_, true) => write!(f, " ({})", piece)?,
+                (_, false) => write!(f, " {}", piece)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Give the value a piece copies as it is: a name's, or a call's.
+///
+/// # Arguments
+///
+/// * `piece`   - The piece
+/// * `expectb` - The running script
+///
+/// # Returns
+///
+/// A copy of the value, or None for another piece.
+fn copied<'a>(piece: &Piece, expectb: &'a Expectb) -> Option<&'a Value> {
+    match piece {
+        Piece::Name(n) => Some(n.get(expectb)),
+        Piece::Call(_, slot) => Some(expectb.value(*slot)),
+        _ => None,
+    }
+}
+
+/// Make an error at a line.
+///
+/// # Arguments
+///
+/// * `line`    - The line
+/// * `message` - What is wrong
+///
+/// # Returns
+///
+/// The error.
+fn at(line: usize, message: String) -> ExpectbExecutorError {
+    ExpectbExecutorError::AtLine(line, message)
+}
+
+/// A value as an expression works it out, borrowed from what it uses
+/// wherever it can be, so that nothing is copied.
+#[derive(Clone, Copy)]
+pub(crate) enum Ev<'a> {
+    /// A number
+    Num(Num),
+    /// Bytes
+    Bytes(BytesEv<'a>),
+    /// An array of numbers
+    Array(ArrayEv<'a>),
+    /// Any other value: nomatch, timeout or eof with their bytes, the
+    /// word for a kind, none or a pattern
+    Other(&'a Value),
+}
+
+/// Bytes, as a range of where they come from.
+#[derive(Clone, Copy)]
+pub(crate) struct BytesEv<'a> {
+    /// Where they come from
+    src: Src<'a>,
+    /// The first byte of the range
+    start: usize,
+    /// Just past its last byte
+    end: usize,
+}
+
+/// Where bytes come from.
+#[derive(Clone, Copy)]
+enum Src<'a> {
+    /// Bytes held by a name or written in the script
+    Flat(&'a [u8]),
+    /// Pieces joined, worked out as they are needed, with the line they
+    /// are on
+    Joined(&'a [Piece], usize),
+    /// A number's bytes, in its byte order
+    Num(Num),
+    /// An array's bytes, each element in the order of the element type
+    Array(ArrayEv<'a>, NumType),
+}
+
+/// The type of a callback that takes bytes a chunk at a time
+type Chunks<'f> = dyn FnMut(&[u8]) -> Result<(), ExpectbExecutorError> + 'f;
+
+impl<'a> BytesEv<'a> {
+    /// Make bytes from a slice.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The slice
+    ///
+    /// # Returns
+    ///
+    /// The bytes.
+    fn flat(bytes: &'a [u8]) -> BytesEv<'a> {
+        BytesEv {
+            src: Src::Flat(bytes),
+            start: 0,
+            end: bytes.len(),
+        }
+    }
+
+    /// Give the number of bytes.
+    ///
+    /// # Returns
+    ///
+    /// The length.
+    fn len(&self) -> usize {
+        self.end - self.start
+    }
+
+    /// Give a range of the bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `from` - Its first byte
+    /// * `to`   - Just past its last
+    ///
+    /// # Returns
+    ///
+    /// The bytes in the range.
+    fn sub(&self, from: usize, to: usize) -> BytesEv<'a> {
+        BytesEv {
+            src: self.src,
+            start: self.start + from,
+            end: self.start + to,
+        }
+    }
+
+    /// Give the bytes as one slice, if they are one.
+    ///
+    /// # Returns
+    ///
+    /// The slice, or None if they come from pieces, numbers or arrays.
+    fn as_flat(&self) -> Option<&'a [u8]> {
+        match self.src {
+            Src::Flat(b) => Some(&b[self.start..self.end]),
+            _ => None,
+        }
+    }
+
+    /// Give each chunk of the bytes, in order.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    /// * `f`       - Called with each chunk
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if working out a piece fails, or f fails.
+    fn visit(
+        &self,
+        expectb: &'a Expectb,
+        f: &mut Chunks<'_>,
+    ) -> Result<(), ExpectbExecutorError> {
+        let (start, end) = (self.start, self.end);
+        if start >= end {
+            return Ok(());
+        }
+        match self.src {
+            Src::Flat(b) => f(&b[start..end]),
+            Src::Num(n) => {
+                let mut word = [0u8; 8];
+                n.encode(&mut word).map_err(|m| at(0, m))?;
+                f(&word[start..end])
+            }
+            Src::Array(a, t) => {
+                let size = t.prim.size();
+                let mut word = [0u8; 8];
+                for i in start / size..end.div_ceil(size) {
+                    let n =
+                        a.get(i, expectb)?.fit(t).map_err(|m| at(a.line, m))?;
+                    n.encode(&mut word).map_err(|m| at(a.line, m))?;
+                    let from = start.max(i * size) - i * size;
+                    let to = end.min((i + 1) * size) - i * size;
+                    f(&word[from..to])?;
+                }
+                Ok(())
+            }
+            Src::Joined(pieces, line) => {
+                let mut offset = 0;
+                for piece in pieces {
+                    if offset >= end {
+                        break;
+                    }
+                    let bytes = piece_bytes(piece, expectb, line)?;
+                    let len = bytes.len();
+                    let (from, to) = (start.max(offset), end.min(offset + len));
+                    if from < to {
+                        bytes
+                            .sub(from - offset, to - offset)
+                            .visit(expectb, f)?;
+                    }
+                    offset += len;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Give one of the bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `i`       - Which, from 0
+    /// * `expectb` - The running script
+    ///
+    /// # Returns
+    ///
+    /// The byte.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if working out a piece fails.
+    fn byte(
+        &self,
+        i: usize,
+        expectb: &'a Expectb,
+    ) -> Result<u8, ExpectbExecutorError> {
+        let mut byte = 0;
+        self.sub(i, i + 1).visit(expectb, &mut |chunk| {
+            byte = chunk[0];
+            Ok(())
+        })?;
+        Ok(byte)
+    }
+}
+
+/// Compare two runs of bytes.
+///
+/// # Arguments
+///
+/// * `a`       - One
+/// * `b`       - The other
+/// * `expectb` - The running script
+///
+/// # Returns
+///
+/// True if they are the same bytes.
+///
+/// # Errors
+///
+/// Returns an error if working out a piece fails.
+fn bytes_equal<'a>(
+    a: BytesEv<'a>,
+    b: BytesEv<'a>,
+    expectb: &'a Expectb,
+) -> Result<bool, ExpectbExecutorError> {
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    if let (Some(x), Some(y)) = (a.as_flat(), b.as_flat()) {
+        return Ok(x == y);
+    }
+    let mut equal = true;
+    let mut offset = 0;
+    a.visit(expectb, &mut |chunk| {
+        if equal {
+            let mut k = 0;
+            b.sub(offset, offset + chunk.len()).visit(
+                expectb,
+                &mut |part| {
+                    equal &= part == &chunk[k..k + part.len()];
+                    k += part.len();
+                    Ok(())
+                },
+            )?;
+        }
+        offset += chunk.len();
+        Ok(())
+    })?;
+    Ok(equal)
+}
+
+/// An array of numbers, as a range of where they come from.
+#[derive(Clone, Copy)]
+pub(crate) struct ArrayEv<'a> {
+    /// Where they come from
+    src: ArraySrc<'a>,
+    /// The first element of the range
+    start: usize,
+    /// The number of elements in it
+    len: usize,
+    /// The line the array is written on, for errors
+    line: usize,
+}
+
+/// Where an array's elements come from.
+#[derive(Clone, Copy)]
+enum ArraySrc<'a> {
+    /// Elements held by a name
+    Stored(&'a [Num]),
+    /// Elements written in the script, worked out as they are needed
+    Written(&'a [Piece]),
+}
+
+impl<'a> ArrayEv<'a> {
+    /// Give one element.
+    ///
+    /// # Arguments
+    ///
+    /// * `i`       - Which, from 0
+    /// * `expectb` - The running script
+    ///
+    /// # Returns
+    ///
+    /// The element.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if it isn't a number, or working it out fails.
+    fn get(
+        &self,
+        i: usize,
+        expectb: &'a Expectb,
+    ) -> Result<Num, ExpectbExecutorError> {
+        match self.src {
+            ArraySrc::Stored(d) => Ok(d[self.start + i]),
+            ArraySrc::Written(ps) => {
+                num(&ps[self.start + i], expectb, self.line)
+            }
+        }
+    }
+
+    /// Give a range of the elements.
+    ///
+    /// # Arguments
+    ///
+    /// * `from` - Its first element
+    /// * `to`   - Just past its last
+    ///
+    /// # Returns
+    ///
+    /// The elements in the range.
+    fn sub(&self, from: usize, to: usize) -> ArrayEv<'a> {
+        ArrayEv {
+            start: self.start + from,
+            len: to - from,
+            ..*self
+        }
+    }
+
+    /// Give the type the elements share: a number written in the script
+    /// takes the type of the others.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    ///
+    /// # Returns
+    ///
+    /// The type, or None for an array with no elements.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the elements' types differ.
+    fn elem_kind(
+        &self,
+        expectb: &'a Expectb,
+    ) -> Result<Option<NumKind>, ExpectbExecutorError> {
+        let mut kind: Option<NumKind> = None;
+        for i in 0..self.len {
+            let k = self.get(i, expectb)?.kind;
+            kind = Some(match kind {
+                None => k,
+                Some(have) => common_kind(have, k)
+                    .ok_or_else(|| at(self.line, elements_differ(have, k)))?,
+            });
+        }
+        Ok(kind)
+    }
+}
+
+/// Explain that an array's elements have different types.
+///
+/// # Arguments
+///
+/// * `a` - One type
+/// * `b` - Another
+///
+/// # Returns
+///
+/// The explanation.
+fn elements_differ(a: NumKind, b: NumKind) -> String {
+    format!(
+        "an array's elements must have one type, not {} and {}",
+        a, b
+    )
+}
+
+/// Give the element type an array is stored with: the assignment's, or
+/// the one its elements share.
+///
+/// # Arguments
+///
+/// * `a`       - The array
+/// * `ty`      - The type the assignment gives it, if any
+/// * `expectb` - The running script
+/// * `line`    - The line, for errors
+///
+/// # Returns
+///
+/// The element type.
+///
+/// # Errors
+///
+/// Returns an error if the array doesn't fit the assignment's type.
+fn array_type(
+    a: ArrayEv,
+    ty: Option<Type>,
+    expectb: &Expectb,
+    line: usize,
+) -> Result<NumType, ExpectbExecutorError> {
+    match ty {
+        Some(Type::Array(t, n)) if n == a.len => Ok(t),
+        Some(Type::Array(t, n)) => Err(at(
+            line,
+            format!("an array of {} elements can't be a [{}; {}]", a.len, t, n),
+        )),
+        Some(other) => Err(at(
+            line,
+            format!("an array can't be given the type {}", other),
+        )),
+        None => match a.elem_kind(expectb)? {
+            Some(NumKind::Typed(t)) => Ok(t),
+            Some(NumKind::Float) => Ok(NumType::plain(Prim::F64)),
+            Some(NumKind::Int) | None => Ok(NumType::plain(Prim::I64)),
+        },
+    }
+}
+
+/// Give the view of a value a name holds.
+///
+/// # Arguments
+///
+/// * `value` - The value
+///
+/// # Returns
+///
+/// The view.
+fn value_ev(value: &Value) -> Ev<'_> {
+    match value {
+        Value::Bytes(b) => Ev::Bytes(BytesEv::flat(b)),
+        Value::Num(n) => Ev::Num(*n),
+        Value::Number(x) => Ev::Num(Num::f64(*x)),
+        Value::Array(a) => Ev::Array(ArrayEv {
+            src: ArraySrc::Stored(&a.data),
+            start: 0,
+            len: a.data.len(),
+            line: 0,
+        }),
+        other => Ev::Other(other),
+    }
+}
+
+/// Work out a piece.
+///
+/// # Arguments
+///
+/// * `piece`   - The piece
+/// * `expectb` - The running script
+/// * `line`    - The line, for errors in pieces that have none
+///
+/// # Returns
+///
+/// Its value.
+///
+/// # Errors
+///
+/// Returns an error if an operator doesn't apply, on overflow, or on an
+/// index out of range.
+pub(crate) fn eval<'a>(
+    piece: &'a Piece,
+    expectb: &'a Expectb,
+    line: usize,
+) -> Result<Ev<'a>, ExpectbExecutorError> {
+    Ok(match piece {
+        Piece::Literal(b) => Ev::Bytes(BytesEv::flat(b)),
+        Piece::Name(name) => value_ev(name.get(expectb)),
+        Piece::Call(_, slot) => value_ev(expectb.value(*slot)),
+        Piece::Kind(kind) => Ev::Other(kind),
+        Piece::Number(n) => Ev::Num(*n),
+        Piece::Unary(op, x, l) => {
+            Ev::Num(num(x, expectb, *l)?.unary(*op).map_err(|m| at(*l, m))?)
+        }
+        Piece::Binary(op, a, b, l) => binary(*op, a, b, expectb, *l)?,
+        Piece::As(x, ty, l) => convert(x, *ty, expectb, *l)?,
+        Piece::Index(b, i, l) => {
+            let i = num(i, expectb, *l)?.index().map_err(|m| at(*l, m))?;
+            match eval(b, expectb, *l)? {
+                Ev::Bytes(bytes) if i < bytes.len() => {
+                    let byte = bytes.byte(i, expectb)?;
+                    Ev::Num(
+                        Num::int(byte as i128)
+                            .fit(U8)
+                            .map_err(|m| at(*l, m))?,
+                    )
+                }
+                Ev::Array(a) if i < a.len => Ev::Num(a.get(i, expectb)?),
+                Ev::Bytes(bytes) => {
+                    return Err(out_of_range(i, bytes.len(), *l))
+                }
+                Ev::Array(a) => return Err(out_of_range(i, a.len, *l)),
+                _ => {
+                    return Err(at(
+                        *l,
+                        "only bytes and arrays can be indexed".into(),
+                    ))
+                }
+            }
+        }
+        Piece::Slice(b, s, t, inclusive, l) => {
+            let base = eval(b, expectb, *l)?;
+            let len = match base {
+                Ev::Bytes(bytes) => bytes.len(),
+                Ev::Array(a) => a.len,
+                _ => {
+                    return Err(at(
+                        *l,
+                        "only bytes and arrays can be sliced".into(),
+                    ))
+                }
+            };
+            let bound = |p: &Option<Box<Piece>>, default| match p {
+                Some(p) => num(p, expectb, *l)?.index().map_err(|m| at(*l, m)),
+                None => Ok(default),
+            };
+            let from = bound(s, 0)?;
+            let to = match (bound(t, len)?, inclusive) {
+                (to, true) => to + 1,
+                (to, false) => to,
+            };
+            if from > to || to > len {
+                return Err(at(
+                    *l,
+                    format!(
+                        "the range {}..{} is out of range for {} elements",
+                        from, to, len
+                    ),
+                ));
+            }
+            match base {
+                Ev::Bytes(bytes) => Ev::Bytes(bytes.sub(from, to)),
+                Ev::Array(a) => Ev::Array(a.sub(from, to)),
+                _ => unreachable!("internal error: neither bytes nor array"),
+            }
+        }
+        Piece::Array(ps, l) => Ev::Array(ArrayEv {
+            src: ArraySrc::Written(ps),
+            start: 0,
+            len: ps.len(),
+            line: *l,
+        }),
+        Piece::Group(v) => match v.pieces.as_slice() {
+            [p] => eval(p, expectb, line)?,
+            ps => {
+                let mut len = 0;
+                for p in ps {
+                    len += piece_bytes(p, expectb, line)?.len();
+                }
+                Ev::Bytes(BytesEv {
+                    src: Src::Joined(ps, line),
+                    start: 0,
+                    end: len,
+                })
+            }
+        },
+    })
+}
+
+/// Make the error for an index out of range.
+///
+/// # Arguments
+///
+/// * `i`    - The index
+/// * `len`  - The length
+/// * `line` - The line
+///
+/// # Returns
+///
+/// The error.
+fn out_of_range(i: usize, len: usize, line: usize) -> ExpectbExecutorError {
+    at(
+        line,
+        format!("the index {} is out of range for {} elements", i, len),
+    )
+}
+
+/// Work out a piece that must be a number.
+///
+/// # Arguments
+///
+/// * `piece`   - The piece
+/// * `expectb` - The running script
+/// * `line`    - The line, for errors
+///
+/// # Returns
+///
+/// The number.
+///
+/// # Errors
+///
+/// Returns an error if it isn't a number, or working it out fails.
+fn num(
+    piece: &Piece,
+    expectb: &Expectb,
+    line: usize,
+) -> Result<Num, ExpectbExecutorError> {
+    match eval(piece, expectb, line)? {
+        Ev::Num(n) => Ok(n),
+        Ev::Bytes(_) => Err(at(
+            line,
+            format!(
+                "{} is bytes, where a number is wanted: read bytes as a \
+                 number with as, as in {} as u16be",
+                piece, piece
+            ),
+        )),
+        Ev::Array(_) => {
+            Err(at(line, format!("{} is an array, not a number", piece)))
+        }
+        Ev::Other(v) => Err(at(
+            line,
+            format!("{} is {}, not a number", piece, v.kind_word()),
+        )),
+    }
+}
+
+/// Work out a piece that must be a bool.
+///
+/// # Arguments
+///
+/// * `piece`   - The piece
+/// * `expectb` - The running script
+/// * `line`    - The line, for errors
+///
+/// # Returns
+///
+/// The bool.
+///
+/// # Errors
+///
+/// Returns an error if it isn't a bool, or working it out fails.
+fn truth(
+    piece: &Piece,
+    expectb: &Expectb,
+    line: usize,
+) -> Result<bool, ExpectbExecutorError> {
+    num(piece, expectb, line)?.truth().map_err(|m| at(line, m))
+}
+
+/// Work out a binary operator.
+///
+/// # Arguments
+///
+/// * `op`      - The operator
+/// * `a`       - The left side
+/// * `b`       - The right side
+/// * `expectb` - The running script
+/// * `line`    - The line, for errors
+///
+/// # Returns
+///
+/// The result.
+///
+/// # Errors
+///
+/// Returns an error if the operator doesn't apply to the sides, on
+/// overflow and on dividing an integer by zero.
+fn binary<'a>(
+    op: BinOp,
+    a: &'a Piece,
+    b: &'a Piece,
+    expectb: &'a Expectb,
+    line: usize,
+) -> Result<Ev<'a>, ExpectbExecutorError> {
+    let result = match op {
+        BinOp::And => truth(a, expectb, line)? && truth(b, expectb, line)?,
+        BinOp::Or => truth(a, expectb, line)? || truth(b, expectb, line)?,
+        BinOp::Eq | BinOp::Ne => {
+            let x = eval(a, expectb, line)?;
+            let y = eval(b, expectb, line)?;
+            equal(x, y, expectb, line)? == (op == BinOp::Eq)
+        }
+        op => {
+            let x = num(a, expectb, line)?;
+            let y = num(b, expectb, line)?;
+            return Ok(Ev::Num(x.binary(op, y).map_err(|m| at(line, m))?));
+        }
+    };
+    Ok(Ev::Num(Num::bool(result)))
+}
+
+/// Compare two values, as `==` does: numbers of one type, bytes byte by
+/// byte, arrays element by element, and a kind with the word for it.
+/// Values of different sorts are not equal.
+///
+/// # Arguments
+///
+/// * `x`       - One value
+/// * `y`       - The other
+/// * `expectb` - The running script
+/// * `line`    - The line, for errors
+///
+/// # Returns
+///
+/// True if they are equal.
+///
+/// # Errors
+///
+/// Returns an error if two numbers, or two arrays' elements, have
+/// different types.
+fn equal<'a>(
+    x: Ev<'a>,
+    y: Ev<'a>,
+    expectb: &'a Expectb,
+    line: usize,
+) -> Result<bool, ExpectbExecutorError> {
+    let same = |a: Num, b: Num| {
+        a.binary(BinOp::Eq, b)
+            .map(|r| r == Num::bool(true))
+            .map_err(|m| at(line, m))
+    };
+    match (x, y) {
+        (Ev::Num(a), Ev::Num(b)) => same(a, b),
+        (Ev::Bytes(a), Ev::Bytes(b)) => bytes_equal(a, b, expectb),
+        (Ev::Array(a), Ev::Array(b)) => {
+            if a.len != b.len {
+                return Ok(false);
+            }
+            for i in 0..a.len {
+                if !same(a.get(i, expectb)?, b.get(i, expectb)?)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        (Ev::Other(a), Ev::Other(b)) => Ok(a.equals(b)),
+        _ => Ok(false),
+    }
+}
+
+/// Work out a conversion with `as`.
+///
+/// # Arguments
+///
+/// * `x`       - What is converted
+/// * `ty`      - The type it becomes
+/// * `expectb` - The running script
+/// * `line`    - The line, for errors
+///
+/// # Returns
+///
+/// The converted value.
+///
+/// # Errors
+///
+/// Returns an error if the conversion doesn't apply.
+fn convert<'a>(
+    x: &'a Piece,
+    ty: Type,
+    expectb: &'a Expectb,
+    line: usize,
+) -> Result<Ev<'a>, ExpectbExecutorError> {
+    let value = eval(x, expectb, line)?;
+    match (ty, value) {
+        (Type::Num(t), Ev::Num(n)) => {
+            Ok(Ev::Num(n.cast(t).map_err(|m| at(line, m))?))
+        }
+        (Type::Num(t), Ev::Bytes(b)) => {
+            if b.len() > 8 {
+                return Err(at(
+                    line,
+                    format!(
+                        "{} bytes can't be read as a {}, which is {} bytes",
+                        b.len(),
+                        t,
+                        t.prim.size()
+                    ),
+                ));
+            }
+            let mut word = [0u8; 8];
+            let mut k = 0;
+            b.visit(expectb, &mut |chunk| {
+                word[k..k + chunk.len()].copy_from_slice(chunk);
+                k += chunk.len();
+                Ok(())
+            })?;
+            Ok(Ev::Num(
+                Num::decode(&word[..k], t).map_err(|m| at(line, m))?,
+            ))
+        }
+        (Type::Bytes, value) => {
+            Ok(Ev::Bytes(to_bytes(value, x, expectb, line)?))
+        }
+        (ty, _) => {
+            Err(at(line, format!("{} can't be converted to a {}", x, ty)))
+        }
+    }
+}
+
+/// Give a value as bytes, to join or send: bytes as they are, a number
+/// or an array in its type's byte order.
+///
+/// # Arguments
+///
+/// * `value`   - The value
+/// * `piece`   - The piece it came from, for errors
+/// * `expectb` - The running script
+/// * `line`    - The line, for errors
+///
+/// # Returns
+///
+/// The bytes.
+///
+/// # Errors
+///
+/// Returns `NotBytes` for a value that has no bytes to give, or an error
+/// for a number with no byte order.
+fn to_bytes<'a>(
+    value: Ev<'a>,
+    piece: &Piece,
+    expectb: &'a Expectb,
+    line: usize,
+) -> Result<BytesEv<'a>, ExpectbExecutorError> {
+    match value {
+        Ev::Bytes(b) => Ok(b),
+        Ev::Num(n) => {
+            let mut word = [0u8; 8];
+            let size = n.encode(&mut word).map_err(|m| at(line, m))?;
+            Ok(BytesEv {
+                src: Src::Num(n),
+                start: 0,
+                end: size,
+            })
+        }
+        Ev::Array(a) => {
+            let t = match a.elem_kind(expectb)? {
+                Some(NumKind::Typed(t)) if t.encodable() => t,
+                Some(NumKind::Typed(t)) => {
+                    return Err(at(line, t.not_encodable()))
+                }
+                Some(_) => {
+                    return Err(at(
+                        line,
+                        format!(
+                            "{} has no element type, so it can't be sent or \
+                             joined to bytes: give it one, as [u8; {}]",
+                            piece, a.len
+                        ),
+                    ))
+                }
+                None => U8,
+            };
+            Ok(BytesEv {
+                src: Src::Array(a, t),
+                start: 0,
+                end: a.len * t.prim.size(),
+            })
+        }
+        Ev::Other(v) => Err(ExpectbExecutorError::NotBytes(
+            piece.to_string(),
+            v.kind_word().to_string(),
+        )),
+    }
+}
+
+/// Work out a piece as bytes, to join or send.
+///
+/// # Arguments
+///
+/// * `piece`   - The piece
+/// * `expectb` - The running script
+/// * `line`    - The line, for errors
+///
+/// # Returns
+///
+/// The bytes.
+///
+/// # Errors
+///
+/// Returns an error if it has no bytes to give, or working it out fails.
+fn piece_bytes<'a>(
+    piece: &'a Piece,
+    expectb: &'a Expectb,
+    line: usize,
+) -> Result<BytesEv<'a>, ExpectbExecutorError> {
+    to_bytes(eval(piece, expectb, line)?, piece, expectb, line)
+}
+
+/// Write bytes in hex, as `hex [61 62]`.
+///
+/// # Arguments
+///
+/// * `out`     - Where to write
+/// * `bytes`   - The bytes
+/// * `expectb` - The running script
+///
+/// # Errors
+///
+/// Returns an error if working them out, or the writing, fails.
+fn write_hex(
+    out: &mut dyn std::io::Write,
+    bytes: BytesEv,
+    expectb: &Expectb,
+) -> Result<(), ExpectbExecutorError> {
+    out.write_all(b"hex [")?;
+    let mut first = true;
+    bytes.visit(expectb, &mut |chunk| {
+        for byte in chunk {
+            match first {
+                true => write!(out, "{:02x}", byte)?,
+                false => write!(out, " {:02x}", byte)?,
+            }
+            first = false;
+        }
+        Ok(())
+    })?;
+    out.write_all(b"]")?;
+    Ok(())
+}
+
+/// Write an array's elements, as `[1, 2, 3]`.
+///
+/// # Arguments
+///
+/// * `out`     - Where to write
+/// * `a`       - The array
+/// * `expectb` - The running script
+///
+/// # Errors
+///
+/// Returns an error if working them out, or the writing, fails.
+fn write_array(
+    out: &mut dyn std::io::Write,
+    a: ArrayEv,
+    expectb: &Expectb,
+) -> Result<(), ExpectbExecutorError> {
+    out.write_all(b"[")?;
+    for i in 0..a.len {
+        if i > 0 {
+            out.write_all(b", ")?;
+        }
+        write!(out, "{}", a.get(i, expectb)?)?;
+    }
+    out.write_all(b"]")?;
+    Ok(())
+}
+
+/// Run the calls in a piece, in order, storing each result.
+///
+/// # Arguments
+///
+/// * `piece`   - The piece
+/// * `expectb` - The running script
+///
+/// # Errors
+///
+/// Returns an error if a call fails, or working out the left side of
+/// `&&` or `||` does.
+fn run_calls(
+    piece: &Piece,
+    expectb: &mut Expectb,
+) -> Result<(), ExpectbExecutorError> {
+    if !piece.has_call() {
+        return Ok(());
+    }
+    match piece {
+        Piece::Call(call, slot) => call.store_result(expectb, *slot),
+        Piece::Binary(op @ (BinOp::And | BinOp::Or), a, b, l) => {
+            run_calls(a, expectb)?;
+            if b.has_call() && truth(a, expectb, *l)? == (*op == BinOp::And) {
+                run_calls(b, expectb)?;
+            }
+            Ok(())
+        }
+        Piece::Unary(_, x, _) | Piece::As(x, _, _) => run_calls(x, expectb),
+        Piece::Binary(_, a, b, _) | Piece::Index(a, b, _) => {
+            run_calls(a, expectb)?;
+            run_calls(b, expectb)
+        }
+        Piece::Slice(b, s, t, _, _) => {
+            run_calls(b, expectb)?;
+            for bound in [s, t].into_iter().flatten() {
+                run_calls(bound, expectb)?;
+            }
+            Ok(())
+        }
+        Piece::Array(ps, _) => {
+            for p in ps {
+                run_calls(p, expectb)?;
+            }
+            Ok(())
+        }
+        Piece::Group(v) => v.run_calls(expectb),
+        _ => Ok(()),
+    }
+}
+
+/// Report a piece that can't be joined to bytes or sent, when that is
+/// known as the script is parsed: a number with no type, or with no byte
+/// order.
+///
+/// # Arguments
+///
+/// * `r`    - The resolver
+/// * `info` - What is known of the piece
+/// * `line` - Its line
+fn check_joinable(r: &mut Resolver, info: Info, line: usize) {
+    let kind = match info.ty {
+        Ty::Num(k) | Ty::Array(Some(k), _) => k,
+        _ => return,
+    };
+    match kind {
+        NumKind::Typed(t) if !t.encodable() => {
+            r.error(line, &t.not_encodable())
+        }
+        NumKind::Typed(_) => {}
+        _ => r.error(
+            line,
+            "a number written alone has no size or byte order, so it can't \
+             be sent or joined to bytes: give it a type, as 5 as u8, or \
+             write the bytes, as dec [5]",
+        ),
+    }
+}
+
+/// Give the longest a number of a type can be as bytes.
+///
+/// # Arguments
+///
+/// * `kind` - Its type
+///
+/// # Returns
+///
+/// The length.
+fn num_len(kind: NumKind) -> Option<Size> {
+    Some(Size::bytes(match kind {
+        NumKind::Typed(t) => t.prim.size() as u64,
+        _ => 0,
+    }))
+}
+
+/// Report that a piece must be a number, if what is known of it says it
+/// isn't.
+///
+/// # Arguments
+///
+/// * `r`    - The resolver
+/// * `info` - What is known of the piece
+/// * `what` - The operator that wants a number
+/// * `line` - The line
+///
+/// # Returns
+///
+/// The number's type, if it is known to be a number.
+fn want_num(
+    r: &mut Resolver,
+    info: Info,
+    what: &str,
+    line: usize,
+) -> Option<NumKind> {
+    let found = match info.ty {
+        Ty::Num(k) => return Some(k),
+        Ty::Unknown => return None,
+        Ty::Bytes => "bytes",
+        Ty::Other => "a kind",
+        Ty::Array(..) => "an array",
+    };
+    r.error(line, &format!("{} takes numbers, not {}", what, found));
+    None
+}
+
+/// Resolve a piece's names and calls, and find what the parser can tell
+/// of it, reporting the errors of type it finds.
+///
+/// # Arguments
+///
+/// * `piece` - The piece
+/// * `r`     - The resolver
+///
+/// # Returns
+///
+/// What is known of it.
+fn resolve_piece(piece: &mut Piece, r: &mut Resolver) -> Info {
+    match piece {
+        Piece::Literal(b) => {
+            Info::new(Ty::Bytes, Some(Size::bytes(b.len() as u64)))
+        }
+        Piece::Name(name) => match r.lookup_value(name) {
+            Some(slot) => Info::new(slot.vty, slot.max_len),
+            None => Info::new(Ty::Unknown, Some(Size::default())),
+        },
+        Piece::Kind(_) => Info::new(Ty::Other, Some(Size::default())),
+        Piece::Number(n) => Info::new(Ty::Num(n.kind), num_len(n.kind)),
+        Piece::Call(call, slot) => {
+            let max_len = call.resolve(r);
+            *slot = r.new_slot(crate::value::NameType::Value, max_len);
+            Info::new(Ty::Unknown, max_len)
+        }
+        Piece::Unary(op, x, l) => {
+            let op = *op;
+            let info = resolve_piece(x, r);
+            let Some(kind) = want_num(r, info, op.symbol(), *l) else {
+                return Info::new(Ty::Unknown, None);
+            };
+            let bad = match (op, kind) {
+                (UnOp::Neg, NumKind::Typed(t)) => {
+                    t.prim == Prim::Bool || !(t.prim.is_float() || is_signed(t))
+                }
+                (UnOp::Not, NumKind::Typed(t)) => t.prim.is_float(),
+                (UnOp::Not, NumKind::Float) => true,
+                _ => false,
+            };
+            if bad {
+                r.error(
+                    *l,
+                    &format!("{} doesn't apply to a {}", op.symbol(), kind),
+                );
+            }
+            Info::new(Ty::Num(kind), num_len(kind))
+        }
+        Piece::Binary(op, a, b, l) => {
+            let (op, l) = (*op, *l);
+            let x = resolve_piece(a, r);
+            let y = resolve_piece(b, r);
+            let bool_info = Info::new(Ty::Num(BOOL), num_len(BOOL));
+            match op {
+                BinOp::And | BinOp::Or => {
+                    for side in [x, y] {
+                        if let Some(k) = want_num(r, side, op.symbol(), l) {
+                            if k != BOOL {
+                                r.error(
+                                    l,
+                                    &format!(
+                                        "{} takes bools, not a {}",
+                                        op.symbol(),
+                                        k
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    bool_info
+                }
+                BinOp::Eq | BinOp::Ne => {
+                    if let (Ty::Num(p), Ty::Num(q)) = (x.ty, y.ty) {
+                        if let Err(m) = unify_kinds(p, q, op) {
+                            r.error(l, &m);
+                        }
+                    }
+                    bool_info
+                }
+                op => {
+                    let p = want_num(r, x, op.symbol(), l);
+                    let q = want_num(r, y, op.symbol(), l);
+                    let (Some(p), Some(q)) = (p, q) else {
+                        return Info::new(Ty::Unknown, None);
+                    };
+                    match unify_kinds(p, q, op) {
+                        Ok(k) => Info::new(Ty::Num(k), num_len(k)),
+                        Err(m) => {
+                            r.error(l, &m);
+                            Info::new(Ty::Unknown, None)
+                        }
+                    }
+                }
+            }
+        }
+        Piece::As(x, ty, l) => {
+            let info = resolve_piece(x, r);
+            match *ty {
+                Type::Num(t) => {
+                    match info.ty {
+                        Ty::Num(NumKind::Typed(k)) => {
+                            let from = crate::expr::Num {
+                                kind: NumKind::Typed(k),
+                                raw: match k.prim {
+                                    Prim::Bool => crate::expr::Raw::Bool(false),
+                                    p if p.is_float() => {
+                                        crate::expr::Raw::Float(0.0)
+                                    }
+                                    _ => crate::expr::Raw::Int(0),
+                                },
+                            };
+                            if let Err(m) = from.cast(t) {
+                                r.error(*l, &m);
+                            }
+                        }
+                        Ty::Num(_) | Ty::Unknown => {}
+                        Ty::Bytes => {
+                            if !t.encodable() {
+                                r.error(
+                                    *l,
+                                    &format!(
+                                        "bytes can't be read as a {}, which \
+                                         has no byte order: use {}be or {}le",
+                                        t, t, t
+                                    ),
+                                );
+                            } else if let Piece::Literal(b) = x.as_ref() {
+                                if b.len() != t.prim.size() {
+                                    r.error(
+                                        *l,
+                                        &format!(
+                                            "{} bytes can't be read as a {}, \
+                                             which is {} bytes",
+                                            b.len(),
+                                            t,
+                                            t.prim.size()
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        Ty::Other | Ty::Array(..) => r.error(
+                            *l,
+                            &format!(
+                                "only numbers and bytes convert to a {}",
+                                t
+                            ),
+                        ),
+                    }
+                    let kind = NumKind::Typed(t);
+                    Info::new(Ty::Num(kind), num_len(kind))
+                }
+                Type::Bytes => {
+                    check_joinable(r, info, *l);
+                    Info::new(Ty::Bytes, info.len)
+                }
+                Type::Array(..) => {
+                    r.error(*l, "as can't give an array");
+                    Info::new(Ty::Unknown, None)
+                }
+            }
+        }
+        Piece::Index(b, i, l) => {
+            let base = resolve_piece(b, r);
+            let index = resolve_piece(i, r);
+            want_index(r, index, *l);
+            match base.ty {
+                Ty::Bytes => Info::new(
+                    Ty::Num(NumKind::Typed(U8)),
+                    num_len(NumKind::Typed(U8)),
+                ),
+                Ty::Array(Some(k), _) => Info::new(Ty::Num(k), num_len(k)),
+                Ty::Array(None, _) | Ty::Unknown => {
+                    Info::new(Ty::Unknown, None)
+                }
+                Ty::Num(_) | Ty::Other => {
+                    r.error(*l, "only bytes and arrays can be indexed");
+                    Info::new(Ty::Unknown, None)
+                }
+            }
+        }
+        Piece::Slice(b, s, t, _, l) => {
+            let base = resolve_piece(b, r);
+            for bound in [s, t].into_iter().flatten() {
+                let info = resolve_piece(bound, r);
+                want_index(r, info, *l);
+            }
+            match base.ty {
+                Ty::Num(_) | Ty::Other => {
+                    r.error(*l, "only bytes and arrays can be sliced");
+                    Info::new(Ty::Unknown, None)
+                }
+                _ => base,
+            }
+        }
+        Piece::Array(ps, l) => {
+            let mut kind: Option<NumKind> = None;
+            let mut known = true;
+            for p in ps.iter_mut() {
+                let info = resolve_piece(p, r);
+                match info.ty {
+                    Ty::Num(k) => {
+                        kind = match kind {
+                            None => Some(k),
+                            Some(have) => match common_kind(have, k) {
+                                Some(common) => Some(common),
+                                None => {
+                                    r.error(*l, &elements_differ(have, k));
+                                    Some(have)
+                                }
+                            },
+                        }
+                    }
+                    Ty::Unknown => known = false,
+                    Ty::Array(..) => {
+                        r.error(*l, "arrays of arrays aren't supported yet")
+                    }
+                    Ty::Bytes | Ty::Other => r.error(
+                        *l,
+                        "an array's elements are numbers; bytes are already \
+                         an array of bytes",
+                    ),
+                }
+            }
+            let kind = if known { kind } else { None };
+            let len = kind
+                .and_then(num_len)
+                .map(|size| size.times(ps.len() as u64));
+            Info::new(
+                Ty::Array(kind, ps.len()),
+                len.or(Some(Size::bytes(8 * ps.len() as u64))),
+            )
+        }
+        Piece::Group(v) => v.resolve(r),
+    }
+}
+
+/// Say whether a type is a signed integer.
+///
+/// # Arguments
+///
+/// * `t` - The type
+///
+/// # Returns
+///
+/// True for i8 through i64.
+fn is_signed(t: NumType) -> bool {
+    matches!(t.prim, Prim::I8 | Prim::I16 | Prim::I32 | Prim::I64)
+}
+
+/// Report an index or a slice bound that is known not to be an integer.
+///
+/// # Arguments
+///
+/// * `r`    - The resolver
+/// * `info` - What is known of it
+/// * `line` - The line
+fn want_index(r: &mut Resolver, info: Info, line: usize) {
+    if let Some(k) = want_num(r, info, "an index", line) {
+        let int = match k {
+            NumKind::Int => true,
+            NumKind::Float => false,
+            NumKind::Typed(t) => t.prim.is_int(),
+        };
+        if !int {
+            r.error(line, &format!("an index is an integer, not a {}", k));
+        }
+    }
+}
+
+/// One piece of what print and its kin write.
+#[derive(Clone, Debug)]
+pub enum PrintPiece {
+    /// Text, written as it is
+    Text(String),
+    /// A value, shown as print shows values: bytes in hex
+    Value(ValueExpr),
+    /// A value, written as `text()` writes it: bytes as they are
+    AsText(ValueExpr),
+}
+
+/// What print and its kin write: pieces, joined.
+#[derive(Clone, Debug)]
+pub struct PrintExpr {
+    /// The pieces, in order
+    pub pieces: Vec<PrintPiece>,
+}
+
+impl PrintExpr {
+    /// Make what a print writes from its pieces.
+    ///
+    /// # Arguments
+    ///
+    /// * `pieces` - The pieces
+    ///
+    /// # Returns
+    ///
+    /// The print expression.
+    pub fn new(pieces: Vec<PrintPiece>) -> PrintExpr {
+        PrintExpr { pieces }
+    }
+
+    /// Resolve the names and calls the pieces use.
+    ///
+    /// # Arguments
+    ///
+    /// * `r` - The resolver
+    pub(crate) fn resolve(&mut self, r: &mut Resolver) {
+        for piece in &mut self.pieces {
+            match piece {
+                PrintPiece::Text(_) => {}
+                PrintPiece::Value(v) | PrintPiece::AsText(v) => {
+                    v.resolve(r);
+                }
+            }
+        }
+    }
+
+    /// Run the calls the pieces use, and check that every piece can be
+    /// written, so that nothing is written if one can't.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming what can't be written.
+    pub(crate) fn check(
+        &self,
+        expectb: &mut Expectb,
+    ) -> Result<(), ExpectbExecutorError> {
+        for piece in &self.pieces {
+            if let PrintPiece::Value(v) | PrintPiece::AsText(v) = piece {
+                v.run_calls(expectb)?;
+            }
+        }
+        self.write_checked(expectb, &mut std::io::sink())
+    }
+
+    /// Write the pieces, as check() has found they can be.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    /// * `out`     - Where to write
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the writing fails.
     pub(crate) fn write_to(
         &self,
         expectb: &Expectb,
         out: &mut dyn std::io::Write,
     ) -> std::io::Result<()> {
+        self.write_checked(expectb, out).map_err(|e| match e {
+            ExpectbExecutorError::IoError(e) => e,
+            other => std::io::Error::other(other.to_string()),
+        })
+    }
+
+    /// Write the pieces.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    /// * `out`     - Where to write
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if working out a piece, or the writing, fails.
+    fn write_checked(
+        &self,
+        expectb: &Expectb,
+        out: &mut dyn std::io::Write,
+    ) -> Result<(), ExpectbExecutorError> {
         for piece in &self.pieces {
             match piece {
                 PrintPiece::Text(text) => out.write_all(text.as_bytes())?,
@@ -1020,49 +2472,17 @@ impl PrintExpr {
         }
         Ok(())
     }
-
-    /// Work out the bytes to print.
-    ///
-    /// # Arguments
-    ///
-    /// * `expectb` - The running script
-    ///
-    /// # Returns
-    ///
-    /// The bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a value's pieces can't be joined.
-    pub fn eval(
-        &self,
-        expectb: &Expectb,
-    ) -> Result<Vec<u8>, ExpectbExecutorError> {
-        let mut out = Vec::new();
-        for piece in &self.pieces {
-            match piece {
-                PrintPiece::Text(text) => {
-                    out.extend_from_slice(text.as_bytes())
-                }
-                PrintPiece::Value(v) => out
-                    .extend_from_slice(v.eval(expectb)?.to_string().as_bytes()),
-                PrintPiece::AsText(v) => v.eval(expectb)?.write_text(&mut out),
-            }
-        }
-        Ok(out)
-    }
 }
 
-/// Quote text the way it is written in a print string: with escapes for
-/// the characters that need them, `{` and `}` doubled and `%` as `\%`.
+/// Write a string as a text string, quoted, as print takes it.
 ///
 /// # Arguments
 ///
-/// * `string` - The text
+/// * `string` - The string
 ///
 /// # Returns
 ///
-/// The quoted text.
+/// The text string.
 pub fn quote_text(string: &str) -> String {
     let mut quoted = String::from("\"");
     for c in string.chars() {
@@ -1088,7 +2508,12 @@ impl fmt::Display for PrintExpr {
             }
             match piece {
                 PrintPiece::Text(text) => write!(f, "{}", quote_text(text))?,
-                PrintPiece::Value(v) => write!(f, "{}", v)?,
+                PrintPiece::Value(v) => match v.pieces.first() {
+                    Some(p) if i > 0 && p.starts_ambiguously() => {
+                        write!(f, "({})", v)?
+                    }
+                    _ => write!(f, "{}", v)?,
+                },
                 PrintPiece::AsText(v) => write!(f, "text({})", v)?,
             }
         }

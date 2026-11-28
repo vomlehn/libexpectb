@@ -16,10 +16,12 @@ use crate::cmd::{Assign, Break, Call, CallArg, CallExpr, Cmd, Cmds, Cond,
     MatchOptions, MatchOpt, Limit, Clause, Control, ControlArg, Memory as MemoryCmd,
     PrintCmd, PrintTo, Send, Setting, Sleep, Source};
 use crate::functions::CrcParams;
-use crate::value::{NameRef, Piece, PrintExpr, PrintPiece, Value, ValueExpr};
+use crate::value::{NameRef, Piece, PrintExpr, Value};
+use crate::expr::{BinOp, Num, Type};
 use crate::pattern::{ByteAtom, Pattern};
-use crate::grammar_help::{extra_cmd, name_ref, name_text, print_expr, value_expr,
-    ConfigValue, ExtraClause};
+use crate::grammar_help::{constant, extra_cmd, invalid, invalid_owned, name_ref,
+    name_text, number, print_expr, print_items, single, value, Bracket,
+    ConfigValue, ExtraClause, Item};
 use std::cell::RefCell;
 use std::time::Duration;
 
@@ -219,8 +221,13 @@ ExtraClause: (TokLoc<'input>, ExtraClause) = {
 }
 
 BreakCmd: Result<Box<dyn Cmd>, ParsingError> = {
-    <loc:@L> Break <value:ValueExpr?> Semicolon=>
-        Ok(Box::new(Break::with_value(value, loc.lineno())))
+    <loc:@L> Break <items:Items?> Semicolon=>? {
+        let value = match items {
+            Some(items) => Some(value(items, loc.clone())?),
+            None => None,
+        };
+        Ok(Ok(Box::new(Break::with_value(value, loc.lineno()))))
+    }
 }
 
 // exit success or exit failure; or exit N, where 0 is success and any
@@ -238,6 +245,8 @@ ExitCmd: Result<Box<dyn Cmd>, ParsingError> = {
             }),
         }
     },
+    // A negative status is a failure, as any status but 0 is
+    Exit Dash Float Semicolon=>Ok(Box::new(Exit::new(ExitStatus::Failure))),
 }
 
 ExitStatus: ExitStatus = {
@@ -247,15 +256,74 @@ ExitStatus: ExitStatus = {
 
 // $name = ...: bind a name to a value
 AssignCmd: Result<Box<dyn Cmd>, ParsingError> = {
-    <loc:@L> <name:Name> Equals <source:Source>=>{
-        let name = name_ref(name, loc);
-        Ok(Box::new(Assign::new(name, source?)))
-    }
+    <loc:@L> <name:Name> <ty:(Colon <Type>)?> Equals <source:Source>=>? {
+        let name = name_ref(name, loc.clone());
+        let source = match source {
+            Ok(source) => source,
+            Err(e) => return Ok(Err(e)),
+        };
+        match Assign::typed(name, ty, source) {
+            Ok(assign) => Ok(Ok(Box::new(assign))),
+            Err(message) => Err(invalid(message, loc)),
+        }
+    },
+    // $x += 1 is $x = $x + 1, binding $x anew with the same type
+    <loc:@L> <name:Name> <op:AssignOp> <rloc:@L> <items:Items> Semicolon=>? {
+        let target = name_ref(name, loc.clone());
+        let rhs = single(items, rloc)?;
+        Ok(Ok(Box::new(Assign::compound(target, op, rhs, loc.lineno()))))
+    },
+}
+
+AssignOp: BinOp = {
+    PlusEq=>BinOp::Add,
+    MinusEq=>BinOp::Sub,
+    StarEq=>BinOp::Mul,
+    SlashEq=>BinOp::Div,
+    PercentEq=>BinOp::Rem,
+    AmpEq=>BinOp::BitAnd,
+    BarEq=>BinOp::BitOr,
+    CaretEq=>BinOp::BitXor,
+    ShlEq=>BinOp::Shl,
+    ShrEq=>BinOp::Shr,
+}
+
+// A type, after : in an assignment or after as: a built-in type, or an
+// array of one
+Type: Type = {
+    <loc:@L> <word:Id>=>? {
+        let word = match word { Tok::Id(w)=>w, _=>unreachable!() };
+        Type::parse(word).ok_or_else(|| invalid_owned(format!(
+            "{} isn't a built-in type: u8 to u64, i8 to i64, f32, f64, bool, \
+             each wider than a byte with be or le, or bytes; XTCE types \
+             aren't supported yet", word), loc))
+    },
+    <loc:@L> LBracket <elem:Type> Semicolon <n:Float> RBracket=>? {
+        let n = match n { Tok::Float(n)=>n, _=>unreachable!() };
+        let n = n.replace('_', "").parse::<usize>().map_err(|_| invalid(
+            "an array's length is a whole number", loc.clone()))?;
+        match elem {
+            Type::Num(t)=>Ok(Type::Array(t, n)),
+            _=>Err(invalid("an array's elements are numbers", loc)),
+        }
+    },
+    <loc:@L> Slash Id=>? Err(invalid(
+        "XTCE types, named by their paths, aren't supported yet", loc)),
 }
 
 // Where an assignment's value comes from
 Source: Result<Source, ParsingError> = {
-    <value:ValueExpr> Semicolon=>Ok(Source::Value(value)),
+    <loc:@L> <items:Items> Semicolon=>? {
+        let mut v = value(items, loc)?;
+        // A call alone stores its result straight in the name
+        if let [Piece::Call(..)] = v.pieces.as_slice() {
+            let Some(Piece::Call(call, _)) = v.pieces.pop() else {
+                unreachable!()
+            };
+            return Ok(Ok(Source::Call(*call)));
+        }
+        Ok(Ok(Source::Value(v)))
+    },
     <loc:@L> Expect <options:MatchOpts> <pattern:ExpectExpr> Semicolon=>{
         let fits = budget.borrow_mut().admit("expect", loc.lineno(), &[&pattern]);
         let pattern = if fits { pattern } else { Pattern::empty() };
@@ -269,7 +337,6 @@ Source: Result<Source, ParsingError> = {
                              .with_ends(timeout, eof).with_options(options)))
     },
     Loop <cmds:Block>=>Ok(Source::Loop(Loop::new(cmds?))),
-    <call:CallExpr> Semicolon=>Ok(Source::Call(call)),
     Env <loc:@L> <name:TextString> Semicolon=>? {
         let bytes = name.text_string_bytes(loc)
             .map_err(|error| ParseError::User { error })?;
@@ -307,7 +374,7 @@ CallExpr: CallExpr = {
 }
 
 CallArg: CallArg = {
-    <value:ValueExpr>=>CallArg::Value(value),
+    <loc:@L> <items:Items>=>? Ok(CallArg::Value(value(items, loc)?)),
     <word:Id>=>match word {
         Tok::Id(w)=>CallArg::Word(w.to_string()),
         _=>unreachable!(),
@@ -353,31 +420,65 @@ ElsePart: Result<(Vec<(Cond, Cmds)>, Option<Cmds>), ParsingError> = {
 }
 
 Cond: Cond = {
-    <left:ValueExpr> EqEq <right:ValueExpr>=>Cond::new(left, false, right),
-    <left:ValueExpr> NotEq <right:ValueExpr>=>Cond::new(left, true, right),
+    <loc:@L> <items:Items>=>? {
+        let line = loc.lineno();
+        let piece = single(items, loc)?;
+        Ok(Cond::new(crate::value::ValueExpr::at_line(vec![piece], line)))
+    },
 }
 
-// A value: pieces joined. Adjacent literals are joined into one.
-ValueExpr: ValueExpr = {
-    <pieces:ValuePiece+>=>value_expr(pieces),
+// A value: operands and operators, sorted into pieces, as Rust's
+// precedence says, by the grammar's helpers. An operator after a value
+// always continues it, so $a -1 is a subtraction and $a [0] an index;
+// a value written next to another is joined to it
+Items: Vec<Item<'input>> = {
+    <Item+>,
 }
 
-ValuePiece: Piece = {
-    BytesStart <bytes:SendByte*> RBracket=>Piece::Literal(bytes),
-    <loc:@L> <text_string:TextString>=>? {
-        let bytes = text_string.text_string_bytes(loc)
-            .map_err(|error| ParseError::User { error })?;
-        Ok(Piece::Literal(bytes))
+Item: Item<'input> = {
+    <loc:@L> <text:TextString>=>Item::Text(text, loc),
+    <loc:@L> BytesStart <bytes:SendByte*> RBracket=>
+        Item::Operand(Piece::Literal(bytes), loc),
+    <loc:@L> <name:Name>=>
+        Item::Operand(Piece::Name(name_ref(name, loc.clone())), loc),
+    <loc:@L> Timeout=>
+        Item::Operand(Piece::Kind(Value::Timeout(Vec::new())), loc),
+    <loc:@L> Eof=>Item::Operand(Piece::Kind(Value::Eof(Vec::new())), loc),
+    <loc:@L> NoMatch=>
+        Item::Operand(Piece::Kind(Value::NoMatch(Vec::new())), loc),
+    <loc:@L> NoneValue=>Item::Operand(Piece::Kind(Value::NoneValue), loc),
+    <loc:@L> True=>Item::Operand(Piece::Number(Num::bool(true)), loc),
+    <loc:@L> False=>Item::Operand(Piece::Number(Num::bool(false)), loc),
+    <loc:@L> <n:Float>=>? {
+        Ok(Item::Operand(Piece::Number(number(n, loc.clone())?), loc))
     },
-    <loc:@L> <name:Name>=>Piece::Name(name_ref(name, loc)),
-    Timeout=>Piece::Kind(Value::Timeout(Vec::new())),
-    Eof=>Piece::Kind(Value::Eof(Vec::new())),
-    NoMatch=>Piece::Kind(Value::NoMatch(Vec::new())),
-    <n:Float>=>match n {
-        Tok::Float(n)=>Piece::Number(n.parse().unwrap_or(f64::NAN)),
-        _=>unreachable!(),
+    <loc:@L> <n:Integer>=>? {
+        Ok(Item::Operand(Piece::Number(number(n, loc.clone())?), loc))
     },
-    NoneValue=>Piece::NoneValue,
+    <loc:@L> <call:CallExpr>=>
+        Item::Operand(Piece::Call(Box::new(call), usize::MAX), loc),
+    <loc:@L> <op:Operator>=>Item::Op(op, loc),
+    <loc:@L> As <ty:Type>=>Item::As(ty, loc),
+    <loc:@L> LParen <items:Items> RParen=>Item::Paren(items, loc),
+    <loc:@L> LBracket <body:BracketBody> RBracket=>Item::Bracket(body, loc),
+    <loc:@L> Text LParen <items:Items> RParen=>Item::AsText(items, loc),
+}
+
+Operator: Tok<'input> = {
+    Dash, Plus, Star, Slash, Percent, Shl, Shr, Amp, Caret, Bar, EqEq, NotEq,
+    Lt, Le, Gt, Ge, AndAnd, OrOr, Bang,
+}
+
+// In brackets: an array's elements, an index, or a range
+BracketBody: Bracket<'input> = {
+    =>Bracket::List(Vec::new()),
+    <first:Items> <rest:(Comma <Items>)*> Comma?=>{
+        let mut lists = vec![first];
+        lists.extend(rest);
+        Bracket::List(lists)
+    },
+    <from:Items?> DotDot <to:Items?>=>Bracket::Range(from, to, false),
+    <from:Items?> DotDotEq <to:Items>=>Bracket::Range(from, Some(to), true),
 }
 
 // A CRC declared by its parameters, each named
@@ -449,7 +550,11 @@ CrcParam: (TokLoc<'input>, &'input str, u128) = {
 
 CrcValue: u128 = {
     <n:Integer>=>match n {
-        Tok::Integer(n)=>u128::from_str_radix(&n[2..], 16).unwrap_or(u128::MAX),
+        Tok::Integer(n)=>{
+            let radix = if n.starts_with("0b") { 2 } else { 16 };
+            u128::from_str_radix(&n[2..].replace('_', ""), radix)
+                .unwrap_or(u128::MAX)
+        }
         _=>unreachable!(),
     },
     <n:Float>=>match n {
@@ -512,6 +617,15 @@ MaxOpt: Limit = {
         }
     },
     Max Unbounded=>Limit::Unbounded,
+    <loc:@L> Max LParen <items:Items> RParen=>? {
+        let n = constant(items, loc.clone())?;
+        match n.fract() == 0.0 && n >= 1.0 && n <= u64::MAX as f64 {
+            true => Ok(Limit::Bytes(n as u64)),
+            false => Err(invalid(
+                "max takes a positive whole number of bytes, or unbounded",
+                loc)),
+        }
+    },
 }
 
 // One option, with where it is
@@ -533,6 +647,14 @@ WithinOpt: Duration = {
                 error: LexicalError::Invalid(
                     "within takes a positive number of seconds", loc),
             }),
+        }
+    },
+    <loc:@L> Within LParen <items:Items> RParen=>? {
+        match Duration::try_from_secs_f64(constant(items, loc.clone())?).ok()
+            .filter(|d| !d.is_zero()) {
+            Some(duration)=>Ok(duration),
+            None=>Err(invalid(
+                "within takes a positive number of seconds", loc)),
         }
     },
 }
@@ -572,6 +694,15 @@ Alternative: Pattern = {
 
 Quantified: Pattern = {
     <Atom>,
+    // .. is lexed as one token, as in a range, but in a pattern is two
+    // bytes of any value
+    DotDot=>Pattern::concat(vec![Pattern::Any, Pattern::Any]),
+    DotDot <quantifier:Quantifier>=>{
+        let (min, max, lazy) = quantifier;
+        Pattern::concat(vec![Pattern::Any, Pattern::Repeat {
+            sub: Box::new(Pattern::Any), min, max, lazy,
+        }])
+    },
     <atom:Atom> <quantifier:Quantifier>=>{
         let (min, max, lazy) = quantifier;
         Pattern::Repeat { sub: Box::new(atom), min, max, lazy }
@@ -733,42 +864,36 @@ TryClause: Result<(Option<NameRef>, Pattern, Cmds), ParsingError> = {
 }
 
 PrintCmd: Result<Box<dyn Cmd>, ParsingError> = {
-    Print <expr:PrintExpr> Semicolon=>Ok(Box::new(PrintCmd::new(PrintTo::Print, expr))),
-    Println <expr:PrintExpr> Semicolon=>Ok(Box::new(PrintCmd::new(PrintTo::Println, expr))),
-    Eprint <expr:PrintExpr> Semicolon=>Ok(Box::new(PrintCmd::new(PrintTo::Eprint, expr))),
-    Eprintln <expr:PrintExpr> Semicolon=>Ok(Box::new(PrintCmd::new(PrintTo::Eprintln, expr))),
-    SendTty <expr:PrintExpr> Semicolon=>Ok(Box::new(PrintCmd::new(PrintTo::SendTty, expr))),
+    Print <loc:@L> <items:Items> Semicolon=>?
+        Ok(Ok(Box::new(PrintCmd::new(PrintTo::Print,
+                                     print_items(items, loc)?)))),
+    Println <loc:@L> <items:Items> Semicolon=>?
+        Ok(Ok(Box::new(PrintCmd::new(PrintTo::Println,
+                                     print_items(items, loc)?)))),
+    Eprint <loc:@L> <items:Items> Semicolon=>?
+        Ok(Ok(Box::new(PrintCmd::new(PrintTo::Eprint,
+                                     print_items(items, loc)?)))),
+    Eprintln <loc:@L> <items:Items> Semicolon=>?
+        Ok(Ok(Box::new(PrintCmd::new(PrintTo::Eprintln,
+                                     print_items(items, loc)?)))),
+    SendTty <loc:@L> <items:Items> Semicolon=>?
+        Ok(Ok(Box::new(PrintCmd::new(PrintTo::SendTty,
+                                     print_items(items, loc)?)))),
 }
 
-// What a print statement or a prompt prints: text strings, printed as
-// they are, values, printed in hex, and text(value), a value's bytes
-// printed as they are
-PrintExpr: PrintExpr = {
-    <pieces:PrintPiece+>=>print_expr(pieces),
-}
 
 // The prompt of expect_tty and expect_tty_secret, which may be empty
 Prompt: PrintExpr = {
-    <pieces:PrintPiece*>=>print_expr(pieces),
+    <loc:@L> <items:Items?>=>? match items {
+        Some(items)=>print_items(items, loc),
+        None=>Ok(print_expr(Vec::new())),
+    },
 }
 
-PrintPiece: PrintPiece = {
-    <loc:@L> <text_string:TextString>=>? {
-        let bytes = text_string.print_string_bytes(loc)
-            .map_err(|error| ParseError::User { error })?;
-        // The input is UTF-8 and escapes only add ASCII characters, so
-        // this can't fail
-        Ok(PrintPiece::Text(String::from_utf8(bytes)
-            .expect("internal error: text strings are not UTF-8")))
-    },
-    <loc:@L> <name:Name>=>PrintPiece::Value(ValueExpr::new(vec![Piece::Name(name_ref(name, loc))])),
-    BytesStart <bytes:SendByte*> RBracket=>
-        PrintPiece::Value(ValueExpr::new(vec![Piece::Literal(bytes)])),
-    Text LParen <value:ValueExpr> RParen=>PrintPiece::AsText(value),
-}
 
 SendCmd: Result<Box<dyn Cmd>, ParsingError> = {
-    Send <expr:ValueExpr> Semicolon=>Ok(Box::new(Send::value(expr))),
+    <loc:@L> Send <items:Items> Semicolon=>?
+        Ok(Ok(Box::new(Send::value(value(items, loc)?)))),
 }
 
 // memory: report the memory allocated so far
@@ -806,6 +931,11 @@ ControlAction: &'input str = {
 ControlArgument: ControlArg = {
     <n:Float>=>match n {
         Tok::Float(n)=>ControlArg::Number(n.parse().unwrap_or(f64::NAN)),
+        _=>unreachable!(),
+    },
+    Dash <n:Float>=>match n {
+        Tok::Float(n)=>
+            ControlArg::Number(-n.parse::<f64>().unwrap_or(f64::NAN)),
         _=>unreachable!(),
     },
     <w:Id>=>match w { Tok::Id(w)=>ControlArg::Word(w.to_string()), _=>unreachable!() },
@@ -895,6 +1025,11 @@ ConfigValue: ConfigValue = {
         Tok::Float(value)=>ConfigValue::Number(value.parse().unwrap_or(f64::NAN)),
         _=>unreachable!(),
     },
+    Dash <value:Float>=>match value {
+        Tok::Float(value)=>
+            ConfigValue::Number(-value.parse::<f64>().unwrap_or(f64::NAN)),
+        _=>unreachable!(),
+    },
     NoneValue=>ConfigValue::NoneValue,
     <loc:@L> <text:TextString>=>? {
         text.text_string_bytes(loc)
@@ -904,19 +1039,12 @@ ConfigValue: ConfigValue = {
 }
 
 SleepCmd: Result<Box<dyn Cmd>, ParsingError> = {
-    Sleep <loc:@L> <duration:Float> Semicolon=>? {
-        let dur = match duration {
-            Tok::Float(dur)=>dur,
-            _=>panic!("SleepCmd: failed to get Float"),
-        };
-
-        // Reject times Duration can't hold, like negative numbers
-        match dur.parse::<f64>().ok()
-            .filter(|seconds| Duration::try_from_secs_f64(*seconds).is_ok()) {
-            Some(seconds)=>Ok(Ok(Box::new(Sleep::new(seconds)))),
-            None=>Err(ParseError::User {
-                error: LexicalError::InvalidSleepTime(dur, loc),
-            }),
+    Sleep <loc:@L> <items:Items> Semicolon=>? {
+        let seconds = constant(items, loc.clone())?;
+        match Duration::try_from_secs_f64(seconds) {
+            Ok(_)=>Ok(Ok(Box::new(Sleep::new(seconds)))),
+            Err(_)=>Err(invalid(
+                "sleep takes a number of seconds that isn't negative", loc)),
         }
     }
 }
@@ -999,6 +1127,32 @@ extern {
         Memory=>Tok::Memory(_),
         Io=>Tok::Io(_),
         Peek=>Tok::Peek(_),
+        Slash=>Tok::Slash(_),
+        Percent=>Tok::Percent(_),
+        Amp=>Tok::Amp(_),
+        AndAnd=>Tok::AndAnd(_),
+        OrOr=>Tok::OrOr(_),
+        Bang=>Tok::Bang(_),
+        Lt=>Tok::Lt(_),
+        Le=>Tok::Le(_),
+        Gt=>Tok::Gt(_),
+        Ge=>Tok::Ge(_),
+        Shl=>Tok::Shl(_),
+        Shr=>Tok::Shr(_),
+        DotDot=>Tok::DotDot(_),
+        DotDotEq=>Tok::DotDotEq(_),
+        LBracket=>Tok::LBracket(_),
+        As=>Tok::As(_),
+        PlusEq=>Tok::PlusEq(_),
+        MinusEq=>Tok::MinusEq(_),
+        StarEq=>Tok::StarEq(_),
+        SlashEq=>Tok::SlashEq(_),
+        PercentEq=>Tok::PercentEq(_),
+        AmpEq=>Tok::AmpEq(_),
+        BarEq=>Tok::BarEq(_),
+        CaretEq=>Tok::CaretEq(_),
+        ShlEq=>Tok::ShlEq(_),
+        ShrEq=>Tok::ShrEq(_),
         Invalid=>Tok::Invalid(_),
     }
 }

@@ -25,6 +25,7 @@ pub mod buffer;
 pub mod cmd;
 mod crc_presets;
 pub mod debug;
+pub mod expr;
 pub mod fdio;
 pub mod functions;
 mod grammar_help;
@@ -92,6 +93,12 @@ pub struct Expectb {
     /// value that has none, such as a number, so that the next bytes it
     /// holds go in it rather than in a new one
     spare: Vec<Vec<u8>>,
+    /// For each slot, the elements of an array it held, kept while it
+    /// holds another value, so that the next array it holds goes in them
+    spare_nums: Vec<Vec<expr::Num>>,
+    /// Where an array is worked out before it is stored, as it may be
+    /// made from the slot's own
+    num_scratch: Vec<expr::Num>,
     /// Where a value of several pieces is joined before it is stored
     scratch: Vec<u8>,
     /// True while a command that captures is matching
@@ -496,6 +503,8 @@ impl Expectb {
             functions: Functions::builtin(),
             capture: Vec::new(),
             spare: vec![Vec::new(); slots],
+            spare_nums: vec![Vec::new(); slots],
+            num_scratch: Vec::new(),
             scratch: Vec::new(),
             capturing: false,
             last_eof: false,
@@ -570,6 +579,15 @@ impl Expectb {
                 .map(|size| size.map(bytes))
                 .collect();
             let largest = sizes.iter().flatten().copied().max().unwrap_or(0);
+            // Room for each array a slot holds, and for working one out
+            let elems = self.cmds.slot_elems().to_vec();
+            for (slot, n) in elems.iter().enumerate() {
+                if *n > 0 {
+                    self.spare_nums[slot].reserve(*n);
+                }
+            }
+            self.num_scratch
+                .reserve(elems.iter().copied().max().unwrap_or(0));
             for (slot, size) in sizes.iter().enumerate() {
                 if let Some(size) = size {
                     let buffer = match &mut self.values[slot] {
@@ -862,12 +880,66 @@ impl Expectb {
     pub fn set_value(&mut self, slot: usize, value: Value) {
         self.truncated[slot] = false;
         let old = std::mem::replace(&mut self.values[slot], value);
-        // A buffer the new value doesn't need is kept for the next bytes
+        // A buffer the new value doesn't need is kept for the next bytes,
+        // or the next array
+        if let Value::Array(a) = old {
+            if !matches!(self.values[slot], Value::Array(_)) {
+                self.spare_nums[slot] = a.data;
+            }
+            return;
+        }
         if self.values[slot].received().is_none() {
             if let Some(buffer) = old.into_bytes() {
                 self.spare[slot] = buffer;
             }
         }
+    }
+
+    /// Store an array in a slot, in the room made for its elements, as
+    /// it is worked out: in the scratch room first, as it may be made
+    /// from the slot's own elements.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - The slot
+    /// * `elem` - The type of its elements
+    /// * `fill` - Works out the elements, pushing each
+    ///
+    /// # Errors
+    ///
+    /// Returns the error fill gives.
+    pub(crate) fn store_nums(
+        &mut self,
+        slot: usize,
+        elem: expr::NumType,
+        fill: impl FnOnce(
+            &Expectb,
+            &mut Vec<expr::Num>,
+        ) -> Result<(), ExpectbExecutorError>,
+    ) -> Result<(), ExpectbExecutorError> {
+        let mut scratch = std::mem::take(&mut self.num_scratch);
+        scratch.clear();
+        let result = fill(self, &mut scratch);
+        if result.is_ok() {
+            let mut data = match std::mem::replace(
+                &mut self.values[slot],
+                Value::NoneValue,
+            ) {
+                Value::Array(a) => a.data,
+                other => {
+                    if let Some(buffer) = other.into_bytes() {
+                        self.spare[slot] = buffer;
+                    }
+                    std::mem::take(&mut self.spare_nums[slot])
+                }
+            };
+            data.clear();
+            data.extend_from_slice(&scratch);
+            self.values[slot] = Value::Array(value::ArrayValue { elem, data });
+            self.truncated[slot] = false;
+        }
+        self.num_scratch = scratch;
+        result
     }
 
     /// Take a slot's buffer, to put new bytes in: the one its bytes are
