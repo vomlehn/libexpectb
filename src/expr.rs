@@ -229,6 +229,9 @@ pub enum Type {
     Num(NumType),
     /// An array of numbers of one type, with its length
     Array(NumType, usize),
+    /// An XTCE container, by the handle the XTCE gave it: its bytes,
+    /// whose fields can be read as `$v.Field`
+    Container(crate::xtce::XtceId),
 }
 
 impl Type {
@@ -255,6 +258,7 @@ impl fmt::Display for Type {
             Type::Bytes => write!(f, "bytes"),
             Type::Num(t) => write!(f, "{}", t),
             Type::Array(t, n) => write!(f, "[{}; {}]", t, n),
+            Type::Container(_) => write!(f, "an XTCE container"),
         }
     }
 }

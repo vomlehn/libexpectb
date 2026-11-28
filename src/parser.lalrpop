@@ -23,7 +23,7 @@ use crate::expr::{BinOp, Num, Type};
 use crate::pattern::{ByteAtom, Pattern};
 use crate::grammar_help::{constant, extra_cmd, invalid, invalid_owned, name_ref,
     name_text, number, print_expr, print_items, single, value, Bracket,
-    ConfigValue, CrcArg, ExtraClause, Item};
+    ConfigValue, CrcArg, Decl, ExtraClause, Item};
 use std::cell::RefCell;
 use std::time::Duration;
 
@@ -295,13 +295,18 @@ ExitStatus: ExitStatus = {
 
 // $name = ...: bind a name to a value
 AssignCmd: Result<Box<dyn Cmd>, ParsingError> = {
-    <loc:@L> <name:Name> <ty:(Colon <Type>)?> Equals <source:Source>=>? {
+    <loc:@L> <name:Name> <ty:(Colon <DeclType>)?> Equals <source:Source>=>? {
         let name = name_ref(name, loc.clone());
         let source = match source {
             Ok(source) => source,
             Err(e) => return Ok(Err(e)),
         };
-        match Assign::typed(name, ty, source) {
+        let assign = match ty {
+            Some(Decl::Container(c)) => Ok(Assign::of_container(name, c, source)),
+            Some(Decl::Type(t)) => Assign::typed(name, Some(t), source),
+            None => Assign::typed(name, None, source),
+        };
+        match assign {
             Ok(assign) => Ok(Ok(Box::new(assign))),
             Err(message) => Err(invalid(message, loc)),
         }
@@ -346,8 +351,19 @@ Type: Type = {
             _=>Err(invalid("an array's elements are numbers", loc)),
         }
     },
-    <loc:@L> Slash Id=>? Err(invalid(
-        "XTCE types, named by their paths, aren't supported yet", loc)),
+}
+
+// The type an assignment gives a name: a built-in type, or an XTCE
+// container, by its absolute path
+DeclType: Decl = {
+    <Type>=>Decl::Type(<>),
+    <loc:@L> Slash <first:Id> <rest:(Slash <Id>)*>=>{
+        let mut path = String::new();
+        for part in std::iter::once(first).chain(rest) {
+            match part { Tok::Id(p)=>{ path.push('/'); path.push_str(p) }, _=>unreachable!() }
+        }
+        Decl::Container(XtceRef::new(&path, loc.lineno()))
+    },
 }
 
 // Where an assignment's value comes from
@@ -400,6 +416,8 @@ Source: Result<Source, ParsingError> = {
     PatternKw <pattern:ExpectExpr> Semicolon=>Ok(Source::Pattern(std::rc::Rc::new(pattern))),
     Pack <x:XtceRef> <block:(LBrace <PackEntry*> RBrace)?> Semicolon=>
         Ok(Source::Pack(Pack::new(x, block))),
+    // A value of an XTCE container's type, from its fields
+    LBrace <fields:PackEntry*> RBrace Semicolon=>Ok(Source::Fields(fields)),
     <u:UnpackExpr> Semicolon=>Ok(Source::Unpack(u)),
 }
 
@@ -500,6 +518,10 @@ Item: Item<'input> = {
     <loc:@L> <call:CallExpr>=>
         Item::Operand(Piece::Call(Box::new(call), usize::MAX), loc),
     <loc:@L> <x:XtceRef>=>Item::Operand(Piece::Xtce(x), loc),
+    <loc:@L> Dot <name:Id>=>match name {
+        Tok::Id(name)=>Item::Member(name, loc),
+        _=>unreachable!(),
+    },
     <loc:@L> <op:Operator>=>Item::Op(op, loc),
     <loc:@L> As <ty:Type>=>Item::As(ty, loc),
     <loc:@L> LParen <items:Items> RParen=>Item::Paren(items, loc),

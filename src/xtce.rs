@@ -150,6 +150,46 @@ pub trait Xtce {
     /// Returns a message saying why they don't decode.
     fn unpack(&mut self, container: XtceId, bytes: &[u8])
         -> Result<(), String>;
+
+    /// Check that bytes are a container, or one of those that restrict
+    /// it, without setting any parameter's current value, as a script
+    /// variable of the container's type is checked when it is given a
+    /// value.
+    ///
+    /// # Arguments
+    ///
+    /// * `container` - Its handle
+    /// * `bytes`     - The bytes, which must be exactly one container
+    ///
+    /// # Errors
+    ///
+    /// Returns a message saying why they aren't one.
+    fn check(&mut self, container: XtceId, bytes: &[u8]) -> Result<(), String>;
+
+    /// Decode one entry of bytes that are a container, without setting any
+    /// parameter's current value, as `$v.Field` reads a field of a script
+    /// variable of the container's type.
+    ///
+    /// # Arguments
+    ///
+    /// * `container` - The container's handle
+    /// * `bytes`     - The bytes, which must be exactly one container
+    /// * `entry`     - The entry's handle, as entry() gave it
+    ///
+    /// # Returns
+    ///
+    /// The entry's value.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if the bytes aren't the container, or the entry
+    /// has no value in them.
+    fn field(
+        &mut self,
+        container: XtceId,
+        bytes: &[u8],
+        entry: XtceId,
+    ) -> Result<XtceValue<'_>, String>;
 }
 
 /// A use of an XTCE name in a script, resolved to its handle when the

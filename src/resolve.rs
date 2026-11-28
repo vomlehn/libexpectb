@@ -575,6 +575,39 @@ impl<'f> Resolver<'f> {
         }
     }
 
+    /// Resolve the name of one of an XTCE container's entries, given the
+    /// container's handle.
+    ///
+    /// # Arguments
+    ///
+    /// * `container` - The container's handle
+    /// * `x`         - The entry's name, whose handle and type are set
+    ///
+    /// # Returns
+    ///
+    /// The type of its value, or None if the container has no such entry.
+    pub fn xtce_entry_in(
+        &mut self,
+        container: crate::xtce::XtceId,
+        x: &mut crate::xtce::XtceRef,
+    ) -> Option<crate::xtce::XtceType> {
+        let xtce = self.xtce_for(x)?;
+        match xtce.entry(container, &x.path) {
+            Ok((id, ty)) => {
+                x.id = id;
+                x.ty = Some(ty);
+                Some(ty)
+            }
+            Err(message) => {
+                self.error(
+                    x.line,
+                    &format!("no field {}: {}", x.path, message),
+                );
+                None
+            }
+        }
+    }
+
     /// Resolve the name of one of an XTCE container's entries.
     ///
     /// # Arguments

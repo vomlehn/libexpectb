@@ -2456,6 +2456,8 @@ mod tests {
         seq: Option<crate::expr::Num>,
         /// /M/Data's current value
         data: Option<Vec<u8>>,
+        /// The field field() decoded last
+        field: Option<Vec<u8>>,
     }
 
     impl crate::xtce::Xtce for MockXtce {
@@ -2468,7 +2470,9 @@ mod tests {
             match path {
                 "/M/Seq" => Ok((
                     XtceId(0),
-                    XtceType::Num(crate::expr::NumType::parse("u16be").unwrap()),
+                    XtceType::Num(
+                        crate::expr::NumType::parse("u16be").unwrap(),
+                    ),
                 )),
                 "/M/Data" => Ok((XtceId(1), XtceType::Bytes(2))),
                 _ => Err("no such parameter".to_string()),
@@ -2533,6 +2537,36 @@ mod tests {
             out.extend_from_slice(&word[..2]);
             out.extend_from_slice(self.data.as_deref().ok_or("no Data")?);
             Ok(())
+        }
+
+        fn check(
+            &mut self,
+            _container: crate::xtce::XtceId,
+            bytes: &[u8],
+        ) -> Result<(), String> {
+            match bytes.len() == 4 && bytes[0] != 0xff {
+                true => Ok(()),
+                false => Err("not a Msg".to_string()),
+            }
+        }
+
+        fn field(
+            &mut self,
+            container: crate::xtce::XtceId,
+            bytes: &[u8],
+            entry: crate::xtce::XtceId,
+        ) -> Result<crate::xtce::XtceValue<'_>, String> {
+            use crate::xtce::XtceValue;
+            self.check(container, bytes)?;
+            if entry.0 == 0 {
+                let t = crate::expr::NumType::parse("u16be").unwrap();
+                return Ok(XtceValue::Num(crate::expr::Num::decode(
+                    &bytes[..2],
+                    t,
+                )?));
+            }
+            self.field = Some(bytes[2..].to_vec());
+            Ok(XtceValue::Bytes(self.field.as_deref().unwrap()))
         }
 
         fn unpack(
@@ -2636,13 +2670,60 @@ mod tests {
         .err()
         .unwrap()
         .to_string();
-        assert!(message.contains("no XTCE document was given"), "{}", message);
+        assert!(
+            message.contains("no XTCE document was given"),
+            "{}",
+            message
+        );
         // Commands are written back as they are written
         let script = "${/M/Seq} = 1;\n$m = pack ${/M/Msg} { Data = \"ab\"; };\
                       \nunpack ${/M/Msg} $m;";
         let once = compile_xtce(script).unwrap().to_string();
         assert_eq!(compile_xtce(&once).unwrap().to_string(), once);
-        assert!(once.contains("pack ${/M/Msg} { Data = hex [61 62]; }"), "{}", once);
+        assert!(
+            once.contains("pack ${/M/Msg} { Data = hex [61 62]; }"),
+            "{}",
+            once
+        );
+    }
+
+    #[test]
+    fn test_xtce_container_values() {
+        // A value of a container's type, built from its fields, sent and
+        // its fields read; one assigned what came is checked to be one
+        let (result, output) = run_xtce(
+            "$m: /M/Msg = { Seq = 0x0102; Data = \"ab\"; }; send $m; \
+             $n = $m.Seq + 1; send $n; send $m.Data; \
+             $r: /M/Msg = expect .{4}; \
+             if $r != nomatch && $r.Data == \"xy\" && $r.Seq == 7 { \
+                 send \"y\"; } \
+             $b: /M/Msg = expect .{4}; \
+             if $b == nomatch { send \"n\"; } \
+             $b = expect .{4}; if $b != nomatch { send $b.Data; }",
+            vec![b"\x00\x07xy", b"\xff\x00\x00\x00", b"\x00\x01pq"],
+        );
+        assert!(result.is_ok(), "{:?}", result);
+        assert_eq!(output, b"\x01\x02ab\x01\x03abynpq");
+        // A field of what isn't the container, as a timeout, is an error
+        let (result, _) =
+            run_xtce("$r: /M/Msg = expect within 1 .{4}; send $r.Seq;", vec![]);
+        let message = format!("{:?}", result);
+        assert!(message.contains("so it has no Seq"), "{}", message);
+        for (script, want) in [
+            ("$v = \"ab\"; send $v.Seq;", "only a value of an XTCE"),
+            ("$m: /M/Nope = { };", "no such container"),
+            ("$m: /M/Msg = { Seq = 1; }; send $m.Nope;", "no field Nope"),
+            ("$x = { Seq = 1; };", "a block of fields gives"),
+            ("$m: /M/Msg = 5;", "can't be given the type"),
+        ] {
+            let message = compile_xtce(script).err().unwrap();
+            assert!(message.contains(want), "{}: {}", script, message);
+        }
+        let script = "$m: /M/Msg = { Seq = 1; Data = \"ab\"; };\
+                      \nsend $m.Data $m[0..1];";
+        let once = compile_xtce(script).unwrap().to_string();
+        assert_eq!(compile_xtce(&once).unwrap().to_string(), once);
+        assert!(once.contains("$m: /M/Msg = { Seq = 1;"), "{}", once);
     }
 
     /// The counting allocator, for the tests of --mem-alloc

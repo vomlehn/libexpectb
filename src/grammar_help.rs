@@ -250,6 +250,17 @@ pub enum Item<'input> {
     Bracket(Bracket<'input>, TokLoc<'input>),
     /// `text(...)`, for print
     AsText(Vec<Item<'input>>, TokLoc<'input>),
+    /// `.Field`, a field of a value of an XTCE container's type
+    Member(&'input str, TokLoc<'input>),
+}
+
+/// The type an assignment gives a name, after `:`.
+#[derive(Clone, Debug)]
+pub enum Decl {
+    /// A built-in type, or an array of one
+    Type(Type),
+    /// An XTCE container, by its path
+    Container(crate::xtce::XtceRef),
 }
 
 /// What is in brackets.
@@ -276,7 +287,8 @@ impl<'input> Item<'input> {
             | Item::As(_, loc)
             | Item::Paren(_, loc)
             | Item::Bracket(_, loc)
-            | Item::AsText(_, loc) => loc.clone(),
+            | Item::AsText(_, loc)
+            | Item::Member(_, loc) => loc.clone(),
         }
     }
 }
@@ -421,13 +433,30 @@ impl<'input> Pratt<'input> {
             return Ok(Piece::Unary(op, Box::new(x), item.loc().lineno()));
         }
         let mut piece = self.primary(item)?;
-        while let Some(Item::Bracket(..)) = self.items.peek() {
-            let Some(Item::Bracket(bracket, loc)) = self.items.next() else {
-                unreachable!("internal error: no bracket")
-            };
-            piece = index(piece, bracket, loc)?;
+        loop {
+            match self.items.peek() {
+                Some(Item::Bracket(..)) => {
+                    let Some(Item::Bracket(bracket, loc)) = self.items.next()
+                    else {
+                        unreachable!("internal error: no bracket")
+                    };
+                    piece = index(piece, bracket, loc)?;
+                }
+                Some(Item::Member(..)) => {
+                    let Some(Item::Member(name, loc)) = self.items.next()
+                    else {
+                        unreachable!("internal error: no field")
+                    };
+                    piece = Piece::Member(
+                        Box::new(piece),
+                        crate::xtce::XtceRef::new(name, loc.lineno()),
+                        crate::xtce::XtceId(usize::MAX),
+                        usize::MAX,
+                    );
+                }
+                _ => return Ok(piece),
+            }
         }
-        Ok(piece)
     }
 
     /// Make the piece an item is, by itself.
@@ -478,6 +507,9 @@ impl<'input> Pratt<'input> {
             }
             Item::Op(_, loc) => {
                 Err(invalid("an operator needs a value before it", loc))
+            }
+            Item::Member(_, loc) => {
+                Err(invalid("a field needs a value before it", loc))
             }
         }
     }

@@ -244,6 +244,9 @@ pub enum Ty {
     /// An array of numbers, with its element type if that is known, and
     /// its longest length
     Array(Option<NumKind>, usize),
+    /// The bytes of an XTCE container, by its handle, whose fields can be
+    /// read as `$v.Field`
+    Container(crate::xtce::XtceId),
 }
 
 /// A use of a name in the script, resolved to the slot that holds its
@@ -336,6 +339,10 @@ pub enum Piece {
     Call(Box<CallExpr>, usize),
     /// An XTCE parameter's current value
     Xtce(crate::xtce::XtceRef),
+    /// A field of a value of an XTCE container's type, `$v.Field`: the
+    /// value, the field, the container, and the slot its value is
+    /// decoded into before the expression is worked out
+    Member(Box<Piece>, crate::xtce::XtceRef, crate::xtce::XtceId, usize),
 }
 
 /// How tightly a piece that is no operator binds
@@ -356,7 +363,9 @@ impl Piece {
             Piece::Binary(op, ..) => op.precedence(),
             Piece::As(..) => AS_PRECEDENCE,
             Piece::Unary(..) => UNARY_PRECEDENCE,
-            Piece::Index(..) | Piece::Slice(..) => INDEX_PRECEDENCE,
+            Piece::Index(..) | Piece::Slice(..) | Piece::Member(..) => {
+                INDEX_PRECEDENCE
+            }
             _ => ATOM_PRECEDENCE,
         }
     }
@@ -377,7 +386,9 @@ impl Piece {
             Piece::As(x, ..) => {
                 x.precedence() >= AS_PRECEDENCE && x.starts_ambiguously()
             }
-            Piece::Index(b, ..) | Piece::Slice(b, ..) => b.starts_ambiguously(),
+            Piece::Index(b, ..)
+            | Piece::Slice(b, ..)
+            | Piece::Member(b, ..) => b.starts_ambiguously(),
             _ => false,
         }
     }
@@ -407,7 +418,7 @@ impl Piece {
     /// True if it does.
     fn has_call(&self) -> bool {
         match self {
-            Piece::Call(..) => true,
+            Piece::Call(..) | Piece::Member(..) => true,
             Piece::Unary(_, x, _) | Piece::As(x, _, _) => x.has_call(),
             Piece::Binary(_, a, b, _) | Piece::Index(a, b, _) => {
                 a.has_call() || b.has_call()
@@ -432,6 +443,7 @@ impl Piece {
         match self {
             Piece::Name(n) => f(n.slot),
             Piece::Call(_, slot) => f(*slot),
+            Piece::Member(b, ..) => b.for_each_slot(f),
             Piece::Unary(_, x, _) | Piece::As(x, _, _) => x.for_each_slot(f),
             Piece::Binary(_, a, b, _) | Piece::Index(a, b, _) => {
                 a.for_each_slot(f);
@@ -546,6 +558,10 @@ impl fmt::Display for Piece {
             Piece::Group(v) => write!(f, "({})", v),
             Piece::Call(c, _) => write!(f, "{}", c),
             Piece::Xtce(x) => write!(f, "{}", x),
+            Piece::Member(b, field, ..) => {
+                b.fmt_at(f, INDEX_PRECEDENCE)?;
+                write!(f, ".{}", field.path)
+            }
         }
     }
 }
@@ -837,7 +853,8 @@ impl ValueExpr {
     ) -> Result<(), ExpectbExecutorError> {
         let line = self.line;
         let truncated = self.any_truncated(expectb);
-        let bytes_ok = matches!(ty, None | Some(Type::Bytes));
+        let bytes_ok =
+            matches!(ty, None | Some(Type::Bytes) | Some(Type::Container(_)));
         let [piece] = self.pieces.as_slice() else {
             if !bytes_ok {
                 return Err(at(
@@ -1518,7 +1535,9 @@ pub(crate) fn eval<'a>(
     Ok(match piece {
         Piece::Literal(b) => Ev::Bytes(BytesEv::flat(b)),
         Piece::Name(name) => value_ev(name.get(expectb)),
-        Piece::Call(_, slot) => value_ev(expectb.value(*slot)),
+        Piece::Call(_, slot) | Piece::Member(.., slot) => {
+            value_ev(expectb.value(*slot))
+        }
         Piece::Xtce(x) => match expectb.xtce_get(x.id) {
             Some(crate::xtce::XtceValue::Num(n)) => Ev::Num(n),
             Some(crate::xtce::XtceValue::Bytes(b)) => {
@@ -2015,6 +2034,10 @@ fn run_calls(
     }
     match piece {
         Piece::Call(call, slot) => call.store_result(expectb, *slot),
+        Piece::Member(base, field, container, slot) => {
+            run_calls(base, expectb)?;
+            decode_member(base, field, *container, *slot, expectb)
+        }
         Piece::Binary(op @ (BinOp::And | BinOp::Or), a, b, l) => {
             run_calls(a, expectb)?;
             if b.has_call() && truth(a, expectb, *l)? == (*op == BinOp::And) {
@@ -2111,7 +2134,7 @@ fn want_num(
     let found = match info.ty {
         Ty::Num(k) => return Some(k),
         Ty::Unknown => return None,
-        Ty::Bytes => "bytes",
+        Ty::Bytes | Ty::Container(_) => "bytes",
         Ty::Other => "a kind",
         Ty::Array(..) => "an array",
     };
@@ -2271,13 +2294,14 @@ fn resolve_piece(piece: &mut Piece, r: &mut Resolver) -> Info {
                                 }
                             }
                         }
-                        Ty::Other | Ty::Array(..) => r.error(
-                            *l,
-                            &format!(
-                                "only numbers and bytes convert to a {}",
-                                t
+                        Ty::Other | Ty::Array(..) | Ty::Container(_) => r
+                            .error(
+                                *l,
+                                &format!(
+                                    "only numbers and bytes convert to a {}",
+                                    t
+                                ),
                             ),
-                        ),
                     }
                     let kind = NumKind::Typed(t);
                     Info::new(Ty::Num(kind), num_len(kind))
@@ -2286,8 +2310,8 @@ fn resolve_piece(piece: &mut Piece, r: &mut Resolver) -> Info {
                     check_joinable(r, info, *l);
                     Info::new(Ty::Bytes, info.len)
                 }
-                Type::Array(..) => {
-                    r.error(*l, "as can't give an array");
+                Type::Array(..) | Type::Container(_) => {
+                    r.error(*l, "as gives a number or bytes");
                     Info::new(Ty::Unknown, None)
                 }
             }
@@ -2297,7 +2321,7 @@ fn resolve_piece(piece: &mut Piece, r: &mut Resolver) -> Info {
             let index = resolve_piece(i, r);
             want_index(r, index, *l);
             match base.ty {
-                Ty::Bytes => Info::new(
+                Ty::Bytes | Ty::Container(_) => Info::new(
                     Ty::Num(NumKind::Typed(U8)),
                     num_len(NumKind::Typed(U8)),
                 ),
@@ -2347,7 +2371,7 @@ fn resolve_piece(piece: &mut Piece, r: &mut Resolver) -> Info {
                     Ty::Array(..) => {
                         r.error(*l, "arrays of arrays aren't supported yet")
                     }
-                    Ty::Bytes | Ty::Other => r.error(
+                    Ty::Bytes | Ty::Other | Ty::Container(_) => r.error(
                         *l,
                         "an array's elements are numbers; bytes are already \
                          an array of bytes",
@@ -2364,7 +2388,103 @@ fn resolve_piece(piece: &mut Piece, r: &mut Resolver) -> Info {
             )
         }
         Piece::Group(v) => v.resolve(r),
+        Piece::Member(base, field, container, slot) => {
+            let line = field.line;
+            let info = resolve_piece(base, r);
+            let id = match info.ty {
+                Ty::Container(id) => id,
+                _ => {
+                    r.error(
+                        line,
+                        &format!(
+                            "{} has no field {}: only a value of an XTCE \
+                             container's type has fields",
+                            base, field.path
+                        ),
+                    );
+                    return Info::new(Ty::Unknown, None);
+                }
+            };
+            *container = id;
+            let (ty, len) = match r.xtce_entry_in(id, field) {
+                Some(crate::xtce::XtceType::Num(t)) => {
+                    let kind = NumKind::Typed(t);
+                    (Ty::Num(kind), num_len(kind))
+                }
+                Some(crate::xtce::XtceType::Bytes(n)) => {
+                    (Ty::Bytes, Some(Size::bytes(n as u64)))
+                }
+                None => (Ty::Unknown, Some(Size::default())),
+            };
+            *slot = r.new_slot(crate::value::NameType::Value, len);
+            // The container's bytes are copied to be decoded
+            if let Some(len) = info.len {
+                r.note_scratch(len);
+            }
+            Info::new(ty, len)
+        }
     }
+}
+
+/// Decode a field of a value of an XTCE container's type into the slot
+/// its expression reads it from.
+///
+/// # Arguments
+///
+/// * `base`      - The value
+/// * `field`     - The field, resolved
+/// * `container` - The container
+/// * `slot`      - The slot
+/// * `expectb`   - The running script
+///
+/// # Errors
+///
+/// Returns an error if the value isn't bytes, as when an expect gave
+/// timeout, or the field can't be decoded from them.
+fn decode_member(
+    base: &Piece,
+    field: &crate::xtce::XtceRef,
+    container: crate::xtce::XtceId,
+    slot: usize,
+    expectb: &mut Expectb,
+) -> Result<(), ExpectbExecutorError> {
+    let line = field.line;
+    let mut scratch = expectb.take_scratch();
+    let copied = match eval(base, expectb, line) {
+        Ok(Ev::Bytes(b)) => b.visit(expectb, &mut |c| {
+            scratch.extend_from_slice(c);
+            Ok(())
+        }),
+        Ok(Ev::Other(v)) => Err(at(
+            line,
+            format!(
+                "{} is {}, so it has no {}",
+                base,
+                v.kind_word(),
+                field.path
+            ),
+        )),
+        Ok(_) => Err(at(line, format!("{} isn't bytes", base))),
+        Err(e) => Err(e),
+    };
+    let result = copied.and_then(|_| {
+        let mut xtce = expectb.take_xtce(line)?;
+        let decoded = match xtce.field(container, &scratch, field.id) {
+            Ok(crate::xtce::XtceValue::Num(n)) => {
+                expectb.set_value(slot, Value::Num(n));
+                Ok(())
+            }
+            Ok(crate::xtce::XtceValue::Bytes(b)) => {
+                expectb.store_bytes(slot, BytesKind::Bytes, b);
+                Ok(())
+            }
+            Err(m) => Err(at(line, format!("{}.{}: {}", base, field.path, m))),
+        };
+        expectb.put_xtce(xtce);
+        decoded
+    });
+    expectb.put_scratch(scratch);
+    result
 }
 
 /// Say whether a type is a signed integer.

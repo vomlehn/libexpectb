@@ -2713,7 +2713,7 @@ impl Cond {
                 (t.prim != crate::expr::Prim::Bool).then(|| t.to_string())
             }
             Ty::Num(k) => Some(k.to_string()),
-            Ty::Bytes => Some("bytes".to_string()),
+            Ty::Bytes | Ty::Container(_) => Some("bytes".to_string()),
             Ty::Other => Some("a kind".to_string()),
             Ty::Array(..) => Some("an array".to_string()),
             Ty::Unknown => None,
@@ -3327,6 +3327,10 @@ pub enum Source {
     Pattern(Rc<Pattern>),
     /// An XTCE container, packed
     Pack(Pack),
+    /// A block of an XTCE container's fields, `{ Field = value; ... }`,
+    /// as the parser reads it; an assignment of a container's type makes
+    /// it a Pack
+    Fields(Vec<(XtceRef, ValueExpr)>),
     /// Bytes unpacked as an XTCE container: the bytes, or nomatch with
     /// them if they don't decode
     Unpack(Unpack),
@@ -3349,6 +3353,9 @@ pub struct Assign {
     /// The type the value is given when stored: the assignment's own, or
     /// the one the name it updates was declared with
     store_ty: Option<Type>,
+    /// The XTCE container the assignment gives the name as its type, as
+    /// written after `:`, if any
+    decl: Option<XtceRef>,
 }
 
 impl Assign {
@@ -3370,6 +3377,7 @@ impl Assign {
             ty: None,
             op: None,
             store_ty: None,
+            decl: None,
         }
     }
 
@@ -3415,6 +3423,74 @@ impl Assign {
             store_ty: ty,
             ..Assign::new(target, source)
         })
+    }
+
+    /// Make an assignment that gives the name an XTCE container's type, as
+    /// `$r: /SC/Tlm/HK = ...;`: a block of its fields builds one, and any
+    /// other value is checked to be one, giving nomatch if it isn't.
+    ///
+    /// # Arguments
+    ///
+    /// * `target`    - The name bound
+    /// * `container` - The container
+    /// * `source`    - Where its value comes from
+    ///
+    /// # Returns
+    ///
+    /// The statement.
+    pub fn of_container(
+        target: NameRef,
+        container: XtceRef,
+        source: Source,
+    ) -> Assign {
+        let source = match source {
+            Source::Fields(fields) => {
+                Source::Pack(Pack::new(container.clone(), Some(fields)))
+            }
+            source => source,
+        };
+        Assign {
+            decl: Some(container),
+            ..Assign::new(target, source)
+        }
+    }
+
+    /// Check that the bytes an assignment of a container's type stored
+    /// are that container, making them nomatch if they aren't.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb`   - The running script
+    /// * `container` - The container
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no XTCE.
+    fn check_container(
+        &self,
+        expectb: &mut Expectb,
+        container: crate::xtce::XtceId,
+    ) -> Result<(), ExpectbExecutorError> {
+        let slot = self.target.slot;
+        let mut scratch = expectb.take_scratch();
+        if let Value::Bytes(b) = expectb.value(slot) {
+            scratch.extend_from_slice(b);
+        } else {
+            expectb.put_scratch(scratch);
+            return Ok(());
+        }
+        let result = expectb.take_xtce(self.target.line).map(|mut xtce| {
+            let checked = xtce.check(container, &scratch);
+            expectb.put_xtce(xtce);
+            checked
+        });
+        if let Ok(Err(_)) = result {
+            let truncated = expectb.is_truncated(slot);
+            expectb.store_bytes(slot, BytesKind::NoMatch, &scratch);
+            expectb.set_truncated(slot, truncated);
+        }
+        expectb.put_scratch(scratch);
+        result.map(|_| ())
     }
 
     /// Make an assignment with an operator, as `$x += 1;`, which binds
@@ -3473,6 +3549,7 @@ fn stored_type(ty: Ty, declared: Option<Type>) -> Ty {
         (Some(Type::Num(t)), _) => Ty::Num(NumKind::Typed(t)),
         (Some(Type::Array(t, n)), _) => Ty::Array(Some(NumKind::Typed(t)), n),
         (Some(Type::Bytes), _) => Ty::Bytes,
+        (Some(Type::Container(id)), _) => Ty::Container(id),
         (None, Ty::Num(k)) => Ty::Num(settle(k)),
         (None, Ty::Array(k, n)) => Ty::Array(k.map(settle), n),
         (None, ty) => ty,
@@ -3495,7 +3572,10 @@ fn check_typed(r: &mut Resolver, ty: Ty, want: Type, line: usize) {
     };
     let found = match (want, ty) {
         (_, Ty::Unknown) => return,
-        (Type::Bytes, Ty::Bytes | Ty::Other) => return,
+        (Type::Bytes, Ty::Bytes | Ty::Other | Ty::Container(_)) => return,
+        (Type::Container(_), Ty::Bytes | Ty::Other) => return,
+        (Type::Container(a), Ty::Container(b)) if a == b => return,
+        (_, Ty::Container(_)) => "a container of another type".to_string(),
         (Type::Num(t), Ty::Num(k)) if fits(k, t) => return,
         (Type::Array(t, _), Ty::Array(None, _)) => {
             let _ = t;
@@ -3529,8 +3609,10 @@ impl fmt::Display for Assign {
             }
         }
         write!(f, "{}", self.target)?;
-        if let Some(ty) = self.ty {
-            write!(f, ": {}", ty)?;
+        match (&self.decl, self.ty) {
+            (Some(container), _) => write!(f, ": {}", container.path)?,
+            (None, Some(ty)) => write!(f, ": {}", ty)?,
+            (None, None) => {}
         }
         write!(f, " = ")?;
         match &self.source {
@@ -3555,7 +3637,12 @@ impl fmt::Display for Assign {
             }
             Source::ConfigGet(name) => write!(f, "config {};", name),
             Source::Pattern(p) => write!(f, "pattern {};", p),
+            Source::Pack(p) if self.decl.is_some() => {
+                p.write_block(f)?;
+                write!(f, ";")
+            }
             Source::Pack(p) => write!(f, "{};", p),
+            Source::Fields(_) => write!(f, "{{ ... }};"),
             Source::Unpack(u) => write!(f, "{};", u),
         }
     }
@@ -3578,6 +3665,7 @@ impl Cmd for Assign {
             Source::Call(c) => c.bounded,
             Source::Ask(..) => self.max_len.is_some(),
             Source::Pack(_) | Source::Unpack(_) => self.max_len.is_some(),
+            Source::Fields(_) => false,
             Source::Loop(_)
             | Source::Env(..)
             | Source::ConfigGet(_)
@@ -3594,6 +3682,184 @@ impl Cmd for Assign {
     }
 
     fn execute(
+        &self,
+        expectb: &mut Expectb,
+    ) -> Result<bool, ExpectbExecutorError> {
+        let ended = self.execute_source(expectb)?;
+        // A value of a container's type, but for one its fields built, is
+        // checked to be one
+        if let (Some(Type::Container(id)), false) =
+            (self.store_ty, matches!(self.source, Source::Pack(_)))
+        {
+            self.check_container(expectb, id)?;
+        }
+        Ok(ended)
+    }
+
+    fn resolve(&mut self, r: &mut Resolver) {
+        let line = self.target.line;
+        if let Source::Fields(_) = self.source {
+            r.error(
+                line,
+                "a block of fields gives a value of an XTCE container's type: \
+                 write the type, as $v: /SC/Tlm/HK = { ... };",
+            );
+            return;
+        }
+        if let Some(decl) = &mut self.decl {
+            if r.xtce_container(decl).is_some() {
+                self.ty = Some(Type::Container(decl.id));
+            }
+        }
+        // An assignment with no type to a name bound here updates its
+        // binding; one with a type, or of a pattern, binds it anew
+        let existing = match (&self.source, self.ty) {
+            (Source::Pattern(_), _) | (_, Some(_)) => None,
+            _ => r.find_value(&self.target),
+        };
+        let declared = match existing {
+            Some(slot) => r.slot(slot).declared,
+            None => self.ty,
+        };
+        self.store_ty = declared;
+        let container_ty = match declared {
+            Some(Type::Container(id)) => Some(Ty::Container(id)),
+            _ => None,
+        };
+        let mut vty = Ty::Bytes;
+        let (ty, max_len) = match &mut self.source {
+            Source::Value(v) => {
+                let info = v.resolve(r);
+                if let Some(want) = declared {
+                    check_typed(r, info.ty, want, v.line);
+                }
+                vty = stored_type(info.ty, declared);
+                let len = match vty {
+                    Ty::Num(NumKind::Typed(t)) => {
+                        Some(Size::bytes(t.prim.size() as u64))
+                    }
+                    Ty::Array(Some(NumKind::Typed(t)), n) => {
+                        Some(Size::bytes((t.prim.size() * n) as u64))
+                    }
+                    _ => info.len,
+                };
+                (NameType::Value, len)
+            }
+            Source::Expect(e) => (NameType::Value, e.resolve_expect(r, true)),
+            Source::Match(m) => {
+                // The match binds the name once its patterns are
+                // resolved, so that its clauses see it
+                self.max_len =
+                    m.resolve_match(r, Some(&mut self.target), existing);
+                r.widen_slot_type(
+                    self.target.slot,
+                    container_ty.unwrap_or(Ty::Bytes),
+                    existing.is_none(),
+                );
+                if existing.is_none() {
+                    r.set_declared(self.target.slot, self.ty);
+                }
+                return;
+            }
+            Source::Loop(l) => {
+                // The loop's breaks give the value, so its slot is made
+                // first, and the name bound once the loop is resolved
+                let slot = match existing {
+                    Some(slot) => slot,
+                    None => r.new_slot(NameType::Value, Some(Size::default())),
+                };
+                l.resolve_loop(r, Some(slot));
+                match existing {
+                    Some(slot) => self.target.slot = slot,
+                    None => r.bind(&mut self.target, slot),
+                }
+                return;
+            }
+            Source::Call(c) => {
+                vty = Ty::Unknown;
+                (NameType::Value, c.resolve(r))
+            }
+            Source::Env(_, bytes) => {
+                (NameType::Value, Some(Size::bytes(bytes.len() as u64)))
+            }
+            Source::Ask(_, max, prompt) => {
+                resolve_print(r, prompt);
+                let max = match max {
+                    Limit::Default => Some(Size::tty_max()),
+                    Limit::Bytes(n) => Some(Size::bytes(*n)),
+                    Limit::Unbounded => None,
+                };
+                if let Some(max) = max {
+                    r.note_size(max, line);
+                }
+                (NameType::Value, max)
+            }
+            Source::Pack(p) => (NameType::Value, p.resolve_pack(r)),
+            Source::Unpack(u) => (NameType::Value, u.resolve_unpack(r)),
+            Source::Fields(_) => (NameType::Value, None),
+            Source::ConfigGet(name) => {
+                vty = Ty::Unknown;
+                if !SETTINGS.contains(&name.as_str())
+                    && !READ_ONLY_SETTINGS.contains(&name.as_str())
+                {
+                    r.error(line, &format!("no setting \"{}\"", name));
+                }
+                (NameType::Value, Some(Size::bytes(setting_max_len(name))))
+            }
+            Source::Pattern(p) => {
+                let p = Rc::make_mut(p);
+                p.resolve(r);
+                let max = p.max_len(r);
+                let insts = pattern_insts(r, p);
+                self.max_len = max;
+                r.bind_new(&mut self.target, NameType::Pattern, max);
+                r.set_slot_insts(self.target.slot, insts);
+                return;
+            }
+        };
+        self.max_len = max_len;
+        if let Some(ty) = container_ty {
+            vty = ty;
+        }
+        match existing {
+            Some(slot) => {
+                self.target.slot = slot;
+                r.widen_slot(slot, max_len);
+                r.widen_slot_type(slot, vty, false);
+            }
+            None => {
+                r.bind_new(&mut self.target, ty, max_len);
+                r.set_slot_type(self.target.slot, vty);
+                r.set_declared(self.target.slot, self.ty);
+            }
+        }
+    }
+
+    fn match_sizing(&self) -> MatchSizing {
+        match &self.source {
+            Source::Expect(e) => e.match_sizing(),
+            Source::Match(m) => m.match_sizing(),
+            Source::Loop(l) => l.match_sizing(),
+            _ => MatchSizing::default(),
+        }
+    }
+}
+
+impl Assign {
+    /// Work out the assignment's value and store it in the name's slot.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    ///
+    /// # Returns
+    ///
+    /// True if a loop's break or an exit was run.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if working out the value fails.
+    fn execute_source(
         &self,
         expectb: &mut Expectb,
     ) -> Result<bool, ExpectbExecutorError> {
@@ -3667,133 +3933,12 @@ impl Cmd for Assign {
                 u.unpack_into(expectb, Some(slot))?;
                 return Ok(false);
             }
+            Source::Fields(_) => {
+                unreachable!("internal error: a block of fields wasn't packed")
+            }
         };
         expectb.set_value(self.target.slot, value);
         Ok(false)
-    }
-
-    fn resolve(&mut self, r: &mut Resolver) {
-        let line = self.target.line;
-        // An assignment with no type to a name bound here updates its
-        // binding; one with a type, or of a pattern, binds it anew
-        let existing = match (&self.source, self.ty) {
-            (Source::Pattern(_), _) | (_, Some(_)) => None,
-            _ => r.find_value(&self.target),
-        };
-        let declared = match existing {
-            Some(slot) => r.slot(slot).declared,
-            None => self.ty,
-        };
-        self.store_ty = declared;
-        let mut vty = Ty::Bytes;
-        let (ty, max_len) = match &mut self.source {
-            Source::Value(v) => {
-                let info = v.resolve(r);
-                if let Some(want) = declared {
-                    check_typed(r, info.ty, want, v.line);
-                }
-                vty = stored_type(info.ty, declared);
-                let len = match vty {
-                    Ty::Num(NumKind::Typed(t)) => {
-                        Some(Size::bytes(t.prim.size() as u64))
-                    }
-                    Ty::Array(Some(NumKind::Typed(t)), n) => {
-                        Some(Size::bytes((t.prim.size() * n) as u64))
-                    }
-                    _ => info.len,
-                };
-                (NameType::Value, len)
-            }
-            Source::Expect(e) => (NameType::Value, e.resolve_expect(r, true)),
-            Source::Match(m) => {
-                // The match binds the name once its patterns are
-                // resolved, so that its clauses see it
-                self.max_len =
-                    m.resolve_match(r, Some(&mut self.target), existing);
-                r.widen_slot_type(
-                    self.target.slot,
-                    Ty::Bytes,
-                    existing.is_none(),
-                );
-                return;
-            }
-            Source::Loop(l) => {
-                // The loop's breaks give the value, so its slot is made
-                // first, and the name bound once the loop is resolved
-                let slot = match existing {
-                    Some(slot) => slot,
-                    None => r.new_slot(NameType::Value, Some(Size::default())),
-                };
-                l.resolve_loop(r, Some(slot));
-                match existing {
-                    Some(slot) => self.target.slot = slot,
-                    None => r.bind(&mut self.target, slot),
-                }
-                return;
-            }
-            Source::Call(c) => {
-                vty = Ty::Unknown;
-                (NameType::Value, c.resolve(r))
-            }
-            Source::Env(_, bytes) => {
-                (NameType::Value, Some(Size::bytes(bytes.len() as u64)))
-            }
-            Source::Ask(_, max, prompt) => {
-                resolve_print(r, prompt);
-                let max = match max {
-                    Limit::Default => Some(Size::tty_max()),
-                    Limit::Bytes(n) => Some(Size::bytes(*n)),
-                    Limit::Unbounded => None,
-                };
-                if let Some(max) = max {
-                    r.note_size(max, line);
-                }
-                (NameType::Value, max)
-            }
-            Source::Pack(p) => (NameType::Value, p.resolve_pack(r)),
-            Source::Unpack(u) => (NameType::Value, u.resolve_unpack(r)),
-            Source::ConfigGet(name) => {
-                vty = Ty::Unknown;
-                if !SETTINGS.contains(&name.as_str())
-                    && !READ_ONLY_SETTINGS.contains(&name.as_str())
-                {
-                    r.error(line, &format!("no setting \"{}\"", name));
-                }
-                (NameType::Value, Some(Size::bytes(setting_max_len(name))))
-            }
-            Source::Pattern(p) => {
-                let p = Rc::make_mut(p);
-                p.resolve(r);
-                let max = p.max_len(r);
-                let insts = pattern_insts(r, p);
-                self.max_len = max;
-                r.bind_new(&mut self.target, NameType::Pattern, max);
-                r.set_slot_insts(self.target.slot, insts);
-                return;
-            }
-        };
-        self.max_len = max_len;
-        match existing {
-            Some(slot) => {
-                self.target.slot = slot;
-                r.widen_slot(slot, max_len);
-                r.widen_slot_type(slot, vty, false);
-            }
-            None => {
-                r.bind_new(&mut self.target, ty, max_len);
-                r.set_slot_type(self.target.slot, vty);
-                r.set_declared(self.target.slot, self.ty);
-            }
-        }
-    }
-
-    fn match_sizing(&self) -> MatchSizing {
-        match &self.source {
-            Source::Expect(e) => e.match_sizing(),
-            Source::Match(m) => m.match_sizing(),
-            Source::Loop(l) => l.match_sizing(),
-            _ => MatchSizing::default(),
-        }
     }
 }
 
@@ -4494,6 +4639,26 @@ impl Pack {
                 format!("{} can't be packed: {}", self.container, m),
             )
         })
+    }
+}
+
+impl Pack {
+    /// Write the block of fields, as a value of the container's type is
+    /// written: `{ Field = value; ... }`.
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Where to write
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the writing fails.
+    fn write_block(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{{")?;
+        for (name, value) in &self.entries {
+            write!(f, " {} = {};", name.path, value)?;
+        }
+        write!(f, " }}")
     }
 }
 
