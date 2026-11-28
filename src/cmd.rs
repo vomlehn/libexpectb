@@ -290,6 +290,20 @@ impl Cmds {
                     (NameType::Pattern, p.max_len(r))
                 }
                 Value::Number(_) | Value::NoneValue => (NameType::Value, None),
+                // A typed number, or array, is as long as its bytes
+                Value::Num(n) => (
+                    NameType::Value,
+                    Some(Size::bytes(match n.kind {
+                        crate::expr::NumKind::Typed(t) => t.prim.size() as u64,
+                        _ => 0,
+                    })),
+                ),
+                Value::Array(a) => (
+                    NameType::Value,
+                    Some(Size::bytes(
+                        (a.elem.prim.size() * a.data.len()) as u64,
+                    )),
+                ),
                 other => (
                     NameType::Value,
                     other.received().map(|b| Size::bytes(b.len() as u64)),
@@ -297,6 +311,28 @@ impl Cmds {
             };
             let mut name = NameRef::new(name, 0);
             r.bind_new(&mut name, ty, max_len);
+            // What the parser knows of its type, to check its uses
+            let vty = match &value {
+                Value::Num(n) => Ty::Num(n.kind),
+                Value::Array(a) => Ty::Array(
+                    Some(crate::expr::NumKind::Typed(a.elem)),
+                    a.data.len(),
+                ),
+                v if v.received().is_some() => Ty::Bytes,
+                _ => Ty::Unknown,
+            };
+            r.set_slot_type(name.slot, vty);
+            // A typed value a program gives declares the name's type, so
+            // that what the script assigns to it later is given that type
+            let declared = match &value {
+                Value::Num(n) => match n.kind {
+                    crate::expr::NumKind::Typed(t) => Some(Type::Num(t)),
+                    _ => None,
+                },
+                Value::Array(a) => Some(Type::Array(a.elem, a.data.len())),
+                _ => None,
+            };
+            r.set_declared(name.slot, declared);
             if ty == NameType::Pattern {
                 r.set_slot_insts(name.slot, insts);
             }
