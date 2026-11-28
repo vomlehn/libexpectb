@@ -211,8 +211,7 @@ pub fn compile_with(
         Ok(Ok(cmds)) => cmds,
     };
     let mut cmds = cmds;
-    let mut resolver = Resolver::new(functions, options.overrides);
-    cmds.resolve_script(&mut resolver, &checked);
+    let resolver = resolve_settled(&mut cmds, functions, options, &checked);
     cmds.set_match_limit(options.max_match_memory);
     if !resolver.errors().is_empty() {
         return Err(CompileError::Resolve(resolver.errors().join("\n")));
@@ -227,4 +226,54 @@ pub fn compile_with(
         budget,
         warnings: resolver.warnings().to_vec(),
     })
+}
+
+/// The most passes resolving a script takes for its sizes to settle,
+/// before the sizes still growing are taken to have no limit
+const MAX_PASSES: usize = 8;
+
+/// Resolve a script until the sizes of its names settle. An assignment
+/// may widen a name that something before it has used, as in a loop,
+/// and the use must be sized for the widest, so each pass starts every
+/// name at the size the pass before found. A name that is still growing
+/// after MAX_PASSES, such as one a loop joins more to each time, has no
+/// limit.
+///
+/// # Arguments
+///
+/// * `cmds`      - The script
+/// * `functions` - The functions it may call
+/// * `options`   - How it is compiled
+/// * `variables` - The variables given to it
+///
+/// # Returns
+///
+/// The resolver of the last pass, with its errors and warnings.
+fn resolve_settled<'f>(
+    cmds: &mut Cmds,
+    functions: &'f Functions,
+    options: &CompileOptions,
+    variables: &[(&str, Value)],
+) -> Resolver<'f> {
+    let mut floor = Vec::new();
+    for pass in 0.. {
+        let mut resolver = Resolver::new(functions, options.overrides)
+            .with_floor(floor.clone());
+        cmds.resolve_script(&mut resolver, variables);
+        let lens = resolver.slot_lens();
+        if lens == floor || !resolver.errors().is_empty() {
+            return resolver;
+        }
+        floor = match pass + 1 >= MAX_PASSES {
+            // Whatever still grows has no limit; one more pass sizes the
+            // rest with that
+            true => lens
+                .iter()
+                .zip(floor.iter().chain(std::iter::repeat(&None)))
+                .map(|(now, before)| (now == before).then_some(*now).flatten())
+                .collect(),
+            false => lens,
+        };
+    }
+    unreachable!("internal error: resolving never settled")
 }

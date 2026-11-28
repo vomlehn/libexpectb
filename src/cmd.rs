@@ -276,6 +276,8 @@ impl Cmds {
         r: &mut Resolver,
         variables: &[(&str, Value)],
     ) {
+        // A script may be resolved more than once, until its sizes settle
+        self.initial.clear();
         for (name, value) in variables {
             let mut value = value.clone();
             let mut insts = None;
@@ -1844,8 +1846,10 @@ impl Match {
     ///
     /// # Arguments
     ///
-    /// * `r`      - The resolver
-    /// * `target` - The name the match is assigned to, if it is
+    /// * `r`        - The resolver
+    /// * `target`   - The name the match is assigned to, if it is
+    /// * `existing` - The slot the name is already bound to, for an
+    ///                assignment that updates it
     ///
     /// # Returns
     ///
@@ -1854,6 +1858,7 @@ impl Match {
         &mut self,
         r: &mut Resolver,
         target: Option<&mut NameRef>,
+        existing: Option<usize>,
     ) -> Option<Size> {
         let line = self.options.line;
         for one_try in &mut self.tries {
@@ -1884,8 +1889,13 @@ impl Match {
             || self.options.peek
             || self.tries.iter().any(|t| t.capture.is_some());
         r.note_capture(window, true, line, self.kept);
-        if let Some(target) = target {
-            r.bind_new(target, NameType::Value, value);
+        match (target, existing) {
+            (Some(target), Some(slot)) => {
+                target.slot = slot;
+                r.widen_slot(slot, value);
+            }
+            (Some(target), None) => r.bind_new(target, NameType::Value, value),
+            (None, _) => {}
         }
         for one_try in &mut self.tries {
             one_try.resolve_body(r, limit);
@@ -1951,7 +1961,7 @@ impl Cmd for Match {
     }
 
     fn resolve(&mut self, r: &mut Resolver) {
-        self.resolve_match(r, None);
+        self.resolve_match(r, None, None);
     }
 
     fn match_sizing(&self) -> MatchSizing {
@@ -3293,6 +3303,9 @@ pub struct Assign {
     /// The operator, for an assignment such as `+=`, which is written as
     /// the name and the operator applied to it
     op: Option<BinOp>,
+    /// The type the value is given when stored: the assignment's own, or
+    /// the one the name it updates was declared with
+    store_ty: Option<Type>,
 }
 
 impl Assign {
@@ -3313,6 +3326,7 @@ impl Assign {
             max_len: None,
             ty: None,
             op: None,
+            store_ty: None,
         }
     }
 
@@ -3355,6 +3369,7 @@ impl Assign {
         };
         Ok(Assign {
             ty,
+            store_ty: ty,
             ..Assign::new(target, source)
         })
     }
@@ -3541,7 +3556,7 @@ impl Cmd for Assign {
             // These store their value in the name's own buffer
             Source::Value(v) => {
                 v.run_calls(expectb)?;
-                v.store(expectb, slot, self.ty)?;
+                v.store(expectb, slot, self.store_ty)?;
                 return Ok(false);
             }
             Source::Expect(e) => {
@@ -3606,14 +3621,25 @@ impl Cmd for Assign {
 
     fn resolve(&mut self, r: &mut Resolver) {
         let line = self.target.line;
+        // An assignment with no type to a name bound here updates its
+        // binding; one with a type, or of a pattern, binds it anew
+        let existing = match (&self.source, self.ty) {
+            (Source::Pattern(_), _) | (_, Some(_)) => None,
+            _ => r.find_value(&self.target),
+        };
+        let declared = match existing {
+            Some(slot) => r.slot(slot).declared,
+            None => self.ty,
+        };
+        self.store_ty = declared;
         let mut vty = Ty::Bytes;
         let (ty, max_len) = match &mut self.source {
             Source::Value(v) => {
                 let info = v.resolve(r);
-                if let Some(want) = self.ty {
+                if let Some(want) = declared {
                     check_typed(r, info.ty, want, v.line);
                 }
-                vty = stored_type(info.ty, self.ty);
+                vty = stored_type(info.ty, declared);
                 let len = match vty {
                     Ty::Num(NumKind::Typed(t)) => {
                         Some(Size::bytes(t.prim.size() as u64))
@@ -3629,16 +3655,27 @@ impl Cmd for Assign {
             Source::Match(m) => {
                 // The match binds the name once its patterns are
                 // resolved, so that its clauses see it
-                self.max_len = m.resolve_match(r, Some(&mut self.target));
-                r.set_slot_type(self.target.slot, Ty::Bytes);
+                self.max_len =
+                    m.resolve_match(r, Some(&mut self.target), existing);
+                r.widen_slot_type(
+                    self.target.slot,
+                    Ty::Bytes,
+                    existing.is_none(),
+                );
                 return;
             }
             Source::Loop(l) => {
                 // The loop's breaks give the value, so its slot is made
                 // first, and the name bound once the loop is resolved
-                let slot = r.new_slot(NameType::Value, Some(Size::default()));
+                let slot = match existing {
+                    Some(slot) => slot,
+                    None => r.new_slot(NameType::Value, Some(Size::default())),
+                };
                 l.resolve_loop(r, Some(slot));
-                r.bind(&mut self.target, slot);
+                match existing {
+                    Some(slot) => self.target.slot = slot,
+                    None => r.bind(&mut self.target, slot),
+                }
                 return;
             }
             Source::Call(c) => {
@@ -3681,8 +3718,18 @@ impl Cmd for Assign {
             }
         };
         self.max_len = max_len;
-        r.bind_new(&mut self.target, ty, max_len);
-        r.set_slot_type(self.target.slot, vty);
+        match existing {
+            Some(slot) => {
+                self.target.slot = slot;
+                r.widen_slot(slot, max_len);
+                r.widen_slot_type(slot, vty, false);
+            }
+            None => {
+                r.bind_new(&mut self.target, ty, max_len);
+                r.set_slot_type(self.target.slot, vty);
+                r.set_declared(self.target.slot, self.ty);
+            }
+        }
     }
 
     fn match_sizing(&self) -> MatchSizing {

@@ -3,6 +3,7 @@
 //! call is checked against the table of functions. A name used where it
 //! isn't bound, or a call of an unknown function, is a parse error.
 
+use crate::expr::Type;
 use crate::functions::{ArgKind, CrcParams, Functions};
 use crate::value::{NameRef, NameType, Ty};
 
@@ -209,6 +210,9 @@ pub struct SlotInfo {
     pub vty: Ty,
     /// The most elements of an array it can hold
     pub elems: usize,
+    /// The type it was declared with, after `:`, which every value
+    /// assigned to it is given
+    pub declared: Option<Type>,
 }
 
 /// The room the matcher and the program compiled while a script runs need,
@@ -318,6 +322,10 @@ struct Binding {
 
 /// The state of resolving a script's names.
 pub struct Resolver<'f> {
+    /// The longest value each slot was found to hold by the pass before,
+    /// by slot: a slot is never given less, so that what reads a slot's
+    /// size before a later assignment widens it sees the widest
+    floor: Vec<Option<Size>>,
     /// The names bound in each block around the current command,
     /// innermost last
     frames: Vec<Vec<Binding>>,
@@ -380,6 +388,7 @@ impl<'f> Resolver<'f> {
     /// The resolver.
     pub fn new(functions: &'f Functions, overrides: Overrides) -> Resolver<'f> {
         Resolver {
+            floor: Vec::new(),
             frames: vec![Vec::new()],
             crcs: vec![Vec::new()],
             slots: Vec::new(),
@@ -436,6 +445,9 @@ impl<'f> Resolver<'f> {
     /// * `vty`   - The type
     /// * `first` - True if this is the first value given to the slot
     pub fn widen_slot_type(&mut self, slot: usize, vty: Ty, first: bool) {
+        if self.slots[slot].declared.is_some() {
+            return;
+        }
         let have = self.slots[slot].vty;
         let wider = match (first, have == vty) {
             (true, _) | (_, true) => vty,
@@ -446,6 +458,72 @@ impl<'f> Resolver<'f> {
             let info = &mut self.slots[slot];
             info.elems = info.elems.max(n);
         }
+    }
+
+    /// Start each slot at the longest value the pass before found it to
+    /// hold.
+    ///
+    /// # Arguments
+    ///
+    /// * `floor` - The longest, by slot
+    ///
+    /// # Returns
+    ///
+    /// The resolver.
+    pub fn with_floor(mut self, floor: Vec<Option<Size>>) -> Resolver<'f> {
+        self.floor = floor;
+        self
+    }
+
+    /// Give the longest value each slot holds, of every kind, to start
+    /// the next pass from.
+    ///
+    /// # Returns
+    ///
+    /// The longest, by slot.
+    pub fn slot_lens(&self) -> Vec<Option<Size>> {
+        self.slots.iter().map(|s| s.max_len).collect()
+    }
+
+    /// Record the type a slot was declared with.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot`     - The slot
+    /// * `declared` - The type, if any
+    pub fn set_declared(&mut self, slot: usize, declared: Option<Type>) {
+        self.slots[slot].declared = declared;
+    }
+
+    /// Find the slot of a value a name is bound to here, for an
+    /// assignment to update, reporting it if the name is a variable
+    /// given to the script and the overrides setting says so.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name
+    ///
+    /// # Returns
+    ///
+    /// The slot, or None if the name isn't bound here to a value.
+    pub fn find_value(&mut self, name: &NameRef) -> Option<usize> {
+        let binding = self.frames.iter().rev().find_map(|frame| {
+            frame.iter().rev().find(|b| b.name == name.name)
+        })?;
+        let (slot, line) = (binding.slot, binding.line);
+        if self.slots[slot].ty != NameType::Value {
+            return None;
+        }
+        if line == 0 {
+            let message =
+                format!("{} changes the variable given to the script", name);
+            match self.overrides {
+                Overrides::Allow => {}
+                Overrides::Warn => self.warn(name.line, &message),
+                Overrides::Error => self.error(name.line, &message),
+            }
+        }
+        Some(slot)
     }
 
     /// Give the most elements of an array each slot can hold.
@@ -465,6 +543,10 @@ impl<'f> Resolver<'f> {
     /// * `slot`    - The slot
     /// * `max_len` - The longest, or None if there is no limit
     pub fn set_slot_len(&mut self, slot: usize, max_len: Option<Size>) {
+        let max_len = match self.floor.get(slot) {
+            Some(floor) => most(max_len, *floor),
+            None => max_len,
+        };
         let info = &mut self.slots[slot];
         info.max_len = max_len;
         if info.ty == NameType::Value {
@@ -718,8 +800,14 @@ impl<'f> Resolver<'f> {
             insts,
             vty: Ty::Unknown,
             elems: 0,
+            declared: None,
         });
-        self.slots.len() - 1
+        let slot = self.slots.len() - 1;
+        // A slot starts at least as wide as the pass before found it
+        if slot < self.floor.len() {
+            self.set_slot_len(slot, max_len);
+        }
+        slot
     }
 
     /// Bind a name to a slot, in the current block. Binding a name that is

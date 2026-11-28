@@ -59,8 +59,8 @@ class TestExpectb(unittest.TestCase):
         self.assertEqual(expectb.Script(text, variables=given).warnings, [])
         warned = expectb.Script(text, variables=given, overrides="warn")
         self.assertEqual(len(warned.warnings), 1)
-        self.assertIn("$host overrides", warned.warnings[0])
-        with self.assertRaisesRegex(expectb.Error, "overrides"):
+        self.assertIn("$host changes", warned.warnings[0])
+        with self.assertRaisesRegex(expectb.Error, "changes"):
             expectb.Script(text, variables=given, overrides="error")
         with self.assertRaises(ValueError):
             expectb.Script(text, overrides="maybe")

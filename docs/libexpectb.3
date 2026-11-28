@@ -89,18 +89,19 @@ to, as variables: each a name, which the script writes with a
 in front, and a value of the same kinds a variable the script sets itself
 holds.
 The script starts as if it had set them, in a block around its own, so a
-script that sets one overrides it.
+script that sets one changes it.
 .Xr expect 1
 gives a script its command line as
 .Va $argv ;
 expectb scripts have no built-in arguments, and get them this way
 instead.
 .It Overriding
-Binding a name in a block inside one where it is already bound, as a
-variable given to the script is, overrides it until the inner block
-ends.
-That is allowed; the parse options can instead make it a warning, given
-with the parsed script, or an error.
+Binding a name anew in a block inside one where it is already bound, as
+a try's name, a clause's or an assignment with a type does, overrides it
+until the inner block ends, and an assignment changes a variable given
+to the script.
+Both are allowed; the parse options can instead make them warnings,
+given with the parsed script, or errors.
 .It Running
 The I/O object is opened, the script is run on it, and the I/O object is
 closed when the script ends.

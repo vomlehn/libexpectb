@@ -462,11 +462,47 @@ impl Compiler<'_> {
                 Ok(())
             }
             Some(Value::Pattern(p)) => self.emit(p),
+            // A typed number, or an array of them, matches its bytes, in
+            // its type's byte order, as it is sent
+            Some(Value::Num(n)) => {
+                self.emit_nums(name, std::slice::from_ref(n))
+            }
+            Some(Value::Array(a)) => self.emit_nums(name, &a.data),
             Some(other) => Err(ExpectbExecutorError::NotBytes(
                 name.to_string(),
                 other.kind_word().to_string(),
             )),
         }
+    }
+
+    /// Add the instructions that match numbers' bytes exactly.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name that holds them, for errors
+    /// * `nums` - The numbers
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a number's type has no byte order.
+    fn emit_nums(
+        &mut self,
+        name: &NameRef,
+        nums: &[crate::expr::Num],
+    ) -> Result<(), ExpectbExecutorError> {
+        let mut word = [0u8; 8];
+        for n in nums {
+            let size = n.encode(&mut word).map_err(|m| {
+                ExpectbExecutorError::AtLine(
+                    name.line,
+                    format!("{} can't be matched: {}", name, m),
+                )
+            })?;
+            for byte in &word[..size] {
+                self.push(Inst::Byte(ByteAtom::byte(*byte)));
+            }
+        }
+        Ok(())
     }
 
     /// Fill in a chain of placeholders, each of whose last operand is the

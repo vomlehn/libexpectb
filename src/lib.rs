@@ -2339,11 +2339,11 @@ mod tests {
         };
         use crate::value::Value;
         let host = [("host", Value::Bytes(b"h1".to_vec()))];
-        // Overriding a variable given to the script, then a name of the
-        // script's own in an inner block; setting a name again in its own
-        // block isn't overriding
+        // Changing a variable given to the script, then binding a name of
+        // the script's own anew, with a type, in an inner block; setting a
+        // name again, in its own block or an inner one, updates it
         let script = "$host = \"h2\";\n$x = \"a\";\n$x = \"b\";\n\
-                      if $x == \"b\" {\n$x = \"c\";\n$x = \"d\"; }";
+                      if $x == \"b\" {\n$x: bytes = \"c\";\n$x = \"d\"; }";
         let options = |overrides| CompileOptions {
             overrides,
             ..CompileOptions::default()
@@ -2360,17 +2360,17 @@ mod tests {
         assert_eq!(
             warned.warnings,
             vec![
-                "line 1: warning: $host overrides the variable given to \
+                "line 1: warning: $host changes the variable given to \
                  the script",
-                "line 5: warning: $x overrides the one bound on line 3",
+                "line 5: warning: $x overrides the one bound on line 2",
             ]
         );
 
         match compile_with_options(script, &options(Overrides::Error), &host) {
             Err(CompileError::Resolve(message)) => assert_eq!(
                 message,
-                "line 1: $host overrides the variable given to the script\n\
-                 line 5: $x overrides the one bound on line 3"
+                "line 1: $host changes the variable given to the script\n\
+                 line 5: $x overrides the one bound on line 2"
             ),
             Err(e) => panic!("{}", e),
             Ok(_) => panic!("overriding compiled"),

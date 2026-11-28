@@ -134,13 +134,13 @@ int main(void)
 		script = eb_script_parse_with("$host = \"x\";", &parse,
 					      &host, 1);
 		check(script && strstr(eb_script_warnings(script),
-				       "$host overrides") != NULL,
+				       "$host changes") != NULL,
 		      "overriding warns");
 		eb_script_free(script);
 		parse.overrides = EB_OVERRIDES_ERROR;
 		check(eb_script_parse_with("$host = \"x\";", &parse,
 					   &host, 1) == NULL &&
-		      strstr(eb_error(), "$host overrides") != NULL,
+		      strstr(eb_error(), "$host changes") != NULL,
 		      "overriding is an error");
 	}
 
