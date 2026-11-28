@@ -247,7 +247,7 @@ fn size(pattern: &Pattern) -> u64 {
         Pattern::Literal(atoms) => atoms.len() as u64,
         Pattern::Any | Pattern::End | Pattern::Start => 1,
         // Filled in when the command runs, and compiled then
-        Pattern::Name(_) => 0,
+        Pattern::Name(_) | Pattern::Xtce(_) => 0,
         Pattern::Concat(parts) => parts
             .iter()
             .fold(0u64, |total, part| total.saturating_add(size(part))),
@@ -287,6 +287,9 @@ pub fn size_bound(
     };
     Some(match pattern {
         Pattern::Name(name) => name_size(name)?,
+        // Replaced by its bytes when resolved, so unknown only if it
+        // couldn't be
+        Pattern::Xtce(_) => return None,
         Pattern::Concat(parts) => sum(parts, 0)?,
         Pattern::Alt(parts) => sum(
             parts,
@@ -417,6 +420,9 @@ impl Compiler<'_> {
                 self.push(Inst::End);
             }
             Pattern::Name(name) => self.emit_name(name)?,
+            Pattern::Xtce(x) => {
+                panic!("internal error: {} wasn't resolved", x)
+            }
             Pattern::Concat(parts) => {
                 for part in parts {
                     self.emit(part)?;

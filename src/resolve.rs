@@ -575,6 +575,43 @@ impl<'f> Resolver<'f> {
         }
     }
 
+    /// Resolve an XTCE container in a pattern into the bytes its packets
+    /// have.
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - The container's name, whose handle is set
+    ///
+    /// # Returns
+    ///
+    /// The bytes, those the XTCE fixes matched exactly and the others any
+    /// byte, or None if it can't be matched.
+    pub fn xtce_pattern(
+        &mut self,
+        x: &mut crate::xtce::XtceRef,
+    ) -> Option<Vec<crate::pattern::ByteAtom>> {
+        self.xtce_container(x)?;
+        let xtce = self.xtce?;
+        match xtce.pattern(x.id) {
+            Ok(bytes) => Some(
+                bytes
+                    .into_iter()
+                    .map(|(value, mask)| crate::pattern::ByteAtom::Mask {
+                        value: value & mask,
+                        mask,
+                    })
+                    .collect(),
+            ),
+            Err(message) => {
+                self.error(
+                    x.line,
+                    &format!("{} can't be matched: {}", x, message),
+                );
+                None
+            }
+        }
+    }
+
     /// Resolve the name of one of an XTCE container's entries, given the
     /// container's handle.
     ///

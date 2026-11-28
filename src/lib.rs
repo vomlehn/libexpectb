@@ -2539,6 +2539,14 @@ mod tests {
             Ok(())
         }
 
+        fn pattern(
+            &self,
+            _container: crate::xtce::XtceId,
+        ) -> Result<Vec<(u8, u8)>, String> {
+            // Nothing in a Msg is fixed but its size
+            Ok(vec![(0, 0); 4])
+        }
+
         fn check(
             &mut self,
             _container: crate::xtce::XtceId,
@@ -2704,6 +2712,14 @@ mod tests {
         );
         assert!(result.is_ok(), "{:?}", result);
         assert_eq!(output, b"\x01\x02ab\x01\x03abynpq");
+        // A container in a pattern matches its bytes, and an expect of a
+        // container's type with no pattern expects the container
+        let (result, output) = run_xtce(
+            "expect \"<\" ${/M/Msg} \">\"; $r: /M/Msg = expect; send $r.Data;",
+            vec![b"<abcd>", b"\x00\x01pq"],
+        );
+        assert!(result.is_ok(), "{:?}", result);
+        assert_eq!(output, b"pq");
         // A field of what isn't the container, as a timeout, is an error
         let (result, _) =
             run_xtce("$r: /M/Msg = expect within 1 .{4}; send $r.Seq;", vec![]);

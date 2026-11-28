@@ -102,6 +102,10 @@ pub enum Pattern {
     /// A name: the bytes it holds, matched exactly, or the pattern it
     /// holds. It is filled in when the command runs.
     Name(NameRef),
+    /// An XTCE container, `${/SC/Tlm/HK}`: its bytes, as the XTCE gives
+    /// them, those it fixes matched exactly and the others any byte. It
+    /// is replaced by those bytes when the script is resolved.
+    Xtce(crate::xtce::XtceRef),
     /// Each part in turn
     Concat(Vec<Pattern>),
     /// One of the alternatives, the earliest preferred
@@ -214,7 +218,7 @@ impl Pattern {
     /// True if it uses a name.
     pub fn has_names(&self) -> bool {
         match self {
-            Pattern::Name(_) => true,
+            Pattern::Name(_) | Pattern::Xtce(_) => true,
             Pattern::Concat(parts) | Pattern::Alt(parts) => {
                 parts.iter().any(Pattern::has_names)
             }
@@ -234,6 +238,11 @@ impl Pattern {
         match self {
             Pattern::Name(name) => {
                 r.lookup(name);
+            }
+            Pattern::Xtce(x) => {
+                if let Some(atoms) = r.xtce_pattern(x) {
+                    *self = Pattern::Literal(atoms);
+                }
             }
             Pattern::Concat(parts) | Pattern::Alt(parts) => {
                 for part in parts {
@@ -262,6 +271,7 @@ impl Pattern {
             Pattern::Any => Some(Size::bytes(1)),
             Pattern::End | Pattern::Start => Some(Size::default()),
             Pattern::Name(name) if name.slot == usize::MAX => None,
+            Pattern::Xtce(_) => None,
             Pattern::Name(name) => r.slot(name.slot).max_len,
             Pattern::Concat(parts) => {
                 parts.iter().try_fold(Size::default(), |total, p| {
@@ -351,6 +361,7 @@ impl fmt::Display for Pattern {
             Pattern::End => write!(f, "$"),
             Pattern::Start => write!(f, "^"),
             Pattern::Name(name) => write!(f, "{}", name),
+            Pattern::Xtce(x) => write!(f, "{}", x),
             Pattern::Concat(parts) if parts.is_empty() => write!(f, "hex []"),
             Pattern::Concat(parts) => write_joined(f, parts, " "),
             Pattern::Alt(parts) => write_joined(f, parts, " | "),

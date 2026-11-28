@@ -1363,6 +1363,23 @@ impl Expect {
         self
     }
 
+    /// Give the expect a pattern if it has none, as an assignment of an
+    /// XTCE container's type gives it that container.
+    ///
+    /// # Arguments
+    ///
+    /// * `pattern` - The pattern
+    ///
+    /// # Returns
+    ///
+    /// The expect, with its own pattern if it has one, and otherwise this.
+    fn or_pattern(self, pattern: Pattern) -> Expect {
+        match self.compiled.pattern.is_empty() {
+            true => Expect::new(pattern).with_options(self.options),
+            false => self,
+        }
+    }
+
     /// Give how the command matches.
     ///
     /// # Returns
@@ -3446,6 +3463,10 @@ impl Assign {
         let source = match source {
             Source::Fields(fields) => {
                 Source::Pack(Pack::new(container.clone(), Some(fields)))
+            }
+            // An expect with no pattern expects the container
+            Source::Expect(e) => {
+                Source::Expect(e.or_pattern(Pattern::Xtce(container.clone())))
             }
             source => source,
         };

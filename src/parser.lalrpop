@@ -822,6 +822,9 @@ Atom: Pattern = {
 
     <loc:@L> <name:Name>=>Pattern::Name(name_ref(name, loc)),
 
+    // An XTCE container: the bytes its packets have
+    <x:XtceRef>=>Pattern::Xtce(x),
+
     <loc:@L> LParen <pattern:ExpectExpr> RParen=>? {
         if pattern.is_empty() {
             return Err(ParseError::User {

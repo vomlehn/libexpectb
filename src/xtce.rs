@@ -151,6 +151,24 @@ pub trait Xtce {
     fn unpack(&mut self, container: XtceId, bytes: &[u8])
         -> Result<(), String>;
 
+    /// Give the bytes a container's packets have, for matching it in a
+    /// pattern: for each byte, its value and the bits of it the XTCE
+    /// fixes, such as those of the values its restriction criteria give;
+    /// a byte the XTCE leaves free has a mask of 0.
+    ///
+    /// # Arguments
+    ///
+    /// * `container` - Its handle
+    ///
+    /// # Returns
+    ///
+    /// Each byte's value and mask.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for a container whose size isn't fixed.
+    fn pattern(&self, container: XtceId) -> Result<Vec<(u8, u8)>, String>;
+
     /// Check that bytes are a container, or one of those that restrict
     /// it, without setting any parameter's current value, as a script
     /// variable of the container's type is checked when it is given a
