@@ -704,10 +704,11 @@ MatchEnd: (TokLoc<'input>, &'static str, Option<NameRef>, Result<Cmds, ParsingEr
     <loc:@L> Otherwise <name:BoundName?> <cmds:Block>=>(loc, "otherwise", name, cmds),
 }
 
-// The name a clause binds the command's value to: what came, with the
-// kind timeout, eof or nomatch
+// The name a clause binds the command's value to, in parentheses, as a
+// Rust match arm takes apart an enum variant: what came, with the kind
+// timeout, eof or nomatch
 BoundName: NameRef = {
-    <loc:@L> <name:Name>=>name_ref(name, loc),
+    LParen <loc:@L> <name:Name> RParen=>name_ref(name, loc),
 }
 
 // The pattern of each try and the commands to execute if it wins
@@ -723,12 +724,11 @@ TryClauses: Result<Vec<(Option<NameRef>, Pattern, Cmds)>, ParsingError> = {
     }
 }
 
+// A try: the name what it matched is bound to, always given, in
+// parentheses, as a clause's is, then its pattern and commands
 TryClause: Result<(Option<NameRef>, Pattern, Cmds), ParsingError> = {
-    Try <pattern:ExpectExpr> LBrace <cmds:Commands> RBrace=>{
-        Ok((None, pattern, cmds?))
-    },
-    Try <loc:@L> <name:Name> Equals <pattern:ExpectExpr> LBrace <cmds:Commands> RBrace=>{
-        Ok((Some(name_ref(name, loc)), pattern, cmds?))
+    Try <name:BoundName> <pattern:ExpectExpr> LBrace <cmds:Commands> RBrace=>{
+        Ok((Some(name), pattern, cmds?))
     },
 }
 

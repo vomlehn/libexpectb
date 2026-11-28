@@ -2594,8 +2594,8 @@ mod tests {
 
         assert_eq!(
             cmds.to_string(),
-            "match { try hex [00] { send hex [a0]; } try hex [0a:0f] { send hex [b0]; } \
-            try hex [01 02] { send hex [c0]; } \
+            "match { try($_) hex [00] { send hex [a0]; } try($_) hex [0a:0f] { send hex [b0]; } \
+            try($_) hex [01 02] { send hex [c0]; } \
             otherwise { println \"no \\\\ match\\r\\n\"; exit failure; } } \
             send hex [ff]; loop { print \"x\"; break; } loop {}"
         );

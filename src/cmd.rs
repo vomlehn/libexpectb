@@ -1214,12 +1214,13 @@ impl Clause {
 }
 
 impl fmt::Display for Clause {
-    /// Write the clause after its keyword: the name, if any, and the
-    /// block.
+    /// Write the clause just after its keyword: the name, if any, in
+    /// parentheses, as `timeout($t) { ... }`, then a space and the block.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(name) = &self.name {
-            write!(f, "{} ", name)?;
+            write!(f, "({})", name)?;
         }
+        write!(f, " ")?;
         fmt_block(f, &self.cmds)
     }
 }
@@ -1575,11 +1576,14 @@ pub struct Try {
 
 impl fmt::Display for Try {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "try ")?;
-        if let Some(name) = &self.capture {
-            write!(f, "{} = ", name)?;
+        // Every try names what it matched; one made by a program without
+        // a name is written with $_, as a script that has no use for it
+        // writes it
+        match &self.capture {
+            Some(name) => write!(f, "try({})", name)?,
+            None => write!(f, "try($_)")?,
         }
-        write!(f, "{} ", self.pattern)?;
+        write!(f, " {} ", self.pattern)?;
         fmt_block(f, &self.cmds)
     }
 }
@@ -1920,7 +1924,7 @@ impl fmt::Display for Match {
             ("otherwise", &self.otherwise),
         ] {
             if let Some(clause) = clause {
-                write!(f, " {} {}", word, clause)?;
+                write!(f, " {}{}", word, clause)?;
             }
         }
         write!(f, " }}")
@@ -3749,10 +3753,10 @@ impl fmt::Display for ExpectExtra {
                 write!(f, " {}", one_try)?;
             }
             if let Some(clause) = &extra.timeout {
-                write!(f, " timeout {}", clause)?;
+                write!(f, " timeout{}", clause)?;
             }
             if let Some(clause) = &extra.eof {
-                write!(f, " eof {}", clause)?;
+                write!(f, " eof{}", clause)?;
             }
         }
         write!(f, " }}")
