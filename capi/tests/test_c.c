@@ -88,7 +88,7 @@ int main(void)
 	check(script != NULL, "good script parses");
 	check(eb_script_match_memory(script) > 0, "match memory");
 	eb_options_init(&options);
-	options.log_user = 0;
+	options.log_user = false;
 	check(eb_run(script, "file", args, 2, &options) == EB_OK, "run");
 	check(strcmp(read_file(out, got, sizeof(got)), "ok") == 0, "reply");
 	eb_script_free(script);

@@ -212,6 +212,8 @@ pub(crate) struct Keep {
 enum Setting<'a> {
     /// A number, or None for no limit
     Number(Option<f64>),
+    /// A setting that is on or off
+    Bool(bool),
     /// Text, or None if it isn't known
     Text(Option<&'a [u8]>),
 }
@@ -1229,6 +1231,7 @@ impl Expectb {
         };
         Some(match self.setting_text(name, described)? {
             Setting::Number(n) => number(n),
+            Setting::Bool(b) => Value::Num(expr::Num::bool(b)),
             Setting::Text(t) => {
                 t.map_or(Value::NoneValue, |t| Value::Bytes(t.to_vec()))
             }
@@ -1274,11 +1277,9 @@ impl Expectb {
                     .map(|t| t.tv_sec() as f64 + t.tv_nsec() as f64 / 1e9),
             ),
             "max_retries" => Setting::Number(self.max_retries.map(f64::from)),
-            "log_user" => Setting::Number(Some(self.log_user as u8 as f64)),
-            "nocase" => Setting::Number(Some(self.nocase as u8 as f64)),
-            "continue_timer" => {
-                Setting::Number(Some(self.keep_timer as u8 as f64))
-            }
+            "log_user" => Setting::Bool(self.log_user),
+            "nocase" => Setting::Bool(self.nocase),
+            "continue_timer" => Setting::Bool(self.keep_timer),
             "read_size" => Setting::Number(Some(self.buffer.size() as f64)),
             "max_match_memory" => {
                 Setting::Number(self.max_match_memory.map(|n| n as f64))
@@ -1324,6 +1325,9 @@ impl Expectb {
             None => None,
             Some(Setting::Number(n)) => {
                 Some(Some(n.map_or(Value::NoneValue, Value::Number)))
+            }
+            Some(Setting::Bool(b)) => {
+                Some(Some(Value::Num(expr::Num::bool(b))))
             }
             Some(Setting::Text(None)) => Some(Some(Value::NoneValue)),
             Some(Setting::Text(Some(text))) => {

@@ -11,12 +11,23 @@ use lalrpop_util::ParseError;
 /// A config setting's value, as written.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConfigValue {
+    /// true or false, for a setting that is on or off
+    Bool(bool),
     /// A number
     Number(f64),
     /// `none`
     NoneValue,
     /// A text string's bytes
     Text(Vec<u8>),
+}
+
+/// A CRC parameter's value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CrcArg {
+    /// A number, for width, polynomial, init and final_xor
+    Number(u128),
+    /// true or false, for reflect_data and reflect_remainder
+    Bool(bool),
 }
 
 /// Make the use of a name from its token.

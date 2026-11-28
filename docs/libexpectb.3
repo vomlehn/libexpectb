@@ -142,8 +142,13 @@ to the defaults; its fields are
 .Va max_retries
 (negative for none),
 .Va log_user ,
-.Va verbose ,
-.Va interact ,
+.Va verbose
+and
+.Va interact
+(each a
+.Vt bool ,
+from
+.In stdbool.h ) ,
 .Va mem_alloc ,
 .Va match_max
 (the most an

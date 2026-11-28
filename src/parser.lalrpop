@@ -21,7 +21,7 @@ use crate::expr::{BinOp, Num, Type};
 use crate::pattern::{ByteAtom, Pattern};
 use crate::grammar_help::{constant, extra_cmd, invalid, invalid_owned, name_ref,
     name_text, number, print_expr, print_items, single, value, Bracket,
-    ConfigValue, ExtraClause, Item};
+    ConfigValue, CrcArg, ExtraClause, Item};
 use std::cell::RefCell;
 use std::time::Duration;
 
@@ -513,13 +513,20 @@ CrcCmd: Result<Box<dyn Cmd>, ParsingError> = {
         let missing = || ParseError::User {
             error: LexicalError::Invalid(
                 "a CRC needs all of width, polynomial, init, reflect_data, \
-                 reflect_remainder and final_xor", loc),
+                 reflect_remainder and final_xor", loc.clone()),
         };
-        let number = |v: Option<u128>| v.ok_or_else(missing);
-        let flag = |v: Option<u128>| match v {
-            Some(0) => Ok(false),
-            Some(1) => Ok(true),
-            _ => Err(missing()),
+        let number = |v: Option<CrcArg>| match v {
+            Some(CrcArg::Number(n)) => Ok(n),
+            Some(CrcArg::Bool(_)) => Err(invalid(
+                "width, polynomial, init and final_xor are numbers, not \
+                 true or false", loc.clone())),
+            None => Err(missing()),
+        };
+        let flag = |v: Option<CrcArg>| match v {
+            Some(CrcArg::Bool(b)) => Ok(b),
+            Some(CrcArg::Number(_)) => Err(invalid(
+                "reflect_data and reflect_remainder are true or false", loc.clone())),
+            None => Err(missing()),
         };
         let width = number(width)?;
         if width == 0 || width > 128 {
@@ -541,14 +548,20 @@ CrcCmd: Result<Box<dyn Cmd>, ParsingError> = {
 }
 
 // One parameter: its name and value, a number, true or false
-CrcParam: (TokLoc<'input>, &'input str, u128) = {
+CrcParam: (TokLoc<'input>, &'input str, CrcArg) = {
     <loc:@L> <key:Id> <value:CrcValue> Semicolon=>{
         let key = match key { Tok::Id(k)=>k, _=>unreachable!() };
         (loc, key, value)
     }
 }
 
-CrcValue: u128 = {
+CrcValue: CrcArg = {
+    <n:CrcNumber>=>CrcArg::Number(n),
+    True=>CrcArg::Bool(true),
+    False=>CrcArg::Bool(false),
+}
+
+CrcNumber: u128 = {
     <n:Integer>=>match n {
         Tok::Integer(n)=>{
             let radix = if n.starts_with("0b") { 2 } else { 16 };
@@ -561,8 +574,6 @@ CrcValue: u128 = {
         Tok::Float(n)=>n.parse().unwrap_or(u128::MAX),
         _=>unreachable!(),
     },
-    True=>1,
-    False=>0,
 }
 
 ExpectCmd: Result<Box<dyn Cmd>, ParsingError> = {
@@ -959,6 +970,7 @@ ConfigCmd: Result<Box<dyn Cmd>, ParsingError> = {
     Config <name:ConfigName> Equals <loc:@L> <values:ConfigValue+> Semicolon=>? {
         let written = values.iter().map(|v| match v {
             ConfigValue::Number(n) => n.to_string(),
+            ConfigValue::Bool(b) => b.to_string(),
             ConfigValue::NoneValue => "none".to_string(),
             ConfigValue::Text(t) => String::from_utf8_lossy(t).to_string(),
         }).collect::<Vec<_>>().join(" ");
@@ -971,10 +983,9 @@ ConfigCmd: Result<Box<dyn Cmd>, ParsingError> = {
             _ => None,
         }).collect();
         let none = matches!(values.as_slice(), [ConfigValue::NoneValue]);
-        let flag = || match numbers.as_deref() {
-            Some([n]) if *n == 0.0 => Ok(false),
-            Some([n]) if *n == 1.0 => Ok(true),
-            _ => Err(invalid("0 or 1")),
+        let flag = || match values.as_slice() {
+            [ConfigValue::Bool(b)] => Ok(*b),
+            _ => Err(invalid("true or false")),
         };
         let setting = match name {
             "timeout"=>match (none, numbers.as_deref()) {
@@ -1031,6 +1042,8 @@ ConfigValue: ConfigValue = {
         _=>unreachable!(),
     },
     NoneValue=>ConfigValue::NoneValue,
+    True=>ConfigValue::Bool(true),
+    False=>ConfigValue::Bool(false),
     <loc:@L> <text:TextString>=>? {
         text.text_string_bytes(loc)
             .map(ConfigValue::Text)

@@ -2524,7 +2524,6 @@ impl Config {
 
 impl fmt::Display for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let flag = |on: &bool| if *on { 1 } else { 0 };
         match &self.setting {
             Setting::Timeout(None) => write!(f, "config timeout = none;"),
             Setting::Timeout(Some(duration)) => {
@@ -2537,11 +2536,11 @@ impl fmt::Display for Config {
                 write!(f, "config max_retries = {};", n)
             }
             Setting::LogUser(on) => {
-                write!(f, "config log_user = {};", flag(on))
+                write!(f, "config log_user = {};", on)
             }
-            Setting::Nocase(on) => write!(f, "config nocase = {};", flag(on)),
+            Setting::Nocase(on) => write!(f, "config nocase = {};", on),
             Setting::ContinueTimer(on) => {
-                write!(f, "config continue_timer = {};", flag(on))
+                write!(f, "config continue_timer = {};", on)
             }
             Setting::LogFile(None) => write!(f, "config log_file = none;"),
             Setting::LogFile(Some(path)) => write!(
@@ -3046,7 +3045,7 @@ impl CallExpr {
         if self.name == "truncated" {
             if let Some(slot) = name {
                 let truncated = expectb.is_truncated(slot);
-                then(expectb, Called::Number(truncated as u8 as f64));
+                then(expectb, Called::Bool(truncated));
                 return Ok(());
             }
         }
@@ -3087,7 +3086,9 @@ impl CallExpr {
                 expectb.store_bytes(slot, BytesKind::Bytes, out);
                 expectb.set_truncated(slot, truncated);
             }
-            Called::Number(n) => expectb.set_value(slot, Value::Number(n)),
+            Called::Bool(b) => {
+                expectb.set_value(slot, Value::Num(crate::expr::Num::bool(b)))
+            }
         })
     }
 }
@@ -3112,8 +3113,8 @@ impl fmt::Display for CallExpr {
 enum Called<'a> {
     /// Bytes, and whether they are truncated, as received() passes on
     Bytes(&'a [u8], bool),
-    /// A number, as truncated() gives: 1 for true, 0 for false
-    Number(f64),
+    /// A bool, as truncated() gives
+    Bool(bool),
 }
 
 /// Say whether a value given to a function is passed as it is, rather
@@ -3579,9 +3580,8 @@ impl Cmd for Assign {
                         expectb.store_bytes(slot, BytesKind::Bytes, out);
                         expectb.set_truncated(slot, truncated);
                     }
-                    Called::Number(n) => {
-                        expectb.set_value(slot, Value::Number(n))
-                    }
+                    Called::Bool(b) => expectb
+                        .set_value(slot, Value::Num(crate::expr::Num::bool(b))),
                 })?;
                 return Ok(false);
             }

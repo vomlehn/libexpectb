@@ -112,13 +112,13 @@ pub struct eb_options {
     /// The most reads one expect or match may issue, or a negative number
     /// for no limit, as -r
     pub max_retries: i64,
-    /// Non-zero to copy what is read to standard output, as log_user 1
-    pub log_user: c_int,
-    /// Non-zero to print each command on standard error as it runs, as -v
-    pub verbose: c_int,
-    /// Non-zero to connect the terminal to the I/O object once a script
+    /// True to copy what is read to standard output, as log_user true
+    pub log_user: bool,
+    /// True to print each command on standard error as it runs, as -v
+    pub verbose: bool,
+    /// True to connect the terminal to the I/O object once a script
     /// has run to its end, as --interact
-    pub interact: c_int,
+    pub interact: bool,
     /// When memory may be allocated: EB_MEM_ALLOC_ANY, or
     /// EB_MEM_ALLOC_PARSING_ONLY, as --mem-alloc=parsing-only, under which
     /// a script whose commands or I/O object would allocate while it runs
@@ -234,9 +234,9 @@ pub unsafe extern "C" fn eb_options_init(options: *mut eb_options) {
             read_size: 0,
             timeout: 10.0,
             max_retries: -1,
-            log_user: 1,
-            verbose: 0,
-            interact: 0,
+            log_user: true,
+            verbose: false,
+            interact: false,
             mem_alloc: EB_MEM_ALLOC_ANY,
             match_max: DEFAULT_MATCH_MAX as i64,
             expect_tty_max: -1,
@@ -537,8 +537,8 @@ fn run(
         read_size,
         max_retries,
         timeout,
-        verbose: (options.verbose != 0) as u8,
-        log_user: options.log_user != 0,
+        verbose: options.verbose as u8,
+        log_user: options.log_user,
         match_max: usize::try_from(options.match_max).ok(),
         expect_tty_max: usize::try_from(options.expect_tty_max).ok(),
         mem_alloc,
@@ -550,7 +550,7 @@ fn run(
         Expectb::new(io_object, script.cmds.clone(), &run_options)
             .map_err(|e| e.to_string())?;
     let ending = expectb.execute().map_err(|e| e.to_string())?;
-    if options.interact != 0 && ending == Ending::Completed {
+    if options.interact && ending == Ending::Completed {
         expectb.interact().map_err(|e| e.to_string())?;
     }
     Ok(ending.success())

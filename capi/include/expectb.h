@@ -19,6 +19,7 @@
 #define EXPECTB_H
 
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -45,15 +46,15 @@ typedef struct eb_options {
 	/** The most reads one expect or match may issue, or a negative
 	 *  number for no limit, as -r */
 	int64_t max_retries;
-	/** Non-zero to copy what is read to standard output, as
-	 *  log_user 1 */
-	int log_user;
-	/** Non-zero to print each command on standard error as it runs, as
+	/** True to copy what is read to standard output, as
+	 *  log_user true */
+	bool log_user;
+	/** True to print each command on standard error as it runs, as
 	 *  -v */
-	int verbose;
-	/** Non-zero to connect the terminal to the I/O object once a script
+	bool verbose;
+	/** True to connect the terminal to the I/O object once a script
 	 *  has run to its end, as --interact */
-	int interact;
+	bool interact;
 	/** When memory may be allocated: EB_MEM_ALLOC_ANY, or
 	 *  EB_MEM_ALLOC_PARSING_ONLY, as --mem-alloc=parsing-only, under
 	 *  which a script whose commands or I/O object would allocate while

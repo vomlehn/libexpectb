@@ -52,7 +52,7 @@ int main()
 	}
 
 	expectb::Options options;
-	options.log_user = 0;
+	options.log_user = false;
 	expectb::Script script("expect \"hello\" hex [0d 0a]; send \"ok\";");
 	check(script.match_memory() > 0, "match memory");
 	check(script.run("file", {in, out}, options), "run");
