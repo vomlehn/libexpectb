@@ -37,13 +37,37 @@ pub enum XtceValue<'a> {
 
 /// What a script's XTCE comes from: names, current values, and packing
 /// and unpacking. A name is an absolute XTCE path, such as
-/// `/SC/Tlm/Temp`, or one relative to the top, such as `SC/Tlm/Temp`,
-/// resolved by XTCE's own rules.
+/// `/SC/Tlm/Temp`, or one relative to a SpaceSystem, the base, such as
+/// `Temp`, resolved by XTCE's own rules; with no base, a relative path is
+/// relative to the top.
 pub trait Xtce {
+    /// Look a SpaceSystem up, as `space_system ${...} { ... }` names one.
+    ///
+    /// # Arguments
+    ///
+    /// * `base` - The SpaceSystem a relative path is taken from, or None
+    ///            for the top
+    /// * `path` - Its path
+    ///
+    /// # Returns
+    ///
+    /// Its handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if there is no such SpaceSystem.
+    fn space_system(
+        &self,
+        base: Option<XtceId>,
+        path: &str,
+    ) -> Result<XtceId, String>;
+
     /// Look a parameter up.
     ///
     /// # Arguments
     ///
+    /// * `base` - The SpaceSystem a relative path is taken from, or None
+    ///            for the top
     /// * `path` - Its path
     ///
     /// # Returns
@@ -54,12 +78,18 @@ pub trait Xtce {
     ///
     /// Returns a message if there is no such parameter, or its type is
     /// one a script can't hold.
-    fn parameter(&self, path: &str) -> Result<(XtceId, XtceType), String>;
+    fn parameter(
+        &self,
+        base: Option<XtceId>,
+        path: &str,
+    ) -> Result<(XtceId, XtceType), String>;
 
     /// Look a container up.
     ///
     /// # Arguments
     ///
+    /// * `base` - The SpaceSystem a relative path is taken from, or None
+    ///            for the top
     /// * `path` - Its path
     ///
     /// # Returns
@@ -69,7 +99,11 @@ pub trait Xtce {
     /// # Errors
     ///
     /// Returns a message if there is no such container.
-    fn container(&self, path: &str) -> Result<(XtceId, Option<usize>), String>;
+    fn container(
+        &self,
+        base: Option<XtceId>,
+        path: &str,
+    ) -> Result<(XtceId, Option<usize>), String>;
 
     /// Look up one of a container's entries, by the name its entry list,
     /// or one of the containers it restricts, gives it.

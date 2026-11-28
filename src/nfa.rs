@@ -244,10 +244,12 @@ impl Program {
 /// The number of instructions, saturating rather than overflowing.
 fn size(pattern: &Pattern) -> u64 {
     match pattern {
-        Pattern::Literal(atoms) => atoms.len() as u64,
+        Pattern::Literal(atoms) | Pattern::Xtce(_, Some(atoms)) => {
+            atoms.len() as u64
+        }
         Pattern::Any | Pattern::End | Pattern::Start => 1,
         // Filled in when the command runs, and compiled then
-        Pattern::Name(_) | Pattern::Xtce(_) => 0,
+        Pattern::Name(_) | Pattern::Xtce(_, None) => 0,
         Pattern::Concat(parts) => parts
             .iter()
             .fold(0u64, |total, part| total.saturating_add(size(part))),
@@ -289,7 +291,8 @@ pub fn size_bound(
         Pattern::Name(name) => name_size(name)?,
         // Replaced by its bytes when resolved, so unknown only if it
         // couldn't be
-        Pattern::Xtce(_) => return None,
+        Pattern::Xtce(_, Some(atoms)) => Size::bytes(atoms.len() as u64),
+        Pattern::Xtce(_, None) => return None,
         Pattern::Concat(parts) => sum(parts, 0)?,
         Pattern::Alt(parts) => sum(
             parts,
@@ -405,7 +408,7 @@ impl Compiler<'_> {
     /// Panics if a name is used where no values were given.
     fn emit(&mut self, pattern: &Pattern) -> Result<(), ExpectbExecutorError> {
         match pattern {
-            Pattern::Literal(atoms) => {
+            Pattern::Literal(atoms) | Pattern::Xtce(_, Some(atoms)) => {
                 for atom in atoms {
                     self.push(Inst::Byte(*atom));
                 }
@@ -420,7 +423,7 @@ impl Compiler<'_> {
                 self.push(Inst::End);
             }
             Pattern::Name(name) => self.emit_name(name)?,
-            Pattern::Xtce(x) => {
+            Pattern::Xtce(x, None) => {
                 panic!("internal error: {} wasn't resolved", x)
             }
             Pattern::Concat(parts) => {

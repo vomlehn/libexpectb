@@ -1363,6 +1363,15 @@ impl Expect {
         self
     }
 
+    /// Give the XTCE container the expect's pattern is, if it is just one.
+    ///
+    /// # Returns
+    ///
+    /// The container's handle, or None.
+    fn container(&self) -> Option<crate::xtce::XtceId> {
+        self.compiled.pattern.container()
+    }
+
     /// Give the expect a pattern if it has none, as an assignment of an
     /// XTCE container's type gives it that container.
     ///
@@ -1649,6 +1658,12 @@ impl Try {
             let (keep, _) = limit.keep(self.pattern.max_len(r));
             self.keep = keep;
             r.bind_new(name, NameType::Value, keep);
+            // What a container matches has the container's type, so its
+            // fields can be read
+            if let Some(id) = self.pattern.container() {
+                r.set_slot_type(name.slot, Ty::Container(id));
+                r.set_declared(name.slot, Some(Type::Container(id)));
+            }
         }
         r.enter_clause();
         self.cmds.resolve(r);
@@ -3465,9 +3480,9 @@ impl Assign {
                 Source::Pack(Pack::new(container.clone(), Some(fields)))
             }
             // An expect with no pattern expects the container
-            Source::Expect(e) => {
-                Source::Expect(e.or_pattern(Pattern::Xtce(container.clone())))
-            }
+            Source::Expect(e) => Source::Expect(
+                e.or_pattern(Pattern::Xtce(container.clone(), None)),
+            ),
             source => source,
         };
         Assign {
@@ -3728,7 +3743,18 @@ impl Cmd for Assign {
             return;
         }
         if let Some(decl) = &mut self.decl {
-            if r.xtce_container(decl).is_some() {
+            if !r.has_xtce() && !decl.path.contains('/') {
+                r.error(
+                    line,
+                    &format!(
+                        "{} isn't a built-in type: u8 to u64, i8 to i64, f32, \
+                         f64, bool, each wider than a byte with be or le, or \
+                         bytes; an XTCE container's type needs an XTCE \
+                         document",
+                        decl.path
+                    ),
+                );
+            } else if r.xtce_container(decl).is_some() {
                 self.ty = Some(Type::Container(decl.id));
             }
         }
@@ -3766,7 +3792,14 @@ impl Cmd for Assign {
                 };
                 (NameType::Value, len)
             }
-            Source::Expect(e) => (NameType::Value, e.resolve_expect(r, true)),
+            Source::Expect(e) => {
+                let len = e.resolve_expect(r, true);
+                // What a container matches has the container's type
+                if let (None, Some(id)) = (container_ty, e.container()) {
+                    vty = Ty::Container(id);
+                }
+                (NameType::Value, len)
+            }
             Source::Match(m) => {
                 // The match binds the name once its patterns are
                 // resolved, so that its clauses see it
@@ -4825,5 +4858,67 @@ impl Cmd for UnpackCmd {
 
     fn resolve(&mut self, r: &mut Resolver) {
         self.0.resolve_unpack(r);
+    }
+}
+
+/// `space_system ${path} { ... }`: commands whose relative XTCE paths are
+/// taken from a SpaceSystem.
+#[derive(Clone)]
+pub struct SpaceSystem {
+    /// The SpaceSystem
+    space: XtceRef,
+    /// The commands
+    cmds: Cmds,
+}
+
+impl SpaceSystem {
+    /// Make a block of commands in a SpaceSystem.
+    ///
+    /// # Arguments
+    ///
+    /// * `space` - The SpaceSystem
+    /// * `cmds`  - The commands
+    ///
+    /// # Returns
+    ///
+    /// The command.
+    pub fn new(space: XtceRef, cmds: Cmds) -> SpaceSystem {
+        SpaceSystem { space, cmds }
+    }
+}
+
+impl fmt::Display for SpaceSystem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "space_system {} ", self.space)?;
+        fmt_block(f, &self.cmds)
+    }
+}
+
+impl Cmd for SpaceSystem {
+    fn runs_without_allocating(&self) -> bool {
+        true
+    }
+
+    fn blocks(&self) -> Vec<&Cmds> {
+        vec![&self.cmds]
+    }
+
+    fn execute(
+        &self,
+        expectb: &mut Expectb,
+    ) -> Result<bool, ExpectbExecutorError> {
+        self.cmds.execute(expectb)
+    }
+
+    fn resolve(&mut self, r: &mut Resolver) {
+        let entered = r.enter_space_system(&mut self.space);
+        resolve_block(r, &mut self.cmds);
+        if entered {
+            r.leave_space_system();
+        }
+    }
+
+    fn match_sizing(&self) -> MatchSizing {
+        self.cmds.match_sizing()
     }
 }

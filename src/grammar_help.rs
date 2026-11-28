@@ -440,6 +440,14 @@ impl<'input> Pratt<'input> {
                     else {
                         unreachable!("internal error: no bracket")
                     };
+                    // A whole number indexing a field is part of the field's
+                    // path, as Arr[1], an element of an XTCE array
+                    if let (Piece::Member(_, field, ..), Some(n)) =
+                        (&mut piece, element_index(&bracket))
+                    {
+                        field.path.push_str(&format!("[{}]", n));
+                        continue;
+                    }
                     piece = index(piece, bracket, loc)?;
                 }
                 Some(Item::Member(..)) => {
@@ -447,6 +455,13 @@ impl<'input> Pratt<'input> {
                     else {
                         unreachable!("internal error: no field")
                     };
+                    // A field of a field is one path, as Att.x, a member of
+                    // an XTCE aggregate
+                    if let Piece::Member(_, field, ..) = &mut piece {
+                        field.path.push('.');
+                        field.path.push_str(name);
+                        continue;
+                    }
                     piece = Piece::Member(
                         Box::new(piece),
                         crate::xtce::XtceRef::new(name, loc.lineno()),
@@ -512,6 +527,36 @@ impl<'input> Pratt<'input> {
                 Err(invalid("a field needs a value before it", loc))
             }
         }
+    }
+}
+
+/// Give the whole number in brackets, if they hold just one written in
+/// the script, as an XTCE array's element is indexed.
+///
+/// # Arguments
+///
+/// * `bracket` - What is in the brackets
+///
+/// # Returns
+///
+/// The number, or None.
+fn element_index(bracket: &Bracket) -> Option<i128> {
+    match bracket {
+        Bracket::List(lists) => match lists.as_slice() {
+            [items] => match items.as_slice() {
+                [Item::Operand(Piece::Number(n), _)] => match n.raw {
+                    crate::expr::Raw::Int(i)
+                        if n.kind == crate::expr::NumKind::Int && i >= 0 =>
+                    {
+                        Some(i)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        },
+        Bracket::Range(..) => None,
     }
 }
 
@@ -766,9 +811,68 @@ pub fn number<'input>(
 pub fn constant<'input>(
     items: Vec<Item<'input>>,
     loc: TokLoc<'input>,
+    budget: &std::cell::RefCell<crate::budget::Budget>,
 ) -> Result<f64, GrammarError<'input>> {
-    single(items, loc.clone())?
-        .constant()
-        .and_then(|n| n.as_f64())
+    constant_num(items, loc.clone(), budget)?
+        .as_f64()
         .map_err(|m| invalid_owned(m, loc))
+}
+
+/// Work out a constant number as the script is parsed, as constant()
+/// does, giving it as a number.
+///
+/// # Arguments
+///
+/// * `items`  - The items it is written as
+/// * `loc`    - Where they are
+/// * `budget` - The budget, which holds the variables given to the script
+///
+/// # Returns
+///
+/// The number.
+///
+/// # Errors
+///
+/// Returns an error if it isn't a constant number.
+pub fn constant_num<'input>(
+    items: Vec<Item<'input>>,
+    loc: TokLoc<'input>,
+    budget: &std::cell::RefCell<crate::budget::Budget>,
+) -> Result<Num, GrammarError<'input>> {
+    let budget = budget.borrow();
+    single(items, loc.clone())?
+        .constant_with(&|name| budget.constant(name))
+        .map_err(|m| invalid_owned(m, loc))
+}
+
+/// Work out a repetition count written as a constant, `{(n),(m)}`: a
+/// whole number less than 2^32.
+///
+/// # Arguments
+///
+/// * `items`  - The items it is written as
+/// * `loc`    - Where they are
+/// * `budget` - The budget, which holds the variables given to the script
+///
+/// # Returns
+///
+/// The count.
+///
+/// # Errors
+///
+/// Returns an error if it isn't such a number.
+pub fn repeat_count<'input>(
+    items: Vec<Item<'input>>,
+    loc: TokLoc<'input>,
+    budget: &std::cell::RefCell<crate::budget::Budget>,
+) -> Result<u32, GrammarError<'input>> {
+    match constant_num(items, loc.clone(), budget)?.raw {
+        crate::expr::Raw::Int(n) if (0..=u32::MAX as i128).contains(&n) => {
+            Ok(n as u32)
+        }
+        _ => Err(invalid(
+            "a repetition count is a whole number, less than 2^32",
+            loc,
+        )),
+    }
 }

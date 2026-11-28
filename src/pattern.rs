@@ -103,9 +103,9 @@ pub enum Pattern {
     /// holds. It is filled in when the command runs.
     Name(NameRef),
     /// An XTCE container, `${/SC/Tlm/HK}`: its bytes, as the XTCE gives
-    /// them, those it fixes matched exactly and the others any byte. It
-    /// is replaced by those bytes when the script is resolved.
-    Xtce(crate::xtce::XtceRef),
+    /// them, those it fixes matched exactly and the others any byte,
+    /// found when the script is resolved
+    Xtce(crate::xtce::XtceRef, Option<Vec<ByteAtom>>),
     /// Each part in turn
     Concat(Vec<Pattern>),
     /// One of the alternatives, the earliest preferred
@@ -218,7 +218,7 @@ impl Pattern {
     /// True if it uses a name.
     pub fn has_names(&self) -> bool {
         match self {
-            Pattern::Name(_) | Pattern::Xtce(_) => true,
+            Pattern::Name(_) | Pattern::Xtce(_, None) => true,
             Pattern::Concat(parts) | Pattern::Alt(parts) => {
                 parts.iter().any(Pattern::has_names)
             }
@@ -226,6 +226,21 @@ impl Pattern {
                 sub.has_names()
             }
             _ => false,
+        }
+    }
+
+    /// Give the XTCE container a pattern is, if it is just one, once
+    /// resolved, so that what it matches has the container's type.
+    ///
+    /// # Returns
+    ///
+    /// The container's handle, or None.
+    pub fn container(&self) -> Option<crate::xtce::XtceId> {
+        match self {
+            Pattern::Xtce(x, Some(_)) => Some(x.id),
+            Pattern::Group(sub) => sub.container(),
+            Pattern::Concat(parts) if parts.len() == 1 => parts[0].container(),
+            _ => None,
         }
     }
 
@@ -239,11 +254,7 @@ impl Pattern {
             Pattern::Name(name) => {
                 r.lookup(name);
             }
-            Pattern::Xtce(x) => {
-                if let Some(atoms) = r.xtce_pattern(x) {
-                    *self = Pattern::Literal(atoms);
-                }
-            }
+            Pattern::Xtce(x, atoms) => *atoms = r.xtce_pattern(x),
             Pattern::Concat(parts) | Pattern::Alt(parts) => {
                 for part in parts {
                     part.resolve(r);
@@ -271,7 +282,10 @@ impl Pattern {
             Pattern::Any => Some(Size::bytes(1)),
             Pattern::End | Pattern::Start => Some(Size::default()),
             Pattern::Name(name) if name.slot == usize::MAX => None,
-            Pattern::Xtce(_) => None,
+            Pattern::Xtce(_, Some(atoms)) => {
+                Some(Size::bytes(atoms.len() as u64))
+            }
+            Pattern::Xtce(_, None) => None,
             Pattern::Name(name) => r.slot(name.slot).max_len,
             Pattern::Concat(parts) => {
                 parts.iter().try_fold(Size::default(), |total, p| {
@@ -361,7 +375,7 @@ impl fmt::Display for Pattern {
             Pattern::End => write!(f, "$"),
             Pattern::Start => write!(f, "^"),
             Pattern::Name(name) => write!(f, "{}", name),
-            Pattern::Xtce(x) => write!(f, "{}", x),
+            Pattern::Xtce(x, _) => write!(f, "{}", x),
             Pattern::Concat(parts) if parts.is_empty() => write!(f, "hex []"),
             Pattern::Concat(parts) => write_joined(f, parts, " "),
             Pattern::Alt(parts) => write_joined(f, parts, " | "),

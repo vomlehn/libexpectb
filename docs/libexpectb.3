@@ -416,16 +416,20 @@ libexpectb doesn't read XTCE itself, so as not to depend on an XTCE
 codec: a program implements the
 .Vt Xtce
 trait with one, such as tcs-xtce's run-time codec.
-Its methods look a parameter, a container, or one of a container's
-entries up by its path, giving a handle, an
+Its methods look a SpaceSystem, a parameter, a container, or one of a
+container's entries up by its path, relative to a SpaceSystem's handle
+or the top, giving a handle, an
 .Vt XtceId ,
 and a parameter's
 .Vt XtceType ,
 a built-in number type or bytes of a longest length; and, given a
 handle, get and set a parameter's current value, an
 .Vt XtceValue ,
-pack a container from the current values, and unpack bytes as one,
-setting the current values of its parameters if they decode.
+pack a container from the current values, unpack bytes as one,
+setting the current values of its parameters if they decode, check that
+bytes are one, and decode one field of them, without setting any, and
+give the bytes a container's packets have, each with the bits the XTCE
+fixes, for a pattern.
 .Pa test/ping-xtce
 in expectb's source implements it with tcs-xtce.
 .Sh RETURN VALUES

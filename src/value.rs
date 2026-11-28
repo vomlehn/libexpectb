@@ -477,22 +477,55 @@ impl Piece {
     /// Returns an error if it isn't a constant number, or working it out
     /// fails.
     pub fn constant(&self) -> Result<Num, String> {
+        self.constant_with(&|_| None)
+    }
+
+    /// Work out the piece when the script is parsed, as constant() does,
+    /// with the values of the variables given to the script, which are
+    /// known then.
+    ///
+    /// # Arguments
+    ///
+    /// * `given` - Gives a variable's value as a number, or None if it
+    ///             isn't one given to the script, or isn't a number
+    ///
+    /// # Returns
+    ///
+    /// The number.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if it isn't a constant number, or working it out
+    /// fails.
+    pub fn constant_with(
+        &self,
+        given: &dyn Fn(&str) -> Option<Num>,
+    ) -> Result<Num, String> {
+        let constant = |p: &Piece| p.constant_with(given);
         match self {
             Piece::Number(n) => Ok(*n),
-            Piece::Unary(op, x, _) => x.constant()?.unary(*op),
+            Piece::Name(name) => given(&name.name).ok_or_else(|| {
+                format!(
+                    "{} isn't known when the script is parsed: only a \
+                     variable given to the script, with a number, is",
+                    name
+                )
+            }),
+            Piece::Unary(op, x, _) => constant(x)?.unary(*op),
             Piece::Binary(BinOp::And | BinOp::Or, ..) => {
                 Err("a constant number is wanted, not a bool".to_string())
             }
             Piece::Binary(op, a, b, _) => {
-                a.constant()?.binary(*op, b.constant()?)
+                constant(a)?.binary(*op, constant(b)?)
             }
-            Piece::As(x, Type::Num(t), _) => x.constant()?.cast(*t),
+            Piece::As(x, Type::Num(t), _) => constant(x)?.cast(*t),
             Piece::Group(v) => match v.pieces.as_slice() {
-                [p] => p.constant(),
+                [p] => constant(p),
                 _ => Err("a constant number is wanted, not bytes".to_string()),
             },
-            _ => Err("a number, or numbers and operators, is wanted here; \
-                      names and bytes aren't known until the script runs"
+            _ => Err("a number, or numbers, operators and variables given \
+                      to the script, is wanted here; bytes aren't known \
+                      until the script runs"
                 .to_string()),
         }
     }

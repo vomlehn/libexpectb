@@ -70,6 +70,10 @@ pub struct Budget {
     largest: Option<Largest>,
     /// Warnings about the patterns, one line each
     warnings: Vec<String>,
+    /// The variables given to the script whose values are numbers, which
+    /// constants worked out as it is parsed may use: each name, without
+    /// its `$`, and its value
+    constants: Vec<(String, crate::expr::Num)>,
 }
 
 impl Budget {
@@ -89,7 +93,53 @@ impl Budget {
             sizing: MatchSizing::default(),
             largest: None,
             warnings: Vec::new(),
+            constants: Vec::new(),
         }
+    }
+
+    /// Give the variables given to the script, for constants to use: a
+    /// number, or text that is a decimal number, as `--var n=5` gives.
+    ///
+    /// # Arguments
+    ///
+    /// * `variables` - Each name, without its `$`, and its value
+    pub fn set_constants(&mut self, variables: &[(&str, crate::value::Value)]) {
+        use crate::expr::Num;
+        use crate::value::Value;
+        self.constants = variables
+            .iter()
+            .filter_map(|(name, value)| {
+                let n = match value {
+                    Value::Num(n) => *n,
+                    Value::Number(x) => Num::f64(*x),
+                    Value::Bytes(b) => {
+                        let text = std::str::from_utf8(b).ok()?;
+                        match text.parse::<i128>() {
+                            Ok(i) => Num::int(i),
+                            Err(_) => Num::float(text.parse::<f64>().ok()?),
+                        }
+                    }
+                    _ => return None,
+                };
+                Some((name.to_string(), n))
+            })
+            .collect();
+    }
+
+    /// Give a variable's value, for a constant.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name, without its `$`
+    ///
+    /// # Returns
+    ///
+    /// The number, or None if no such variable with a number was given.
+    pub fn constant(&self, name: &str) -> Option<crate::expr::Num> {
+        self.constants
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| *v)
     }
 
     /// Account for a command's patterns, and say whether the script still

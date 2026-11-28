@@ -235,6 +235,7 @@ pub fn compile_with_xtce(
     }
     let lexer = Lexer::new(input);
     let budget = RefCell::new(Budget::new(options.max_match_memory));
+    budget.borrow_mut().set_constants(&checked);
 
     let parser = parser::ProgramParser::new();
     let cmds = match parser.parse(&budget, lexer) {

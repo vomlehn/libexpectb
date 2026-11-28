@@ -324,6 +324,9 @@ struct Binding {
 pub struct Resolver<'f> {
     /// The XTCE the script's `${...}` names are looked up in, if any
     xtce: Option<&'f dyn crate::xtce::Xtce>,
+    /// The SpaceSystems of the `space_system` blocks the resolver is in,
+    /// innermost last, which relative XTCE paths are taken from
+    spaces: Vec<crate::xtce::XtceId>,
     /// The longest value each slot was found to hold by the pass before,
     /// by slot: a slot is never given less, so that what reads a slot's
     /// size before a later assignment widens it sees the widest
@@ -391,6 +394,7 @@ impl<'f> Resolver<'f> {
     pub fn new(functions: &'f Functions, overrides: Overrides) -> Resolver<'f> {
         Resolver {
             xtce: None,
+            spaces: Vec::new(),
             floor: Vec::new(),
             frames: vec![Vec::new()],
             crcs: vec![Vec::new()],
@@ -535,7 +539,7 @@ impl<'f> Resolver<'f> {
         x: &mut crate::xtce::XtceRef,
     ) -> Option<crate::xtce::XtceType> {
         let xtce = self.xtce_for(x)?;
-        match xtce.parameter(&x.path) {
+        match xtce.parameter(self.spaces.last().copied(), &x.path) {
             Ok((id, ty)) => {
                 x.id = id;
                 x.ty = Some(ty);
@@ -563,7 +567,7 @@ impl<'f> Resolver<'f> {
         x: &mut crate::xtce::XtceRef,
     ) -> Option<Option<usize>> {
         let xtce = self.xtce_for(x)?;
-        match xtce.container(&x.path) {
+        match xtce.container(self.spaces.last().copied(), &x.path) {
             Ok((id, max)) => {
                 x.id = id;
                 Some(max)
@@ -573,6 +577,48 @@ impl<'f> Resolver<'f> {
                 None
             }
         }
+    }
+
+    /// Say whether the script has an XTCE to look its names up in.
+    ///
+    /// # Returns
+    ///
+    /// True if it has.
+    pub fn has_xtce(&self) -> bool {
+        self.xtce.is_some()
+    }
+
+    /// Enter a `space_system` block: resolve its SpaceSystem, which the
+    /// relative XTCE paths in the block are then taken from.
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - The SpaceSystem's name, whose handle is set
+    ///
+    /// # Returns
+    ///
+    /// True if it was found, so that leave_space_system() must be called
+    /// when the block ends.
+    pub fn enter_space_system(&mut self, x: &mut crate::xtce::XtceRef) -> bool {
+        let Some(xtce) = self.xtce_for(x) else {
+            return false;
+        };
+        match xtce.space_system(self.spaces.last().copied(), &x.path) {
+            Ok(id) => {
+                x.id = id;
+                self.spaces.push(id);
+                true
+            }
+            Err(message) => {
+                self.error(x.line, &format!("{}: {}", x, message));
+                false
+            }
+        }
+    }
+
+    /// Leave the innermost `space_system` block.
+    pub fn leave_space_system(&mut self) {
+        self.spaces.pop();
     }
 
     /// Resolve an XTCE container in a pattern into the bytes its packets

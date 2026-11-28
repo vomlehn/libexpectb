@@ -2461,13 +2461,29 @@ mod tests {
     }
 
     impl crate::xtce::Xtce for MockXtce {
+        fn space_system(
+            &self,
+            base: Option<crate::xtce::XtceId>,
+            path: &str,
+        ) -> Result<crate::xtce::XtceId, String> {
+            match (base, path) {
+                (_, "/M") | (None, "M") => Ok(crate::xtce::XtceId(10)),
+                _ => Err("no such SpaceSystem".to_string()),
+            }
+        }
+
         fn parameter(
             &self,
+            base: Option<crate::xtce::XtceId>,
             path: &str,
         ) -> Result<(crate::xtce::XtceId, crate::xtce::XtceType), String>
         {
             use crate::xtce::{XtceId, XtceType};
-            match path {
+            let path = match (base, path.starts_with('/')) {
+                (Some(XtceId(10)), false) => format!("/M/{}", path),
+                _ => path.to_string(),
+            };
+            match path.as_str() {
                 "/M/Seq" => Ok((
                     XtceId(0),
                     XtceType::Num(
@@ -2481,9 +2497,16 @@ mod tests {
 
         fn container(
             &self,
+            base: Option<crate::xtce::XtceId>,
             path: &str,
         ) -> Result<(crate::xtce::XtceId, Option<usize>), String> {
-            match path {
+            let path = match (base, path.starts_with('/')) {
+                (Some(crate::xtce::XtceId(10)), false) => {
+                    format!("/M/{}", path)
+                }
+                _ => path.to_string(),
+            };
+            match path.as_str() {
                 "/M/Msg" => Ok((crate::xtce::XtceId(2), Some(4))),
                 _ => Err("no such container".to_string()),
             }
@@ -2495,7 +2518,7 @@ mod tests {
             name: &str,
         ) -> Result<(crate::xtce::XtceId, crate::xtce::XtceType), String>
         {
-            self.parameter(&format!("/M/{}", name))
+            self.parameter(None, &format!("/M/{}", name))
         }
 
         fn get(
@@ -2720,6 +2743,27 @@ mod tests {
         );
         assert!(result.is_ok(), "{:?}", result);
         assert_eq!(output, b"pq");
+        // What a try's container matches, and an expect's, has its type
+        let (result, output) = run_xtce(
+            "match { try($m) ${/M/Msg} { send $m.Data; } } \
+             $e = expect ${/M/Msg}; send $e.Data;",
+            vec![b"\x00\x01cd", b"\x00\x02ef"],
+        );
+        assert!(result.is_ok(), "{:?}", result);
+        assert_eq!(output, b"cdef");
+        // In a space_system block, XTCE paths are relative to it
+        let (result, output) = run_xtce(
+            "space_system ${/M} { ${Seq} = 3; $m: Msg = { Data = \"ab\"; }; \
+             send $m; send ${Seq}; }",
+            vec![],
+        );
+        assert!(result.is_ok(), "{:?}", result);
+        assert_eq!(output, b"\x00\x03ab\x00\x03");
+        let message = compile_xtce("space_system ${/Nope} { }").err().unwrap();
+        assert!(message.contains("no such SpaceSystem"), "{}", message);
+        // A container in a pattern is written back as it was written
+        let once = compile_xtce("expect \"<\" ${/M/Msg};").unwrap().to_string();
+        assert!(once.contains("${/M/Msg}"), "{}", once);
         // A field of what isn't the container, as a timeout, is an error
         let (result, _) =
             run_xtce("$r: /M/Msg = expect within 1 .{4}; send $r.Seq;", vec![]);

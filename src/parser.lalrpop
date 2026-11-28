@@ -15,14 +15,15 @@ use crate::cmd::{Assign, Break, Call, CallArg, CallExpr, Cmd, Cmds, Cond,
     Config, CrcDecl, Exit, ExitStatus, ExpectContinue, Expect, If, Loop,
     MatchOptions, MatchOpt, Limit, Clause, Control, ControlArg, Memory as MemoryCmd,
     PrintCmd, PrintTo, Send, Setting, Sleep, Source, XtceSet, Pack, Unpack,
-    UnpackCmd};
+    UnpackCmd, SpaceSystem};
 use crate::xtce::XtceRef;
 use crate::functions::CrcParams;
 use crate::value::{NameRef, Piece, PrintExpr, Value};
 use crate::expr::{BinOp, Num, Type};
 use crate::pattern::{ByteAtom, Pattern};
 use crate::grammar_help::{constant, extra_cmd, invalid, invalid_owned, name_ref,
-    name_text, number, print_expr, print_items, single, value, Bracket,
+    name_text, number, print_expr, print_items, repeat_count, single, value,
+    Bracket,
     ConfigValue, CrcArg, Decl, ExtraClause, Item};
 use std::cell::RefCell;
 use std::time::Duration;
@@ -197,6 +198,13 @@ Command: Result<Box<dyn Cmd>, ParsingError> = {
     <SleepCmd>,
     <XtceSetCmd>,
     <UnpackStmt>,
+    <SpaceSystemCmd>,
+}
+
+// space_system ${path} { ... }: relative XTCE paths in the block are
+// taken from that SpaceSystem
+SpaceSystemCmd: Result<Box<dyn Cmd>, ParsingError> = {
+    SpaceSystemKw <x:XtceRef> <cmds:Block>=>Ok(Box::new(SpaceSystem::new(x, cmds?))),
 }
 
 // ${path} = value; sets an XTCE parameter's current value
@@ -353,10 +361,30 @@ Type: Type = {
     },
 }
 
-// The type an assignment gives a name: a built-in type, or an XTCE
-// container, by its absolute path
+// The type an assignment gives a name: a built-in type, an array of one,
+// or an XTCE container, by its path, absolute or relative; a word that
+// isn't a built-in type is a container's name
 DeclType: Decl = {
-    <Type>=>Decl::Type(<>),
+    <loc:@L> <first:Id> <rest:(Slash <Id>)*>=>{
+        let word = |t: &Tok<'input>| match t { Tok::Id(w)=>w.to_string(), _=>unreachable!() };
+        if rest.is_empty() {
+            if let Some(t) = Type::parse(&word(&first)) {
+                return Decl::Type(t);
+            }
+        }
+        let path = std::iter::once(&first).chain(rest.iter()).map(word)
+            .collect::<Vec<_>>().join("/");
+        Decl::Container(XtceRef::new(&path, loc.lineno()))
+    },
+    <loc:@L> LBracket <elem:Type> Semicolon <n:Float> RBracket=>? {
+        let n = match n { Tok::Float(n)=>n, _=>unreachable!() };
+        let n = n.replace('_', "").parse::<usize>().map_err(|_| invalid(
+            "an array's length is a whole number", loc.clone()))?;
+        match elem {
+            Type::Num(t)=>Ok(Decl::Type(Type::Array(t, n))),
+            _=>Err(invalid("an array's elements are numbers", loc)),
+        }
+    },
     <loc:@L> Slash <first:Id> <rest:(Slash <Id>)*>=>{
         let mut path = String::new();
         for part in std::iter::once(first).chain(rest) {
@@ -694,7 +722,7 @@ MaxOpt: Limit = {
     },
     Max Unbounded=>Limit::Unbounded,
     <loc:@L> Max LParen <items:Items> RParen=>? {
-        let n = constant(items, loc.clone())?;
+        let n = constant(items, loc.clone(), budget)?;
         match n.fract() == 0.0 && n >= 1.0 && n <= u64::MAX as f64 {
             true => Ok(Limit::Bytes(n as u64)),
             false => Err(invalid(
@@ -726,7 +754,7 @@ WithinOpt: Duration = {
         }
     },
     <loc:@L> Within LParen <items:Items> RParen=>? {
-        match Duration::try_from_secs_f64(constant(items, loc.clone())?).ok()
+        match Duration::try_from_secs_f64(constant(items, loc.clone(), budget)?).ok()
             .filter(|d| !d.is_zero()) {
             Some(duration)=>Ok(duration),
             None=>Err(invalid(
@@ -798,6 +826,24 @@ Quantifier: (u32, Option<u32>, bool) = {
             .map_err(|error| ParseError::User { error })?;
         Ok((min, max, false))
     },
+    // A count worked out from constants: {(n)}, {(n),} or {(n), (m)},
+    // perhaps followed by ? to make it lazy
+    <loc:@L> RepeatOpen <n:Items> RParen RBrace <lazy:Question?>=>? {
+        let n = repeat_count(n, loc, budget)?;
+        Ok((n, Some(n), lazy.is_some()))
+    },
+    <loc:@L> RepeatOpen <n:Items> RParen Comma RBrace <lazy:Question?>=>? {
+        Ok((repeat_count(n, loc, budget)?, None, lazy.is_some()))
+    },
+    <loc:@L> RepeatOpen <n:Items> RParen Comma LParen <m:Items> RParen RBrace
+            <lazy:Question?>=>? {
+        let n = repeat_count(n, loc.clone(), budget)?;
+        let m = repeat_count(m, loc.clone(), budget)?;
+        if n > m {
+            return Err(invalid("a repetition's least count is more than its most", loc));
+        }
+        Ok((n, Some(m), lazy.is_some()))
+    },
     <loc:@L> <repeat:RepeatLazy>=>? {
         let (min, max) = repeat.repeat_bounds(loc)
             .map_err(|error| ParseError::User { error })?;
@@ -823,7 +869,7 @@ Atom: Pattern = {
     <loc:@L> <name:Name>=>Pattern::Name(name_ref(name, loc)),
 
     // An XTCE container: the bytes its packets have
-    <x:XtceRef>=>Pattern::Xtce(x),
+    <x:XtceRef>=>Pattern::Xtce(x, None),
 
     <loc:@L> LParen <pattern:ExpectExpr> RParen=>? {
         if pattern.is_empty() {
@@ -1121,7 +1167,7 @@ ConfigValue: ConfigValue = {
 
 SleepCmd: Result<Box<dyn Cmd>, ParsingError> = {
     Sleep <loc:@L> <items:Items> Semicolon=>? {
-        let seconds = constant(items, loc.clone())?;
+        let seconds = constant(items, loc.clone(), budget)?;
         match Duration::try_from_secs_f64(seconds) {
             Ok(_)=>Ok(Ok(Box::new(Sleep::new(seconds)))),
             Err(_)=>Err(invalid(
@@ -1236,6 +1282,8 @@ extern {
         ShrEq=>Tok::ShrEq(_),
         XtceName=>Tok::XtceName(_),
         Pack=>Tok::Pack(_),
+        RepeatOpen=>Tok::RepeatOpen(_),
+        SpaceSystemKw=>Tok::SpaceSystemKw(_),
         Unpack=>Tok::Unpack(_),
         Invalid=>Tok::Invalid(_),
     }

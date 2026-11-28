@@ -142,6 +142,11 @@ pub enum Tok<'input> {
     XtceName(&'input str),
     /// `pack`
     Pack(&'input str),
+    /// `space_system`
+    SpaceSystemKw(&'input str),
+    /// `{(`, which starts a repetition count worked out from constants, as
+    /// `{($n), ($n * 2)}`
+    RepeatOpen(&'input str),
     /// `unpack`
     Unpack(&'input str),
     /// `+=`
@@ -427,6 +432,8 @@ impl<'input> fmt::Display for Tok<'input> {
             | Tok::As(token)
             | Tok::XtceName(token)
             | Tok::Pack(token)
+            | Tok::SpaceSystemKw(token)
+            | Tok::RepeatOpen(token)
             | Tok::Unpack(token)
             | Tok::PlusEq(token)
             | Tok::MinusEq(token)
@@ -1151,6 +1158,7 @@ impl<'input> Lexer<'input> {
             "break" => Tok::Break(self.token()),
             "as" => Tok::As(self.token()),
             "pack" => Tok::Pack(self.token()),
+            "space_system" => Tok::SpaceSystemKw(self.token()),
             "unpack" => Tok::Unpack(self.token()),
             "call" => Tok::Call(self.token()),
             "crc" => Tok::Crc(self.token()),
@@ -1384,6 +1392,11 @@ impl<'input> Iterator for Lexer<'input> {
                     self.start();
                     if let Some('0'..='9') = self.cur_char() {
                         return Some(ParserItem::from(self.repeat()));
+                    }
+                    // {( starts a count worked out from constants; no
+                    // block starts with (
+                    if self.take('(') {
+                        return self.made(Tok::RepeatOpen);
                     }
                     return Some(ParserItem::from(LexerItem {
                         res: Ok((Tok::LBrace(self.token()), self.tok_loc())),
