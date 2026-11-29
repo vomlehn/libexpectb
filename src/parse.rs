@@ -7,6 +7,7 @@ use crate::functions::Functions;
 use crate::lexer::Lexer;
 use crate::parser;
 use crate::parser_error::ParserError;
+pub use crate::resolve::Recursion;
 use crate::resolve::Resolver;
 use crate::value::Value;
 use std::cell::RefCell;
@@ -90,13 +91,18 @@ pub fn compile_with_limit(
 pub struct CompileOptions {
     /// The most bytes the matcher may use, or None for no limit
     pub max_match_memory: Option<u64>,
+    /// What to do when a procedure calls itself, directly or through
+    /// others: an error, by default
+    pub recursion: Recursion,
 }
 
 impl Default for CompileOptions {
-    /// Give the defaults: expectb's limit on the matcher's memory.
+    /// Give the defaults: expectb's limit on the matcher's memory, and
+    /// recursion an error.
     fn default() -> CompileOptions {
         CompileOptions {
             max_match_memory: Some(DEFAULT_MAX_MATCH_MEMORY),
+            recursion: Recursion::Error,
         }
     }
 }
@@ -238,7 +244,13 @@ pub fn compile_with_xtce(
         Ok(Ok(cmds)) => cmds,
     };
     let mut cmds = cmds;
-    let resolver = resolve_settled(&mut cmds, functions, xtce, &checked);
+    let resolver = resolve_settled(
+        &mut cmds,
+        functions,
+        xtce,
+        options.recursion,
+        &checked,
+    );
     cmds.set_match_limit(options.max_match_memory);
     if !resolver.errors().is_empty() {
         return Err(CompileError::Resolve(resolver.errors().join("\n")));
@@ -271,6 +283,7 @@ const MAX_PASSES: usize = 8;
 /// * `cmds`      - The script
 /// * `functions` - The functions it may call
 /// * `xtce`      - The XTCE its names come from, if any
+/// * `recursion` - What to do when a procedure calls itself
 /// * `variables` - The variables given to it
 ///
 /// # Returns
@@ -280,11 +293,13 @@ fn resolve_settled<'f>(
     cmds: &mut Cmds,
     functions: &'f Functions,
     xtce: Option<&'f dyn crate::xtce::Xtce>,
+    recursion: Recursion,
     variables: &[(&str, Value)],
 ) -> Resolver<'f> {
     let mut floor = Vec::new();
     for pass in 0.. {
         let mut resolver = Resolver::new(functions)
+            .with_recursion(recursion)
             .with_floor(floor.clone())
             .with_xtce(xtce);
         cmds.resolve_script(&mut resolver, variables);

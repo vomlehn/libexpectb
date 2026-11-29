@@ -39,9 +39,11 @@ pub mod parse;
 pub mod parser_error;
 pub mod parsing_error;
 pub mod pattern;
+pub mod procs;
 pub mod resolve;
 pub mod send;
 pub mod socket;
+pub mod stack;
 pub mod value;
 pub mod xtce;
 
@@ -174,6 +176,12 @@ pub struct Expectb {
     /// For each slot, true if its value lost its oldest bytes to the most
     /// an expect or match keeps
     truncated: Vec<bool>,
+    /// How many calls of procedures are running, one inside another
+    depth: usize,
+    /// The lowest address of the stack of the thread running the script,
+    /// once it runs, if it can be found, to stop calls before they
+    /// overflow it
+    stack_low: Option<usize>,
     /// The most an expect or match keeps of what came, unless it says
     /// otherwise, as expect(1)'s match_max, or None for no limit
     match_max: Option<usize>,
@@ -595,6 +603,8 @@ impl Expectb {
             last_deadline: None,
             carry_deadline: None,
             truncated: vec![false; slots],
+            depth: 0,
+            stack_low: None,
             match_max: Some(DEFAULT_MATCH_MAX),
             capture_keep: Keep::default(),
             capture_matched: false,
@@ -1412,6 +1422,84 @@ impl Expectb {
         self.on_exit = Some(cmds);
     }
 
+    /// Give the script, shared, for a call to find a procedure's body in
+    /// while the script runs.
+    ///
+    /// # Returns
+    ///
+    /// The script.
+    pub(crate) fn script(&self) -> std::sync::Arc<Cmds> {
+        std::sync::Arc::clone(&self.cmds)
+    }
+
+    /// Start a call of a procedure, inside any running.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The procedure
+    /// * `line` - The line of the call
+    ///
+    /// # Errors
+    ///
+    /// Returns TooDeep if calls would nest deeper than procs::MAX_DEPTH,
+    /// or leave less than stack::MARGIN of the thread's stack.
+    pub(crate) fn enter_call(
+        &mut self,
+        name: &str,
+        line: usize,
+    ) -> Result<(), ExpectbExecutorError> {
+        let short = self
+            .stack_low
+            .is_some_and(|low| stack::left(low) < stack::MARGIN);
+        if self.depth >= procs::MAX_DEPTH || short {
+            return Err(ExpectbExecutorError::TooDeep(name.to_string(), line));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    /// End a call of a procedure.
+    pub(crate) fn leave_call(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
+    /// Save the values of slots, as a call of a recursive procedure does
+    /// with the slots its body binds. This allocates, which is why such a
+    /// script doesn't run under MemAlloc::ParsingOnly.
+    ///
+    /// # Arguments
+    ///
+    /// * `slots` - The slots
+    ///
+    /// # Returns
+    ///
+    /// Their values and whether each is truncated.
+    pub(crate) fn save_slots(
+        &self,
+        slots: std::ops::Range<usize>,
+    ) -> Vec<(Value, bool)> {
+        slots
+            .map(|slot| (self.values[slot].clone(), self.truncated[slot]))
+            .collect()
+    }
+
+    /// Put back the values of slots that save_slots() saved.
+    ///
+    /// # Arguments
+    ///
+    /// * `slots` - The slots
+    /// * `saved` - What save_slots() gave
+    pub(crate) fn restore_slots(
+        &mut self,
+        slots: std::ops::Range<usize>,
+        saved: Vec<(Value, bool)>,
+    ) {
+        for (slot, (value, truncated)) in slots.zip(saved) {
+            self.values[slot] = value;
+            self.truncated[slot] = truncated;
+        }
+    }
+
     /// Give the longest line expect_tty and expect_tty_secret take.
     ///
     /// # Returns
@@ -2093,6 +2181,8 @@ impl Expectb {
             return Err(ExpectbExecutorError::NotCounting);
         }
         let cmds = self.cmds.clone();
+        // The thread running the script may not be the one that made it
+        self.stack_low = stack::low_bound();
         self.run_start = alloc::counts();
         self.on_exit = None;
         let result = cmds.execute(self);
@@ -2473,6 +2563,18 @@ pub enum ExpectbExecutorError {
     /// into the run's Ending; it never reaches a caller
     #[error("exit {0}")]
     Exit(cmd::ExitStatus),
+    /// A return, unwinding to the call of the procedure it is in; it
+    /// never reaches a caller
+    #[error("return outside a procedure")]
+    Return,
+    /// A call of a procedure nested deeper than procs::MAX_DEPTH
+    #[error(
+        "line {1}: the call of {0} nests calls deeper than {max}, or than \
+         the stack of the thread running the script allows, as a \
+         procedure that recurses without end does",
+        max = procs::MAX_DEPTH
+    )]
+    TooDeep(String, usize),
     #[error("Unable to open {0}: {1}")]
     OpenFailed(String, #[source] std::io::Error),
     /// A control action the I/O object or terminal doesn't have, or that
@@ -2882,8 +2984,8 @@ mod tests {
     fn test_scripts_run_on_threads() {
         // A compiled script is Send and Sync, so one compiled script runs
         // on several threads at once, each with its own I/O object
-        let cmds = crate::parse::compile("expect \"ok\"; send \"yes\";")
-            .unwrap();
+        let cmds =
+            crate::parse::compile("expect \"ok\"; send \"yes\";").unwrap();
         let threads: Vec<_> = (0..4)
             .map(|_| {
                 let cmds = cmds.clone();

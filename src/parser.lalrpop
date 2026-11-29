@@ -17,6 +17,7 @@ use crate::cmd::{Assign, Break, Call, CallArg, CallExpr, Cmd, Cmds, Cond,
     Memory as MemoryCmd, PrintCmd, PrintTo, Send, SendPace, Setting, Sleep,
     Source, XtceSet, Pack, Unpack, UnpackCmd, SpaceSystem};
 use crate::xtce::XtceRef;
+use crate::procs::{FnDecl, Return as ReturnCmd};
 use crate::functions::CrcParams;
 use crate::value::{NameRef, Piece, PrintExpr, Value};
 use crate::expr::{BinOp, Num, Type};
@@ -181,6 +182,8 @@ Commands: Result<Cmds, ParsingError> = {
 Command: Result<Box<dyn Cmd>, ParsingError> = {
     <AssignCmd>,
     <BreakCmd>,
+    <FnCmd>,
+    <ReturnStmt>,
     <CallCmd>,
     <ConfigCmd>,
     <CrcCmd>,
@@ -299,6 +302,48 @@ BreakCmd: Result<Box<dyn Cmd>, ParsingError> = {
             None => None,
         };
         Ok(Ok(Box::new(Break::with_value(value, loc.lineno()))))
+    }
+}
+
+// fn name($a, $b: T) -> T { ... }: a procedure, which call runs; the
+// resolver checks that it is at the top level of the script
+FnCmd: Result<Box<dyn Cmd>, ParsingError> = {
+    <loc:@L> Fn <name:Id> LParen <params:Params> RParen
+        <ret:(Arrow <Type>)?> <body:Block>=>? {
+        let name = match name { Tok::Id(n)=>n, _=>unreachable!() };
+        let body = match body {
+            Ok(body) => body,
+            Err(e) => return Ok(Err(e)),
+        };
+        match FnDecl::new(name, loc.lineno(), params, ret, body) {
+            Ok(decl) => Ok(Ok(Box::new(decl))),
+            Err(message) => Err(invalid(message, loc)),
+        }
+    },
+}
+
+// A procedure's parameters: names, each with a type if it has one
+Params: Vec<(NameRef, Option<Decl>)> = {
+    =>Vec::new(),
+    <first:Param> <rest:(Comma <Param>)*>=>{
+        let mut params = vec![first];
+        params.extend(rest);
+        params
+    },
+}
+
+Param: (NameRef, Option<Decl>) = {
+    <loc:@L> <name:Name> <ty:(Colon <DeclType>)?>=>(name_ref(name, loc), ty),
+}
+
+// return; or return value;, which ends the procedure it is in
+ReturnStmt: Result<Box<dyn Cmd>, ParsingError> = {
+    <loc:@L> Return <items:Items?> Semicolon=>? {
+        let value = match items {
+            Some(items) => Some(value(items, loc.clone())?),
+            None => None,
+        };
+        Ok(Ok(Box::new(ReturnCmd::new(value, loc.lineno()))))
     }
 }
 
@@ -1344,6 +1389,9 @@ extern {
         ExpectTtySecret=>Tok::ExpectTtySecret(_),
         Bar=>Tok::Bar(_),
         Break=>Tok::Break(_),
+        Fn=>Tok::Fn(_),
+        Return=>Tok::Return(_),
+        Arrow=>Tok::Arrow(_),
         Call=>Tok::Call(_),
         Colon=>Tok::Colon(_),
         Comma=>Tok::Comma(_),

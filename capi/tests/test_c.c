@@ -184,6 +184,28 @@ int main(void)
 		variables[0].value.kind = EB_VALUE_BYTES;
 	}
 
+	/* A procedure that calls itself is an error, unless the options
+	 * allow it */
+	{
+		eb_parse_options parse;
+
+		eb_parse_options_init(&parse);
+		check(eb_script_parse_with("fn f() { call f(); }", &parse,
+					   NULL, 0) == NULL &&
+		      strstr(eb_error(), "recursion") != NULL,
+		      "recursion is an error");
+		parse.recursion = EB_RECURSION_WARN;
+		script = eb_script_parse_with("fn f() { call f(); }", &parse,
+					      NULL, 0);
+		check(script && strstr(eb_script_warnings(script),
+				       "recursion") != NULL,
+		      "recursion warns");
+		eb_script_free(script);
+		parse.recursion = 7;
+		check(eb_script_parse_with("", &parse, NULL, 0) == NULL,
+		      "a recursion setting that isn't one");
+	}
+
 	/* A variable given to a script is read-only */
 	{
 		eb_variable host = { "host", { EB_VALUE_BYTES, "h", 1, 0 } };

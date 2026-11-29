@@ -52,6 +52,17 @@ class TestExpectb(unittest.TestCase):
         with self.assertRaisesRegex(expectb.Error, "isn't a name"):
             expectb.Script("", variables={"1x": None})
 
+    def test_recursion(self):
+        """A procedure that calls itself is an error, unless allowed."""
+        text = "fn f() { call f(); }"
+        with self.assertRaisesRegex(expectb.Error, "recursion"):
+            expectb.Script(text)
+        warned = expectb.Script(text, recursion="warn")
+        self.assertIn("recursion", warned.warnings[0])
+        self.assertEqual(expectb.Script(text, recursion="allow").warnings, [])
+        with self.assertRaises(ValueError):
+            expectb.Script(text, recursion="maybe")
+
     def test_variables_read_only(self):
         """A variable given to a script can be read, not changed."""
         given = {"host": "h"}

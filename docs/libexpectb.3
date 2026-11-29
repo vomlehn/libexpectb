@@ -44,7 +44,7 @@ Link with
 .Bd -literal
 import expectb
 script = expectb.Script(text, max_match_memory=65536, variables=None,
-                        functions=None, xtce=None)
+                        recursion="error", functions=None, xtce=None)
 xtce = expectb.Xtce(text)
 function = expectb.Function(body, args=None, min_args=None,
                             max_len=None)
@@ -217,6 +217,15 @@ sets an
 to the defaults; its fields are
 .Va max_match_memory ,
 as above;
+.Va recursion ,
+what a procedure the script declares with
+.Ic fn
+that calls itself is:
+.Dv EB_RECURSION_ERROR ,
+the default,
+.Dv EB_RECURSION_WARN
+or
+.Dv EB_RECURSION_ALLOW ;
 .Va functions
 and
 .Va function_count ,
@@ -416,6 +425,13 @@ is a dict from each variable's name to its value: bytes or a str, as
 bytes; an int or a float, as a number; or
 .Dv None ;
 they are read-only.
+.Fa recursion
+is
+.Qq error ,
+the default,
+.Qq warn
+or
+.Qq allow .
 .Fa functions
 is a dict from the name of each function the script may call to a
 callable, or to an
@@ -462,7 +478,10 @@ parses a script into its commands, and
 .Fn libexpectb::parse::compile_with_options
 parses one with a
 .Vt CompileOptions ,
-holding the memory limit, and variables, each a name and a
+holding the memory limit and a
+.Vt Recursion ,
+.Dv Error
+by default, and variables, each a name and a
 .Vt libexpectb::value::Value ,
 the type a script's own variables hold, patterns included, giving a
 .Vt Compiled

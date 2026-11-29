@@ -10,7 +10,7 @@
 use libexpectb::alloc::MemAlloc;
 use libexpectb::functions::{Arg, ArgKind, Context, Functions};
 use libexpectb::parse::{
-    compile_with_xtce, CompileOptions, DEFAULT_MAX_MATCH_MEMORY,
+    compile_with_xtce, CompileOptions, Recursion, DEFAULT_MAX_MATCH_MEMORY,
 };
 use libexpectb::value::Value;
 use libexpectb::xtce::Xtce as XtceTrait;
@@ -375,6 +375,9 @@ impl Script {
     /// * `variables`        - The variables it starts with, by name, with
     ///                        or without the `$`: bytes or str, a number,
     ///                        or None; they are read-only
+    /// * `recursion`        - What a procedure that calls itself is:
+    ///                        "error", the default, "warn", giving a
+    ///                        warning in warnings, or "allow"
     ///
     /// # Returns
     ///
@@ -382,7 +385,8 @@ impl Script {
     ///
     /// # Errors
     ///
-    /// Raises expectb.Error if it doesn't parse, or TypeError for a
+    /// Raises expectb.Error if it doesn't parse, ValueError for a
+    /// recursion that isn't one, or TypeError for a
     /// variable whose value can't be one.
     #[new]
     #[pyo3(signature = (
@@ -390,6 +394,7 @@ impl Script {
         max_match_memory = Some(DEFAULT_MAX_MATCH_MEMORY),
         *,
         variables = None,
+        recursion = "error",
         functions = None,
         xtce = None,
     ))]
@@ -398,6 +403,7 @@ impl Script {
         text: &str,
         max_match_memory: Option<u64>,
         variables: Option<&Bound<'_, PyDict>>,
+        recursion: &str,
         functions: Option<&Bound<'_, PyDict>>,
         xtce: Option<PyRef<'_, Xtce>>,
     ) -> PyResult<Script> {
@@ -410,7 +416,22 @@ impl Script {
         }
         let list: Vec<(&str, Value)> =
             names.iter().map(String::as_str).zip(values).collect();
-        let options = CompileOptions { max_match_memory };
+        let recursion = match recursion {
+            "error" => Recursion::Error,
+            "warn" => Recursion::Warn,
+            "allow" => Recursion::Allow,
+            other => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "recursion must be \"error\", \"warn\" or \"allow\", \
+                     not \"{}\"",
+                    other
+                )))
+            }
+        };
+        let options = CompileOptions {
+            max_match_memory,
+            recursion,
+        };
         let mut host = Vec::new();
         for (name, f) in functions.into_iter().flat_map(|d| d.iter()) {
             let name: String = name.extract()?;

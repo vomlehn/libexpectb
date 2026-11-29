@@ -1309,6 +1309,14 @@ mod tests {
         want.extend(b"ok");
         want.extend([0, 7, 5, 3]);
         assert_eq!(sent, want);
+        // A parameter of a procedure may have one too, which its argument
+        // is given
+        let sent = run_typed(
+            "fn f($c: /SC/CountType) -> u16be { return $c + 1; } \
+             $r = call f(41); send $r;",
+        )
+        .unwrap();
+        assert_eq!(sent, vec![0, 42]);
         // A constant that isn't a value of the type is a parse error
         for (script, message) in [
             ("$c: /SC/CountType = 101;", "isn't one of /SC/CountType"),
@@ -1337,6 +1345,10 @@ mod tests {
             ),
             ("$n: /SC/NameType = \"abcd\" \"e\";", "isn't a value of"),
             ("$x = 200; $y = $x as /SC/CountType;", "isn't one of it"),
+            (
+                "fn f($c: /SC/CountType) { send $c; } call f(101);",
+                "isn't a value of",
+            ),
         ] {
             let e = run_typed(script).expect_err(script);
             assert!(e.contains(message), "{}: {}", script, e);

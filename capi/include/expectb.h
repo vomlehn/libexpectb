@@ -135,6 +135,18 @@ typedef struct eb_xtce eb_xtce;
  *  and eb_result_error() says why the function failed. */
 typedef struct eb_result eb_result;
 
+/** What a procedure that calls itself, directly or through others, is,
+ *  when a script is parsed. */
+typedef enum eb_recursion {
+	/** An error, so the script doesn't parse: the default */
+	EB_RECURSION_ERROR = 0,
+	/** Allowed, with a warning, which eb_script_warnings() gives */
+	EB_RECURSION_WARN = 1,
+	/** Allowed; the script then can't run under
+	 *  EB_MEM_ALLOC_PARSING_ONLY */
+	EB_RECURSION_ALLOW = 2,
+} eb_recursion;
+
 /** What a function's argument is. */
 typedef enum eb_arg_kind {
 	/** A value: strings and names, joined, or a number */
@@ -196,6 +208,9 @@ typedef struct eb_parse_options {
 	 *  come from, from eb_xtce_parse(), or NULL for none, so that the
 	 *  script has no XTCE definitions to use */
 	const eb_xtce *xtce;
+	/** What a procedure that calls itself, directly or through others,
+	 *  is: an eb_recursion */
+	int recursion;
 } eb_parse_options;
 
 /**

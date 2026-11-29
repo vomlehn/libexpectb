@@ -31,6 +31,12 @@ impl<'input> From<LexerItem<'input>> for ParserItem<'input> {
 pub enum Tok<'input> {
     Bar(&'input str),
     Break(&'input str),
+    /// fn, which declares a procedure
+    Fn(&'input str),
+    /// return, which ends a procedure
+    Return(&'input str),
+    /// ->, before the type a procedure returns
+    Arrow(&'input str),
     ExpectTty(&'input str),
     ExpectTtySecret(&'input str),
     Call(&'input str),
@@ -351,6 +357,9 @@ impl<'input> fmt::Display for Tok<'input> {
         match self {
             Tok::Bar(token)
             | Tok::Break(token)
+            | Tok::Fn(token)
+            | Tok::Return(token)
+            | Tok::Arrow(token)
             | Tok::Colon(token)
             | Tok::Comment(token)
             | Tok::ExpectTty(token)
@@ -1199,6 +1208,8 @@ impl<'input> Lexer<'input> {
             "expect_tty" => Tok::ExpectTty(self.token()),
             "expect_tty_secret" => Tok::ExpectTtySecret(self.token()),
             "break" => Tok::Break(self.token()),
+            "fn" => Tok::Fn(self.token()),
+            "return" => Tok::Return(self.token()),
             "as" => Tok::As(self.token()),
             "pack" => Tok::Pack(self.token()),
             "space_system" => Tok::SpaceSystemKw(self.token()),
@@ -1497,8 +1508,13 @@ impl<'input> Lexer<'input> {
                         None,
                     )
                 }
+                // -, -=, and ->, before the type a procedure returns
                 Some('-') => {
-                    return self.operator(Tok::Dash, Some(Tok::MinusEq), None)
+                    return self.operator(
+                        Tok::Dash,
+                        Some(Tok::MinusEq),
+                        Some(('>', Tok::Arrow)),
+                    )
                 }
                 // <, <=, << and <<=, and the same for >
                 Some(c @ ('<' | '>')) => {

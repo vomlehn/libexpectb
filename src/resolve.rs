@@ -307,6 +307,60 @@ pub enum FunctionRef {
     Table(String),
     /// A CRC the script declares
     Crc(CrcParams),
+    /// A procedure the script declares with fn, by its index
+    Proc(usize),
+}
+
+/// What to do when a procedure calls itself, directly or through others.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Recursion {
+    /// Make it an error, so the script doesn't compile: the default, the
+    /// more restrictive choice, as the memory a recursive script needs
+    /// can't be known before it runs
+    #[default]
+    Error,
+    /// Allow it, with a warning
+    Warn,
+    /// Allow it, saving the procedure's names at each call
+    Allow,
+}
+
+/// What the resolver knows of a procedure the script declares.
+#[derive(Clone, Debug)]
+pub struct ProcInfo {
+    /// Its name
+    pub name: String,
+    /// The line of its declaration
+    pub line: usize,
+    /// The slot each argument is given in, by parameter
+    pub arg_slots: Vec<usize>,
+    /// Each parameter's built-in type, if it has one, which its argument
+    /// is given
+    pub arg_types: Vec<Option<crate::expr::Type>>,
+    /// The slot a return puts its value in
+    pub result_slot: usize,
+    /// The type it returns, after `->`, if any
+    pub ret: Option<crate::expr::Type>,
+    /// Whether its returns give a value: None until one is resolved
+    pub returns_value: Option<bool>,
+    /// The slots its body binds, which a call saves when it recurses
+    pub body_slots: std::ops::Range<usize>,
+    /// Whether it calls itself, directly or through others
+    pub recursive: bool,
+}
+
+/// What resolving a procedure's body sets aside, to put back afterwards.
+pub struct ProcScope {
+    /// The blocks around the declaration, but for the variables given
+    frames: Vec<Vec<Binding>>,
+    /// The CRCs declared in them
+    crcs: Vec<Vec<(String, CrcParams)>>,
+    /// The loops around it
+    loops: Vec<Option<usize>>,
+    /// The clauses around it
+    clauses: usize,
+    /// The procedure the declaration is in, which is none
+    proc: Option<usize>,
 }
 
 /// How a name comes to be bound, which decides whether it may hide one
@@ -396,6 +450,18 @@ pub struct Resolver<'f> {
     /// The line of the first expect or match that would keep everything
     /// that came, with max unbounded and no longest match
     keeps_all: Option<usize>,
+    /// The procedures the script declares, by index
+    procs: Vec<ProcInfo>,
+    /// The procedure whose body is being resolved, if any
+    current_proc: Option<usize>,
+    /// Each call of a procedure: the procedure it is in, if any, the one
+    /// it calls, and its line
+    proc_calls: Vec<(Option<usize>, usize, usize)>,
+    /// Each call of a procedure whose result is used: the one it calls,
+    /// and its line
+    proc_values: Vec<(usize, usize)>,
+    /// What to do when a procedure calls itself
+    recursion: Recursion,
 }
 
 impl<'f> Resolver<'f> {
@@ -432,6 +498,11 @@ impl<'f> Resolver<'f> {
             possible: Some((Size::default(), Size::default())),
             extras_keep: None,
             keeps_all: None,
+            procs: Vec::new(),
+            current_proc: None,
+            proc_calls: Vec::new(),
+            proc_values: Vec::new(),
+            recursion: Recursion::default(),
         }
     }
 
@@ -1506,6 +1577,357 @@ impl<'f> Resolver<'f> {
         self.loops.last().copied()
     }
 
+    /// Say what to do when a procedure calls itself.
+    ///
+    /// # Arguments
+    ///
+    /// * `recursion` - What to do
+    ///
+    /// # Returns
+    ///
+    /// The resolver.
+    pub fn with_recursion(mut self, recursion: Recursion) -> Resolver<'f> {
+        self.recursion = recursion;
+        self
+    }
+
+    /// Declare a procedure, before any call is resolved, so that it can be
+    /// called before its declaration: give it a slot for each argument
+    /// and one for its result.
+    ///
+    /// # Arguments
+    ///
+    /// * `name`      - Its name
+    /// * `line`      - The line of its declaration
+    /// * `arg_types` - Each parameter's built-in type, if it has one
+    /// * `ret`       - The type it returns, after `->`, if any
+    ///
+    /// # Returns
+    ///
+    /// Its index.
+    pub fn declare_proc(
+        &mut self,
+        name: &str,
+        line: usize,
+        arg_types: Vec<Option<crate::expr::Type>>,
+        ret: Option<crate::expr::Type>,
+    ) -> usize {
+        let clash = if self.functions.get(name).is_some() {
+            Some("a built-in function, or one the program gives,".to_string())
+        } else {
+            self.procs
+                .iter()
+                .find(|p| p.name == name)
+                .map(|p| format!("the procedure declared on line {}", p.line))
+        };
+        if let Some(clash) = clash {
+            self.error(
+                line,
+                &format!("fn {}: {} has that name already", name, clash),
+            );
+        }
+        let arg_slots = (0..arg_types.len())
+            .map(|_| self.new_slot(NameType::Value, Some(Size::default())))
+            .collect();
+        let result_slot = self.new_slot(NameType::Value, Some(Size::default()));
+        self.procs.push(ProcInfo {
+            name: name.to_string(),
+            line,
+            arg_slots,
+            arg_types,
+            result_slot,
+            ret,
+            returns_value: ret.map(|_| true),
+            body_slots: 0..0,
+            recursive: false,
+        });
+        self.procs.len() - 1
+    }
+
+    /// Give what the resolver knows of a procedure.
+    ///
+    /// # Arguments
+    ///
+    /// * `index` - Its index
+    ///
+    /// # Returns
+    ///
+    /// What it knows.
+    pub fn proc_info(&self, index: usize) -> &ProcInfo {
+        &self.procs[index]
+    }
+
+    /// Say whether commands are at the script's top level, where fn may
+    /// declare a procedure: in the script's own block, not in a block
+    /// inside it or a procedure's body.
+    ///
+    /// # Returns
+    ///
+    /// True if they are.
+    pub fn at_top_level(&self) -> bool {
+        self.current_proc.is_none() && self.frames.len() == 2
+    }
+
+    /// Say which procedure's body is being resolved.
+    ///
+    /// # Returns
+    ///
+    /// Its index, or None outside one.
+    pub fn in_proc(&self) -> Option<usize> {
+        self.current_proc
+    }
+
+    /// Start resolving a procedure's body: it sees only the variables
+    /// given to the script, and the arguments, bound to hidden names in a
+    /// block of their own, as no loop or clause is around it.
+    ///
+    /// # Arguments
+    ///
+    /// * `index` - The procedure
+    /// * `args`  - The hidden names its arguments are bound to, each set
+    ///             to its slot
+    ///
+    /// # Returns
+    ///
+    /// What is set aside, for leave_proc() to put back.
+    pub fn enter_proc(
+        &mut self,
+        index: usize,
+        args: &mut [NameRef],
+    ) -> ProcScope {
+        let given = self.frames.first().map(|f| {
+            f.iter()
+                .map(|b| Binding {
+                    name: b.name.clone(),
+                    slot: b.slot,
+                    line: b.line,
+                })
+                .collect::<Vec<_>>()
+        });
+        let frames = std::mem::replace(
+            &mut self.frames,
+            vec![given.unwrap_or_default(), Vec::new()],
+        );
+        let crcs = std::mem::replace(&mut self.crcs, vec![Vec::new(); 2]);
+        let scope = ProcScope {
+            frames,
+            crcs,
+            loops: std::mem::take(&mut self.loops),
+            clauses: std::mem::replace(&mut self.clauses, 0),
+            proc: self.current_proc.replace(index),
+        };
+        let slots = self.procs[index].arg_slots.clone();
+        for (name, slot) in args.iter_mut().zip(slots) {
+            self.bind(name, slot, BindHow::Given);
+        }
+        self.procs[index].body_slots.start = self.slots.len();
+        scope
+    }
+
+    /// Finish resolving a procedure's body, putting back what enter_proc()
+    /// set aside.
+    ///
+    /// # Arguments
+    ///
+    /// * `scope` - What it set aside
+    pub fn leave_proc(&mut self, scope: ProcScope) {
+        if let Some(index) = self.current_proc {
+            self.procs[index].body_slots.end = self.slots.len();
+        }
+        self.frames = scope.frames;
+        self.crcs = scope.crcs;
+        self.loops = scope.loops;
+        self.clauses = scope.clauses;
+        self.current_proc = scope.proc;
+    }
+
+    /// Find a procedure by name.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - Its name
+    ///
+    /// # Returns
+    ///
+    /// Its index, if the script declares one of that name.
+    pub fn proc_named(&self, name: &str) -> Option<usize> {
+        self.procs.iter().position(|p| p.name == name)
+    }
+
+    /// Record a call of a procedure, for the check that none recurses and
+    /// the check that a result used is given.
+    ///
+    /// # Arguments
+    ///
+    /// * `callee`   - The procedure called
+    /// * `line`     - The line of the call
+    /// * `as_value` - True if its result is used
+    pub fn note_proc_call(
+        &mut self,
+        callee: usize,
+        line: usize,
+        as_value: bool,
+    ) {
+        self.proc_calls.push((self.current_proc, callee, line));
+        if as_value {
+            self.proc_values.push((callee, line));
+        }
+    }
+
+    /// Record a return in the procedure being resolved, checking that its
+    /// returns all give a value, or none do.
+    ///
+    /// # Arguments
+    ///
+    /// * `gives` - True if it gives a value
+    /// * `line`  - The line of the return
+    ///
+    /// # Returns
+    ///
+    /// The procedure, or None, with an error recorded, outside one.
+    pub fn note_return(&mut self, gives: bool, line: usize) -> Option<usize> {
+        let Some(index) = self.current_proc else {
+            self.error(line, "return is only allowed in a procedure");
+            return None;
+        };
+        let p = &self.procs[index];
+        let message = match (p.ret, p.returns_value, gives) {
+            (Some(t), _, false) => Some(format!(
+                "{} returns a {}, so its return must give one",
+                p.name, t
+            )),
+            (None, Some(true), false) => Some(format!(
+                "{} returns a value elsewhere, so this return must give one",
+                p.name
+            )),
+            (None, Some(false), true) => Some(format!(
+                "{} returns nothing elsewhere, so this return can't give a \
+                 value",
+                p.name
+            )),
+            _ => None,
+        };
+        if let Some(message) = message {
+            self.error(line, &message);
+        }
+        self.procs[index].returns_value.get_or_insert(gives);
+        Some(index)
+    }
+
+    /// Check, once the whole script is resolved, that each result used is
+    /// given, and that no procedure calls itself, directly or through
+    /// others, unless the recursion setting allows it; mark those that do.
+    pub fn check_procs(&mut self) {
+        for (callee, line) in self.proc_values.clone() {
+            if self.procs[callee].returns_value != Some(true) {
+                let message = format!(
+                    "{} returns nothing, so its result can't be used",
+                    self.procs[callee].name
+                );
+                self.error(line, &message);
+            }
+        }
+        for cycle in self.cycles() {
+            for &(_, callee, _) in &cycle {
+                self.procs[callee].recursive = true;
+            }
+            let line = cycle[0].2;
+            let name = |r: &Resolver, i: usize| r.procs[i].name.clone();
+            let mut message = format!("recursion: {}", name(self, cycle[0].0));
+            for (i, &(caller, callee, at)) in cycle.iter().enumerate() {
+                let what = match (caller == callee, i) {
+                    (true, _) => "calls itself".to_string(),
+                    (false, 0) => format!("calls {}", name(self, callee)),
+                    (false, _) => {
+                        format!(", which calls {}", name(self, callee))
+                    }
+                };
+                let sep = if i == 0 || caller == callee { " " } else { "" };
+                message += &format!("{}{} at line {}", sep, what, at);
+            }
+            match self.recursion {
+                Recursion::Error => {
+                    message += "; allow it with --recursion=allow";
+                    self.error(line, &message);
+                }
+                Recursion::Warn => self.warn(line, &message),
+                Recursion::Allow => {}
+            }
+        }
+    }
+
+    /// Find the cycles among the procedures' calls: one for each set of
+    /// procedures that call one another, the shortest from its first
+    /// procedure back to it, as the calls that make it.
+    ///
+    /// # Returns
+    ///
+    /// Each cycle, as its calls: the caller, the procedure called and the
+    /// line, in order.
+    fn cycles(&self) -> Vec<Vec<(usize, usize, usize)>> {
+        let n = self.procs.len();
+        // The first call from each procedure to each other, by line
+        let mut edges: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+        for &(caller, callee, line) in &self.proc_calls {
+            if let Some(caller) = caller {
+                if !edges[caller].iter().any(|&(c, _)| c == callee) {
+                    edges[caller].push((callee, line));
+                }
+            }
+        }
+        let mut done = vec![false; n];
+        let mut cycles = Vec::new();
+        for start in 0..n {
+            if done[start] {
+                continue;
+            }
+            // The shortest way back to start, breadth first
+            let mut came: Vec<Option<(usize, usize)>> = vec![None; n];
+            let mut queue = std::collections::VecDeque::from([start]);
+            let mut back = None;
+            while let Some(at) = queue.pop_front() {
+                for &(next, line) in &edges[at] {
+                    if next == start {
+                        back = Some((at, line));
+                        break;
+                    }
+                    if came[next].is_none() {
+                        came[next] = Some((at, line));
+                        queue.push_back(next);
+                    }
+                }
+                if back.is_some() {
+                    break;
+                }
+            }
+            let Some((last, line)) = back else {
+                continue;
+            };
+            let mut calls = vec![(last, start, line)];
+            let mut at = last;
+            while at != start {
+                let (from, line) = came[at].expect("internal error: no path");
+                calls.push((from, at, line));
+                at = from;
+            }
+            calls.reverse();
+            for &(caller, _, _) in &calls {
+                done[caller] = true;
+            }
+            cycles.push(calls);
+        }
+        cycles
+    }
+
+    /// Give what the resolver knows of every procedure.
+    ///
+    /// # Returns
+    ///
+    /// The procedures, by index.
+    pub fn procs(&self) -> &[ProcInfo] {
+        &self.procs
+    }
+
     /// Declare a CRC in the current block.
     ///
     /// # Arguments
@@ -1514,6 +1936,15 @@ impl<'f> Resolver<'f> {
     /// * `line`   - The line of the declaration
     /// * `params` - Its parameters
     pub fn declare_crc(&mut self, name: &str, line: usize, params: CrcParams) {
+        if self.proc_named(name).is_some() {
+            self.error(
+                line,
+                &format!(
+                    "a CRC can't be called \"{}\", which is a procedure's name",
+                    name
+                ),
+            );
+        }
         if self.functions.get(name).is_some() || Functions::is_keyword(name) {
             self.error(
                 line,
@@ -1551,6 +1982,29 @@ impl<'f> Resolver<'f> {
         line: usize,
         kinds: &[ArgKind],
     ) -> Option<(FunctionRef, Option<Size>)> {
+        // A procedure takes a value for each of its parameters
+        if let Some(index) = self.proc_named(name) {
+            let p = &self.procs[index];
+            let message = if kinds.len() != p.arg_slots.len() {
+                Some(format!(
+                    "{} takes {} argument{}, not {}",
+                    name,
+                    p.arg_slots.len(),
+                    if p.arg_slots.len() == 1 { "" } else { "s" },
+                    kinds.len()
+                ))
+            } else if kinds.contains(&ArgKind::Word) {
+                Some(format!("{} takes values, not words", name))
+            } else {
+                None
+            };
+            if let Some(message) = message {
+                self.error(line, &message);
+                return None;
+            }
+            let result = self.slots[p.result_slot].max_len;
+            return Some((FunctionRef::Proc(index), result));
+        }
         let declared = self
             .crcs
             .iter()

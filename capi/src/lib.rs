@@ -14,7 +14,7 @@
 use libexpectb::alloc::MemAlloc;
 use libexpectb::functions::{Arg, ArgKind, Context, Functions};
 use libexpectb::parse::{
-    compile_with_xtce, CompileOptions, DEFAULT_MAX_MATCH_MEMORY,
+    compile_with_xtce, CompileOptions, Recursion, DEFAULT_MAX_MATCH_MEMORY,
 };
 use libexpectb::value::Value;
 use libexpectb::xtce::Xtce;
@@ -572,7 +572,16 @@ pub struct eb_parse_options {
     /// The XTCE document the script's ${...} names come from, from
     /// eb_xtce_parse(), or NULL for none
     pub xtce: *const eb_xtce,
+    /// What a procedure that calls itself is: an EB_RECURSION_ value
+    pub recursion: c_int,
 }
+
+/// A procedure that recurses is an error, the default
+pub const EB_RECURSION_ERROR: c_int = 0;
+/// A procedure that recurses gives a warning
+pub const EB_RECURSION_WARN: c_int = 1;
+/// A procedure that recurses is allowed
+pub const EB_RECURSION_ALLOW: c_int = 2;
 
 /// Set parse options to their defaults: expectb's limit on the matcher's
 /// memory, and no functions or XTCE.
@@ -585,6 +594,7 @@ pub unsafe extern "C" fn eb_parse_options_init(options: *mut eb_parse_options) {
     if let Some(options) = options.as_mut() {
         *options = eb_parse_options {
             max_match_memory: 0,
+            recursion: EB_RECURSION_ERROR,
             functions: std::ptr::null(),
             function_count: 0,
             xtce: std::ptr::null(),
@@ -600,15 +610,25 @@ pub unsafe extern "C" fn eb_parse_options_init(options: *mut eb_parse_options) {
 ///
 /// # Returns
 ///
-/// The options.
-fn compile_options(options: &eb_parse_options) -> CompileOptions {
-    CompileOptions {
+/// The options, or None, with the error set, if recursion isn't one.
+fn compile_options(options: &eb_parse_options) -> Option<CompileOptions> {
+    let recursion = match options.recursion {
+        EB_RECURSION_ERROR => Recursion::Error,
+        EB_RECURSION_WARN => Recursion::Warn,
+        EB_RECURSION_ALLOW => Recursion::Allow,
+        n => {
+            set_error(&format!("{} isn't a recursion setting", n));
+            return None;
+        }
+    };
+    Some(CompileOptions {
         max_match_memory: match options.max_match_memory {
             0 => Some(DEFAULT_MAX_MATCH_MEMORY),
             n if n < 0 => None,
             n => Some(n as u64),
         },
-    }
+        recursion,
+    })
 }
 
 /// Parse a script.
@@ -623,6 +643,7 @@ pub unsafe extern "C" fn eb_script_parse(
 ) -> *mut eb_script {
     let options = eb_parse_options {
         max_match_memory,
+        recursion: EB_RECURSION_ERROR,
         functions: std::ptr::null(),
         function_count: 0,
         xtce: std::ptr::null(),
@@ -651,12 +672,16 @@ pub unsafe extern "C" fn eb_script_parse_with(
         };
         let defaults = eb_parse_options {
             max_match_memory: 0,
+            recursion: EB_RECURSION_ERROR,
             functions: std::ptr::null(),
             function_count: 0,
             xtce: std::ptr::null(),
         };
         let given = options.as_ref().unwrap_or(&defaults);
-        let options = compile_options(given);
+        let options = match compile_options(given) {
+            Some(options) => options,
+            None => return std::ptr::null_mut(),
+        };
         let host = match host_functions(given) {
             Ok(host) => host,
             Err(message) => {

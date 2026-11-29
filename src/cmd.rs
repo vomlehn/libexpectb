@@ -53,6 +53,9 @@ pub struct Cmds {
     /// What the run needs besides the names' buffers, set with
     /// slot_sizes
     run_room: RunRoom,
+    /// Where each procedure the script declares is among its commands,
+    /// by the procedure's index, set on the script's outermost block
+    procs: Vec<usize>,
 }
 
 impl Cmds {
@@ -73,7 +76,35 @@ impl Cmds {
             scratch_size: Size::default(),
             match_limit: None,
             run_room: RunRoom::default(),
+            procs: Vec::new(),
         }
+    }
+
+    /// Give a procedure the script declares.
+    ///
+    /// # Arguments
+    ///
+    /// * `index` - Its index
+    ///
+    /// # Returns
+    ///
+    /// Its declaration, or None if there is none of that index.
+    pub(crate) fn procedure(
+        &self,
+        index: usize,
+    ) -> Option<&crate::procs::FnDecl> {
+        let at = *self.procs.get(index)?;
+        self.cmds.get(at)?.procedure()
+    }
+
+    /// Add the commands of another block to the end, with their lines.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The block
+    pub fn append(&mut self, other: Cmds) {
+        self.cmds.extend(other.cmds);
+        self.places.extend(other.places);
     }
 
     /// Add a command to the end.
@@ -374,7 +405,26 @@ impl Cmds {
             self.initial.push((name.slot, value));
         }
         r.push();
+        // Every procedure is declared first, so that it can be called
+        // before its declaration
+        self.procs.clear();
+        for (at, cmd) in self.cmds.iter_mut().enumerate() {
+            let cmd = Arc::get_mut(cmd)
+                .expect("internal error: a command is shared while parsing");
+            if let Some(decl) = cmd.procedure_mut() {
+                decl.declare(r);
+                self.procs.push(at);
+            }
+        }
         self.resolve(r);
+        r.check_procs();
+        for &at in &self.procs {
+            let cmd = Arc::get_mut(&mut self.cmds[at])
+                .expect("internal error: a command is shared while parsing");
+            if let Some(decl) = cmd.procedure_mut() {
+                decl.settle(r);
+            }
+        }
         r.pop();
         self.slots = r.slot_count();
         self.controls = r.controls().to_vec();
@@ -468,6 +518,11 @@ fn keyword(cmd: &dyn Cmd) -> String {
         Some(word) if word.starts_with('$') => {
             format!("assignment to {}", word)
         }
+        // fn name(...) is a procedure, named
+        Some("fn") => match words.next().and_then(|w| w.split('(').next()) {
+            Some(name) => format!("procedure {}", name),
+            None => "procedure".to_string(),
+        },
         Some(word) => word.trim_end_matches(';').to_string(),
         None => "command".to_string(),
     }
@@ -492,6 +547,7 @@ impl Clone for Cmds {
             scratch_size: self.scratch_size,
             match_limit: self.match_limit,
             run_room: self.run_room.clone(),
+            procs: self.procs.clone(),
         }
     }
 }
@@ -604,6 +660,24 @@ pub trait Cmd: std::fmt::Display + std::marker::Send + Sync {
     /// The setting, Some(None) for none; None, the default, for a command
     /// that doesn't set it.
     fn match_max_setting(&self) -> Option<Option<usize>> {
+        None
+    }
+
+    /// Give the procedure the command declares, if it is a fn.
+    ///
+    /// # Returns
+    ///
+    /// The declaration; None, the default, for any other command.
+    fn procedure(&self) -> Option<&crate::procs::FnDecl> {
+        None
+    }
+
+    /// Give the procedure the command declares, if it is a fn, to resolve.
+    ///
+    /// # Returns
+    ///
+    /// The declaration; None, the default, for any other command.
+    fn procedure_mut(&mut self) -> Option<&mut crate::procs::FnDecl> {
         None
     }
 }
@@ -730,6 +804,13 @@ impl Cmd for Break {
             r.widen_slot_type(slot, vty, first);
         }
         match (r.innermost_loop(), &self.value) {
+            // Outside a loop, break ends the script, but not from inside a
+            // procedure, which return leaves
+            (None, None) if r.in_proc().is_some() => r.error(
+                self.line,
+                "break isn't in a loop in the procedure; return leaves a \
+                 procedure",
+            ),
             (None, Some(_)) => {
                 r.error(self.line, "break with a value isn't in a loop")
             }
@@ -3272,6 +3353,8 @@ pub struct CallExpr {
     /// True once resolved if the result and each argument that is joined
     /// have a longest length, so that their room is made before the run
     bounded: bool,
+    /// True if the call is a statement, whose result isn't kept
+    discarded: bool,
 }
 
 impl CallExpr {
@@ -3293,7 +3376,26 @@ impl CallExpr {
             line,
             function: None,
             bounded: false,
+            discarded: false,
         }
+    }
+
+    /// Give the arguments.
+    ///
+    /// # Returns
+    ///
+    /// The arguments.
+    pub(crate) fn args(&self) -> &[CallArg] {
+        &self.args
+    }
+
+    /// Give the line of the call.
+    ///
+    /// # Returns
+    ///
+    /// The line.
+    pub(crate) fn line(&self) -> usize {
+        self.line
     }
 
     /// Resolve the call's arguments and find its function.
@@ -3311,15 +3413,23 @@ impl CallExpr {
         let mut joined = Vec::new();
         let mut args_bounded = true;
         let mut first_len = None;
+        // Each value's longest length and type as the parser sees it, for
+        // a procedure's, whose arguments are values, as an assignment's
+        let mut values = Vec::new();
+        let is_proc = r.proc_named(&self.name).is_some();
         for arg in &mut self.args {
             match arg {
                 CallArg::Value(v) => {
                     // A value passed as it is may be of any kind; one
                     // joined must be bytes
-                    let len = match single_value(v) {
-                        true => v.resolve(r).len,
-                        false => v.resolve_bytes(r),
+                    let (len, ty) = match is_proc || single_value(v) {
+                        true => {
+                            let info = v.resolve(r);
+                            (info.len, info.ty)
+                        }
+                        false => (v.resolve_bytes(r), Ty::Bytes),
                     };
+                    values.push((len, ty));
                     if kinds.is_empty() {
                         first_len = len;
                     }
@@ -3362,6 +3472,39 @@ impl CallExpr {
         }
         let (function, mut max_len) =
             r.function(&self.name, self.line, &kinds)?;
+        // A procedure's arguments go in its hidden slots, each sized for
+        // the longest any call gives it
+        if let FunctionRef::Proc(index) = function {
+            let info = r.proc_info(index);
+            let slots = info.arg_slots.clone();
+            let types = info.arg_types.clone();
+            let mut bounded = true;
+            for ((slot, want), (len, ty)) in
+                slots.into_iter().zip(types).zip(values)
+            {
+                // An argument is given its parameter's type as it is
+                // stored, so it is checked against it here, at the call
+                if let Some(want) = want {
+                    check_typed(r, ty, want, self.line);
+                }
+                let ty = stored_type(ty, want);
+                let len = match ty {
+                    Ty::Num(NumKind::Typed(t)) => {
+                        Some(Size::bytes(t.prim.size() as u64))
+                    }
+                    _ => len,
+                };
+                let first = r.slot(slot).max_len == Some(Size::default())
+                    && r.slot(slot).vty == Ty::Unknown;
+                r.widen_slot(slot, len);
+                r.widen_slot_type(slot, ty, first);
+                bounded &= len.is_some();
+            }
+            r.note_proc_call(index, self.line, !self.discarded);
+            self.function = Some(function);
+            self.bounded = bounded && max_len.is_some();
+            return max_len;
+        }
         // received(value) gives the value's bytes
         if self.name == "received" && kinds.len() == 1 {
             if let FunctionRef::Table(_) = function {
@@ -3468,7 +3611,10 @@ impl CallExpr {
                     None => Err("it isn't in the table the script runs with"
                         .to_string()),
                 },
-                None => Err("it wasn't resolved".to_string()),
+                // call() runs a procedure before it gets here
+                Some(FunctionRef::Proc(_)) | None => {
+                    Err("it wasn't resolved".to_string())
+                }
             };
             expectb.put_functions(functions);
             called.map_err(failed)
@@ -3493,6 +3639,9 @@ impl CallExpr {
         expectb: &mut Expectb,
         then: impl FnOnce(&mut Expectb, Called),
     ) -> Result<(), ExpectbExecutorError> {
+        if let Some(FunctionRef::Proc(index)) = self.function {
+            return crate::procs::call_proc(expectb, index, self, None);
+        }
         // truncated(), and the flag received() passes on, are about the
         // name, which a function in the table can't see
         let name = match self.args.as_slice() {
@@ -3538,6 +3687,9 @@ impl CallExpr {
         expectb: &mut Expectb,
         slot: usize,
     ) -> Result<(), ExpectbExecutorError> {
+        if let Some(FunctionRef::Proc(index)) = self.function {
+            return crate::procs::call_proc(expectb, index, self, Some(slot));
+        }
         self.call(expectb, |expectb, called| match called {
             Called::Bytes(out, truncated) => {
                 expectb.store_bytes(slot, BytesKind::Bytes, out);
@@ -3610,7 +3762,8 @@ impl Call {
     /// # Returns
     ///
     /// The statement.
-    pub fn new(call: CallExpr) -> Call {
+    pub fn new(mut call: CallExpr) -> Call {
+        call.discarded = true;
         Call { call }
     }
 }
@@ -4008,7 +4161,7 @@ impl Assign {
 /// # Returns
 ///
 /// The type stored.
-fn stored_type(ty: Ty, declared: Option<Type>) -> Ty {
+pub(crate) fn stored_type(ty: Ty, declared: Option<Type>) -> Ty {
     let settle = |k: NumKind| match k {
         NumKind::Int => {
             NumKind::Typed(crate::expr::NumType::plain(crate::expr::Prim::I64))
@@ -4037,7 +4190,7 @@ fn stored_type(ty: Ty, declared: Option<Type>) -> Ty {
 /// * `ty`   - The value's type
 /// * `want` - The assignment's type
 /// * `line` - The line
-fn check_typed(r: &mut Resolver, ty: Ty, want: Type, line: usize) {
+pub(crate) fn check_typed(r: &mut Resolver, ty: Ty, want: Type, line: usize) {
     let fits = |k: NumKind, t: crate::expr::NumType| match k {
         NumKind::Typed(x) => x == t,
         NumKind::Int => t.prim != crate::expr::Prim::Bool,
@@ -4426,14 +4579,7 @@ impl Assign {
                 return Ok(false);
             }
             Source::Call(c) => {
-                c.call(expectb, |expectb, called| match called {
-                    Called::Bytes(out, truncated) => {
-                        expectb.store_bytes(slot, BytesKind::Bytes, out);
-                        expectb.set_truncated(slot, truncated);
-                    }
-                    Called::Bool(b) => expectb
-                        .set_value(slot, Value::Num(crate::expr::Num::bool(b))),
-                })?;
+                c.store_result(expectb, slot)?;
                 return Ok(false);
             }
             Source::Ask(secret, max, prompt) => {
