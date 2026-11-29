@@ -7,7 +7,7 @@ use crate::functions::{crc_call, Arg, ArgKind, Context, CrcParams, MAX_ARGS};
 use crate::matcher::{MatchSizing, Outcome};
 use crate::nfa::Program;
 use crate::pattern::Pattern;
-use crate::resolve::{self, FunctionRef, Resolver, RunRoom, Size};
+use crate::resolve::{self, FunctionRef, Resolver, RunRoom, Size, XtceDecl};
 use crate::send::SendExpr;
 use crate::value::{
     NameRef, NameType, Piece, PrintExpr, PrintPiece, Ty, Value, ValueExpr,
@@ -3766,9 +3766,13 @@ pub struct Assign {
     /// The type the value is given when stored: the assignment's own, or
     /// the one the name it updates was declared with
     store_ty: Option<Type>,
-    /// The XTCE container the assignment gives the name as its type, as
-    /// written after `:`, if any
+    /// The XTCE container or parameter type the assignment gives the name
+    /// as its type, as written after `:`, if any
     decl: Option<XtceRef>,
+    /// The XTCE parameter type the value stored is checked to be one of,
+    /// once resolved: the assignment's own, or the one the name it
+    /// updates was declared with
+    xtce_check: Option<crate::xtce::XtceId>,
 }
 
 impl Assign {
@@ -3791,6 +3795,7 @@ impl Assign {
             op: None,
             store_ty: None,
             decl: None,
+            xtce_check: None,
         }
     }
 
@@ -3870,6 +3875,50 @@ impl Assign {
             decl: Some(container),
             ..Assign::new(target, source)
         }
+    }
+
+    /// Check that the value an assignment stored is one of the XTCE
+    /// parameter type the name is declared with, as setting a parameter
+    /// of the type checks it. It allocates nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    /// * `ty`      - The type
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, with the line, if the value isn't one of the
+    /// type, or there is no XTCE.
+    fn check_xtce_value(
+        &self,
+        expectb: &mut Expectb,
+        ty: crate::xtce::XtceId,
+    ) -> Result<(), ExpectbExecutorError> {
+        let line = self.target.line;
+        let xtce = expectb.take_xtce(line)?;
+        let result = match expectb.value(self.target.slot) {
+            Value::Num(n) => {
+                let n = *n;
+                xtce.check_value(ty, 1, &mut |_| XtceValue::Num(n))
+            }
+            Value::Array(a) => xtce.check_value(ty, a.data.len(), &mut |i| {
+                XtceValue::Num(a.data[i])
+            }),
+            Value::Bytes(b) => {
+                xtce.check_value(ty, 1, &mut |_| XtceValue::Bytes(b))
+            }
+            // A value of another kind, such as nomatch, isn't checked
+            _ => Ok(()),
+        };
+        expectb.put_xtce(xtce);
+        result.map_err(|m| {
+            let path = self.decl.as_ref().map_or("", |d| d.path.as_str());
+            ExpectbExecutorError::AtLine(
+                line,
+                format!("{} isn't a value of {}: {}", self.target, path, m),
+            )
+        })
     }
 
     /// Check that the bytes an assignment of a container's type stored
@@ -4103,6 +4152,9 @@ impl Cmd for Assign {
         expectb: &mut Expectb,
     ) -> Result<bool, ExpectbExecutorError> {
         let ended = self.execute_source(expectb)?;
+        if let Some(ty) = self.xtce_check {
+            self.check_xtce_value(expectb, ty)?;
+        }
         // A value of a container's type, but for one its fields built, is
         // checked to be one
         if let (Some(Type::Container(id)), false) =
@@ -4130,13 +4182,28 @@ impl Cmd for Assign {
                     &format!(
                         "{} isn't a built-in type: u8 to u64, i8 to i64, f32, \
                          f64, bool, each wider than a byte with be or le, or \
-                         bytes; an XTCE container's type needs an XTCE \
-                         document",
+                         bytes; an XTCE type needs an XTCE document",
                         decl.path
                     ),
                 );
-            } else if r.xtce_container(decl).is_some() {
-                self.ty = Some(Type::Container(decl.id));
+            } else {
+                match r.xtce_decl(decl) {
+                    Some(XtceDecl::Container) => {
+                        self.ty = Some(Type::Container(decl.id));
+                    }
+                    // A parameter type is held as the type a parameter of
+                    // it is, and its values are checked to be of it
+                    Some(XtceDecl::ParameterType(t)) => {
+                        self.ty = match t {
+                            XtceType::Num(t) => Some(Type::Num(t)),
+                            XtceType::Array(t, n) => Some(Type::Array(t, n)),
+                            XtceType::Bytes(_) => Some(Type::Bytes),
+                            XtceType::Aggregate(_) => None,
+                        };
+                        self.xtce_check = Some(decl.id);
+                    }
+                    None => {}
+                }
             }
         }
         // An assignment with no type to a name bound here updates its
@@ -4149,6 +4216,9 @@ impl Cmd for Assign {
             Some(slot) => r.slot(slot).declared,
             None => self.ty,
         };
+        if let Some(slot) = existing {
+            self.xtce_check = r.slot(slot).xtce_ty;
+        }
         self.store_ty = declared;
         let container_ty = match declared {
             Some(Type::Container(id)) => Some(Ty::Container(id)),
@@ -4160,6 +4230,16 @@ impl Cmd for Assign {
                 let info = v.resolve(r);
                 if let Some(want) = declared {
                     check_typed(r, info.ty, want, v.line);
+                }
+                // A constant of an XTCE parameter type is checked now
+                if let (Some(decl), Some(_), Some(Type::Num(t))) =
+                    (&self.decl, self.xtce_check, declared)
+                {
+                    if let [piece] = v.pieces.as_slice() {
+                        if let Ok(n) = piece.constant().and_then(|n| n.fit(t)) {
+                            r.check_xtce_constant(decl, n);
+                        }
+                    }
                 }
                 vty = stored_type(info.ty, declared);
                 let len = match vty {
@@ -4278,6 +4358,7 @@ impl Cmd for Assign {
                 r.bind_new(&mut self.target, ty, max_len);
                 r.set_slot_type(self.target.slot, vty);
                 r.set_declared(self.target.slot, self.ty);
+                r.set_xtce_ty(self.target.slot, self.xtce_check);
             }
         }
     }

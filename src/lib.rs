@@ -985,6 +985,15 @@ impl Expectb {
         })
     }
 
+    /// Give the XTCE the script runs with, to look at.
+    ///
+    /// # Returns
+    ///
+    /// The XTCE, or None if there is none.
+    pub(crate) fn xtce_ref(&self) -> Option<&dyn xtce::Xtce> {
+        self.xtce.as_deref()
+    }
+
     /// Put back the XTCE take_xtce() took.
     ///
     /// # Arguments

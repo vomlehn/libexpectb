@@ -332,6 +332,10 @@ pub enum Piece {
     Binary(BinOp, Box<Piece>, Box<Piece>, usize),
     /// A conversion with `as`, with the line it is on
     As(Box<Piece>, Type, usize),
+    /// A conversion with `as` to an XTCE parameter type, by its path: the
+    /// built-in type the XTCE type is held as, once resolved, and the line
+    /// it is on; the result is checked to be a value of the XTCE type
+    AsXtce(Box<Piece>, Box<crate::xtce::XtceRef>, Type, usize),
     /// Indexing, `a[i]`, with the line it is on
     Index(Box<Piece>, Box<Piece>, usize),
     /// A slice, `a[i..j]`: the bounds, each optional, whether the end is
@@ -379,7 +383,7 @@ impl Piece {
     fn precedence(&self) -> u8 {
         match self {
             Piece::Binary(op, ..) => op.precedence(),
-            Piece::As(..) => AS_PRECEDENCE,
+            Piece::As(..) | Piece::AsXtce(..) => AS_PRECEDENCE,
             Piece::Unary(..) => UNARY_PRECEDENCE,
             Piece::Index(..) | Piece::Slice(..) | Piece::Member(..) => {
                 INDEX_PRECEDENCE
@@ -401,7 +405,7 @@ impl Piece {
             Piece::Binary(op, a, ..) => {
                 a.precedence() >= op.precedence() && a.starts_ambiguously()
             }
-            Piece::As(x, ..) => {
+            Piece::As(x, ..) | Piece::AsXtce(x, ..) => {
                 x.precedence() >= AS_PRECEDENCE && x.starts_ambiguously()
             }
             Piece::Index(b, ..)
@@ -437,7 +441,9 @@ impl Piece {
     fn has_call(&self) -> bool {
         match self {
             Piece::Call(..) | Piece::Member(..) => true,
-            Piece::Unary(_, x, _) | Piece::As(x, _, _) => x.has_call(),
+            Piece::Unary(_, x, _)
+            | Piece::As(x, _, _)
+            | Piece::AsXtce(x, ..) => x.has_call(),
             Piece::Binary(_, a, b, _) | Piece::Index(a, b, _) => {
                 a.has_call() || b.has_call()
             }
@@ -465,7 +471,9 @@ impl Piece {
             Piece::Name(n) => f(n.slot),
             Piece::Call(_, slot) => f(*slot),
             Piece::Member(b, ..) => b.for_each_slot(f),
-            Piece::Unary(_, x, _) | Piece::As(x, _, _) => x.for_each_slot(f),
+            Piece::Unary(_, x, _)
+            | Piece::As(x, _, _)
+            | Piece::AsXtce(x, ..) => x.for_each_slot(f),
             Piece::Binary(_, a, b, _) | Piece::Index(a, b, _) => {
                 a.for_each_slot(f);
                 b.for_each_slot(f);
@@ -587,6 +595,10 @@ impl fmt::Display for Piece {
             Piece::As(x, ty, _) => {
                 x.fmt_at(f, AS_PRECEDENCE)?;
                 write!(f, " as {}", ty)
+            }
+            Piece::AsXtce(x, path, ..) => {
+                x.fmt_at(f, AS_PRECEDENCE)?;
+                write!(f, " as {}", path.path)
             }
             Piece::Index(b, i, _) => {
                 b.fmt_at(f, INDEX_PRECEDENCE)?;
@@ -1680,6 +1692,11 @@ pub(crate) fn eval<'a>(
         }
         Piece::Binary(op, a, b, l) => binary(*op, a, b, expectb, *l)?,
         Piece::As(x, ty, l) => convert(x, *ty, expectb, *l)?,
+        Piece::AsXtce(x, path, ty, l) => {
+            let value = convert(x, *ty, expectb, *l)?;
+            check_xtce(&value, path, expectb, *l)?;
+            value
+        }
         Piece::Index(b, i, l) => {
             let i = num(i, expectb, *l)?.index().map_err(|m| at(*l, m))?;
             match eval(b, expectb, *l)? {
@@ -2176,7 +2193,9 @@ fn run_calls(
             }
             Ok(())
         }
-        Piece::Unary(_, x, _) | Piece::As(x, _, _) => run_calls(x, expectb),
+        Piece::Unary(_, x, _) | Piece::As(x, _, _) | Piece::AsXtce(x, ..) => {
+            run_calls(x, expectb)
+        }
         Piece::Binary(_, a, b, _) | Piece::Index(a, b, _) => {
             run_calls(a, expectb)?;
             run_calls(b, expectb)
@@ -2277,6 +2296,155 @@ fn want_num(
     };
     r.error(line, &format!("{} takes numbers, not {}", what, found));
     None
+}
+
+/// Check that what a conversion with `as` to an XTCE parameter type gave
+/// is a value of the type: within its range, one of an enumeration's
+/// values, or no longer than it may be. It allocates nothing.
+///
+/// # Arguments
+///
+/// * `value`   - What the conversion gave
+/// * `path`    - The type, resolved
+/// * `expectb` - The running script
+/// * `line`    - The line it is on
+///
+/// # Errors
+///
+/// Returns an error if it isn't a value of the type, or there is no XTCE.
+fn check_xtce(
+    value: &Ev<'_>,
+    path: &crate::xtce::XtceRef,
+    expectb: &Expectb,
+    line: usize,
+) -> Result<(), ExpectbExecutorError> {
+    use crate::xtce::XtceValue;
+    let Some(xtce) = expectb.xtce_ref() else {
+        return Err(at(
+            line,
+            "the script uses XTCE, but no XTCE was given to run it with"
+                .to_string(),
+        ));
+    };
+    let checked = match value {
+        Ev::Num(n) => {
+            let n = *n;
+            xtce.check_value(path.id, 1, &mut |_| XtceValue::Num(n))
+        }
+        Ev::Bytes(b) => {
+            // Bytes joined are gathered on the stack to be checked
+            let mut room = [0u8; 256];
+            let bytes: &[u8] = match b.src {
+                Src::Flat(flat) => &flat[b.start..b.end],
+                _ if b.len() > room.len() => {
+                    return Err(at(
+                        line,
+                        format!(
+                            "{} bytes are too many to check as {}",
+                            b.len(),
+                            path.path
+                        ),
+                    ))
+                }
+                _ => {
+                    let mut k = 0;
+                    b.visit(expectb, &mut |chunk| {
+                        room[k..k + chunk.len()].copy_from_slice(chunk);
+                        k += chunk.len();
+                        Ok(())
+                    })?;
+                    &room[..k]
+                }
+            };
+            xtce.check_value(path.id, 1, &mut |_| XtceValue::Bytes(bytes))
+        }
+        _ => Ok(()),
+    };
+    checked.map_err(|m| {
+        at(
+            line,
+            format!(
+                "as {} gave a value that isn't one of it: {}",
+                path.path, m
+            ),
+        )
+    })
+}
+
+/// Resolve a conversion with `as` to a built-in type, reporting one that
+/// can't be made.
+///
+/// # Arguments
+///
+/// * `x`  - What is converted
+/// * `ty` - The type
+/// * `l`  - The line it is on
+/// * `r`  - The resolver
+///
+/// # Returns
+///
+/// What the conversion gives.
+fn resolve_as(x: &mut Piece, ty: Type, l: usize, r: &mut Resolver) -> Info {
+    let info = resolve_piece(x, r);
+    match ty {
+        Type::Num(t) => {
+            match info.ty {
+                Ty::Num(NumKind::Typed(k)) => {
+                    let from = crate::expr::Num {
+                        kind: NumKind::Typed(k),
+                        raw: match k.prim {
+                            Prim::Bool => crate::expr::Raw::Bool(false),
+                            p if p.is_float() => crate::expr::Raw::Float(0.0),
+                            _ => crate::expr::Raw::Int(0),
+                        },
+                    };
+                    if let Err(m) = from.cast(t) {
+                        r.error(l, &m);
+                    }
+                }
+                Ty::Num(_) | Ty::Unknown => {}
+                Ty::Bytes => {
+                    if !t.encodable() {
+                        r.error(
+                            l,
+                            &format!(
+                                "bytes can't be read as a {}, which \
+                                 has no byte order: use {}be or {}le",
+                                t, t, t
+                            ),
+                        );
+                    } else if let Piece::Literal(b) = &*x {
+                        if b.len() != t.prim.size() {
+                            r.error(
+                                l,
+                                &format!(
+                                    "{} bytes can't be read as a {}, \
+                                     which is {} bytes",
+                                    b.len(),
+                                    t,
+                                    t.prim.size()
+                                ),
+                            );
+                        }
+                    }
+                }
+                Ty::Other | Ty::Array(..) | Ty::Container(_) => r.error(
+                    l,
+                    &format!("only numbers and bytes convert to a {}", t),
+                ),
+            }
+            let kind = NumKind::Typed(t);
+            Info::new(Ty::Num(kind), num_len(kind))
+        }
+        Type::Bytes => {
+            check_joinable(r, info, l);
+            Info::new(Ty::Bytes, info.len)
+        }
+        Type::Array(..) | Type::Container(_) => {
+            r.error(l, "as gives a number or bytes");
+            Info::new(Ty::Unknown, None)
+        }
+    }
 }
 
 /// Resolve a piece's names and calls, and find what the parser can tell
@@ -2406,72 +2574,34 @@ fn resolve_piece(piece: &mut Piece, r: &mut Resolver) -> Info {
                 }
             }
         }
-        Piece::As(x, ty, l) => {
-            let info = resolve_piece(x, r);
-            match *ty {
-                Type::Num(t) => {
-                    match info.ty {
-                        Ty::Num(NumKind::Typed(k)) => {
-                            let from = crate::expr::Num {
-                                kind: NumKind::Typed(k),
-                                raw: match k.prim {
-                                    Prim::Bool => crate::expr::Raw::Bool(false),
-                                    p if p.is_float() => {
-                                        crate::expr::Raw::Float(0.0)
-                                    }
-                                    _ => crate::expr::Raw::Int(0),
-                                },
-                            };
-                            if let Err(m) = from.cast(t) {
-                                r.error(*l, &m);
-                            }
-                        }
-                        Ty::Num(_) | Ty::Unknown => {}
-                        Ty::Bytes => {
-                            if !t.encodable() {
-                                r.error(
-                                    *l,
-                                    &format!(
-                                        "bytes can't be read as a {}, which \
-                                         has no byte order: use {}be or {}le",
-                                        t, t, t
-                                    ),
-                                );
-                            } else if let Piece::Literal(b) = x.as_ref() {
-                                if b.len() != t.prim.size() {
-                                    r.error(
-                                        *l,
-                                        &format!(
-                                            "{} bytes can't be read as a {}, \
-                                             which is {} bytes",
-                                            b.len(),
-                                            t,
-                                            t.prim.size()
-                                        ),
-                                    );
-                                }
-                            }
-                        }
-                        Ty::Other | Ty::Array(..) | Ty::Container(_) => r
-                            .error(
-                                *l,
-                                &format!(
-                                    "only numbers and bytes convert to a {}",
-                                    t
-                                ),
-                            ),
-                    }
-                    let kind = NumKind::Typed(t);
-                    Info::new(Ty::Num(kind), num_len(kind))
+        Piece::As(x, ty, l) => resolve_as(x, *ty, *l, r),
+        Piece::AsXtce(x, path, ty, l) => {
+            // A word with no XTCE was meant as a built-in type
+            if !r.has_xtce() && !path.path.starts_with('/') {
+                r.error(
+                    *l,
+                    &format!(
+                        "{} isn't a built-in type: u8 to u64, i8 to i64, f32, \
+                         f64, bool, each wider than a byte with be or le, or \
+                         bytes; an XTCE type needs an XTCE document",
+                        path.path
+                    ),
+                );
+                Info::new(Ty::Unknown, None)
+            } else {
+                match r.xtce_parameter_type(path) {
+                    Some(crate::xtce::XtceType::Num(t)) => *ty = Type::Num(t),
+                    Some(crate::xtce::XtceType::Bytes(_)) => *ty = Type::Bytes,
+                    Some(_) => r.error(
+                        *l,
+                        &format!(
+                            "as gives a number or bytes, which {} isn't",
+                            path.path
+                        ),
+                    ),
+                    None => {}
                 }
-                Type::Bytes => {
-                    check_joinable(r, info, *l);
-                    Info::new(Ty::Bytes, info.len)
-                }
-                Type::Array(..) | Type::Container(_) => {
-                    r.error(*l, "as gives a number or bytes");
-                    Info::new(Ty::Unknown, None)
-                }
+                resolve_as(x, *ty, *l, r)
             }
         }
         Piece::Index(b, i, l) => {

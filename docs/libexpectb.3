@@ -594,7 +594,13 @@ pack a container from the current values, unpack bytes as one,
 setting the current values of its parameters if they decode, check that
 bytes are one, and decode one field of them, without setting any, and
 give the bytes a container's packets have, each with the bits the XTCE
-fixes, for a pattern, and a container's entries' names, for printing.
+fixes, for a pattern, and a container's entries' names, for printing;
+and look a parameter type up by its path, for a script's name declared
+with it, and check that a value is one of it.
+Those two have defaults, which say that there are no parameter types and
+accept every value, so an
+.Vt Xtce
+without them still runs scripts that don't use them.
 .Pa test/ping-xtce
 in expectb's source uses it.
 The C, C++ and Python bindings use the same crate, so an XTCE document

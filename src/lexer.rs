@@ -146,6 +146,8 @@ pub enum Tok<'input> {
     As(&'input str),
     /// `${path}`, an XTCE name, with its `${` and `}`
     XtceName(&'input str),
+    /// An absolute XTCE type's path after `as`, as `/SC/Tlm/TempType`
+    XtceTypePath(&'input str),
     /// `pack`
     Pack(&'input str),
     /// `space_system`
@@ -440,6 +442,7 @@ impl<'input> fmt::Display for Tok<'input> {
             | Tok::LBracket(token)
             | Tok::As(token)
             | Tok::XtceName(token)
+            | Tok::XtceTypePath(token)
             | Tok::Pack(token)
             | Tok::SpaceSystemKw(token)
             | Tok::RepeatOpen(token)
@@ -638,6 +641,9 @@ pub struct Lexer<'input> {
     in_bytes: Option<u32>,
     cur_loc: TokLoc<'input>,
     start_loc: TokLoc<'input>,
+    /// True if the last token was `as`, after which a `/` starts an XTCE
+    /// type's path rather than being division
+    after_as: bool,
 }
 
 impl<'input> Lexer<'input> {
@@ -650,6 +656,7 @@ impl<'input> Lexer<'input> {
             in_bytes: None,
             cur_loc: cur_loc.clone(),
             start_loc: cur_loc,
+            after_as: false,
         }
     }
 
@@ -970,6 +977,33 @@ impl<'input> Lexer<'input> {
         }
         self.cur_char(); // Move cur_loc past the token
         self.made(one)
+    }
+
+    /// Lex an absolute XTCE type's path after `as`, whose first `/` has
+    /// been read, as `/SC/Tlm/TempType`: names joined by `/`, with no
+    /// spaces, so that `$x as /SC/T / 2` divides what the path converts.
+    ///
+    /// # Returns
+    ///
+    /// The path's token, or an error if a `/` isn't followed by a name.
+    fn xtce_type_path(&mut self) -> Option<ParserItem<'input>> {
+        self.start();
+        loop {
+            match self.cur_char() {
+                Some('a'..='z' | 'A'..='Z' | '_') => self.discard_char(),
+                _ => return Some(ParserItem::from(self.invalid())),
+            }
+            while let Some('a'..='z' | 'A'..='Z' | '0'..='9' | '_') =
+                self.cur_char()
+            {
+                self.discard_char();
+            }
+            if self.cur_char() != Some('/') {
+                break;
+            }
+            self.discard_char();
+        }
+        self.made(Tok::XtceTypePath)
     }
 
     // We have at least one digit to the left of any possible period so far,
@@ -1371,8 +1405,20 @@ impl<'input> Lexer<'input> {
 impl<'input> Iterator for Lexer<'input> {
     type Item = ParserItem<'input>;
 
-    //fn next(&mut self) -> Option<Self::Item> {
-    fn next<'a>(&mut self) -> Option<Self::Item> {
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = self.next_token();
+        self.after_as = matches!(item, Some(Ok((_, Tok::As(_), _))));
+        item
+    }
+}
+
+impl<'input> Lexer<'input> {
+    /// Give the next token.
+    ///
+    /// # Returns
+    ///
+    /// The token, an error, or None at the end of the input.
+    fn next_token(&mut self) -> Option<ParserItem<'input>> {
         if let Some(radix) = self.in_bytes {
             return self.next_bytes(radix);
         }
@@ -1440,6 +1486,7 @@ impl<'input> Iterator for Lexer<'input> {
                         Some(('&', Tok::AndAnd)),
                     )
                 }
+                Some('/') if self.after_as => return self.xtce_type_path(),
                 Some('/') => {
                     return self.operator(Tok::Slash, Some(Tok::SlashEq), None)
                 }

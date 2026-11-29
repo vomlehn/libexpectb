@@ -24,7 +24,7 @@ use crate::pattern::{ByteAtom, Pattern};
 use crate::grammar_help::{constant, extra_cmd, invalid, invalid_owned, name_ref,
     name_text, number, print_expr, print_items, repeat_count, single, value,
     Bracket,
-    ConfigValue, CrcArg, Decl, ExtraClause, Item};
+    AsType, ConfigValue, CrcArg, Decl, ExtraClause, Item};
 use std::cell::RefCell;
 use std::time::Duration;
 
@@ -365,15 +365,41 @@ AssignOp: BinOp = {
     ShrEq=>BinOp::Shr,
 }
 
-// A type, after : in an assignment or after as: a built-in type, or an
+// The type after as: a built-in type or an array of one, or an XTCE
+// parameter type, by its absolute path or a name relative to the
+// enclosing space_system; a word that isn't a built-in type is an XTCE
+// type's name
+AsType: AsType = {
+    <loc:@L> <word:Id>=>{
+        let word = match word { Tok::Id(w)=>w, _=>unreachable!() };
+        match Type::parse(word) {
+            Some(t)=>AsType::Builtin(t),
+            None=>AsType::Xtce(XtceRef::new(word, loc.lineno())),
+        }
+    },
+    <loc:@L> <path:XtceTypePath>=>match path {
+        Tok::XtceTypePath(p)=>AsType::Xtce(XtceRef::new(p, loc.lineno())),
+        _=>unreachable!(),
+    },
+    <loc:@L> LBracket <elem:Type> Semicolon <n:Float> RBracket=>? {
+        let n = match n { Tok::Float(n)=>n, _=>unreachable!() };
+        let n = n.replace('_', "").parse::<usize>().map_err(|_| invalid(
+            "an array's length is a whole number", loc.clone()))?;
+        match elem {
+            Type::Num(t)=>Ok(AsType::Builtin(Type::Array(t, n))),
+            _=>Err(invalid("an array's elements are numbers", loc)),
+        }
+    },
+}
+
+// A built-in type, as an array's elements are: a number type, or an
 // array of one
 Type: Type = {
     <loc:@L> <word:Id>=>? {
         let word = match word { Tok::Id(w)=>w, _=>unreachable!() };
         Type::parse(word).ok_or_else(|| invalid_owned(format!(
             "{} isn't a built-in type: u8 to u64, i8 to i64, f32, f64, bool, \
-             each wider than a byte with be or le, or bytes; XTCE types \
-             aren't supported yet", word), loc))
+             each wider than a byte with be or le, or bytes", word), loc))
     },
     <loc:@L> LBracket <elem:Type> Semicolon <n:Float> RBracket=>? {
         let n = match n { Tok::Float(n)=>n, _=>unreachable!() };
@@ -584,7 +610,7 @@ Item: Item<'input> = {
         _=>unreachable!(),
     },
     <loc:@L> <op:Operator>=>Item::Op(op, loc),
-    <loc:@L> As <ty:Type>=>Item::As(ty, loc),
+    <loc:@L> As <ty:AsType>=>Item::As(ty, loc),
     <loc:@L> LParen <items:Items> RParen=>Item::Paren(items, loc),
     <loc:@L> LBracket <body:BracketBody> RBracket=>Item::Bracket(body, loc),
     <loc:@L> Text LParen <items:Items> RParen=>Item::AsText(items, loc),
@@ -1417,6 +1443,7 @@ extern {
         ShlEq=>Tok::ShlEq(_),
         ShrEq=>Tok::ShrEq(_),
         XtceName=>Tok::XtceName(_),
+        XtceTypePath=>Tok::XtceTypePath(_),
         Pack=>Tok::Pack(_),
         RepeatOpen=>Tok::RepeatOpen(_),
         SpaceSystemKw=>Tok::SpaceSystemKw(_),

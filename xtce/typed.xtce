@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Parameter types a script's own names are declared with, as
+     $c: /SC/CountType = 42;, for libexpectb-xtce's tests:
+
+     CountType   16 bits   an unsigned integer from 0 to 100
+     TempType    64 bits   a float
+     ModeType     8 bits   an enumeration: OFF 0, SAFE 1 or SCIENCE 2
+     NameType    32 bits   a string of four bytes
+     ArrType     48 bits   an array of three CountTypes
+     AttType     32 bits   an aggregate of two CountTypes, x and y
+     CalType      8 bits   a calibrated float, which expectb refuses
+     Tlm/LevelType 8 bits  a signed integer, named relatively in Tlm -->
+<SpaceSystem xmlns="http://www.omg.org/spec/XTCE/20250214" name="SC">
+  <TelemetryMetaData>
+    <ParameterTypeSet>
+      <IntegerParameterType name="CountType" signed="false">
+        <IntegerDataEncoding sizeInBits="16"/>
+        <ValidRange minInclusive="0" maxInclusive="100"/>
+      </IntegerParameterType>
+      <FloatParameterType name="TempType">
+        <FloatDataEncoding sizeInBits="64"/>
+      </FloatParameterType>
+      <EnumeratedParameterType name="ModeType">
+        <IntegerDataEncoding sizeInBits="8"/>
+        <EnumerationList>
+          <Enumeration value="0" label="OFF"/>
+          <Enumeration value="1" label="SAFE"/>
+          <Enumeration value="2" label="SCIENCE"/>
+        </EnumerationList>
+      </EnumeratedParameterType>
+      <StringParameterType name="NameType">
+        <StringDataEncoding>
+          <SizeInBits>
+            <Fixed>
+              <FixedValue>32</FixedValue>
+            </Fixed>
+          </SizeInBits>
+        </StringDataEncoding>
+      </StringParameterType>
+      <ArrayParameterType name="ArrType" arrayTypeRef="CountType">
+        <DimensionList>
+          <Dimension>
+            <StartingIndex>
+              <FixedValue>0</FixedValue>
+            </StartingIndex>
+            <EndingIndex>
+              <FixedValue>2</FixedValue>
+            </EndingIndex>
+          </Dimension>
+        </DimensionList>
+      </ArrayParameterType>
+      <AggregateParameterType name="AttType">
+        <MemberList>
+          <Member name="x" typeRef="CountType"/>
+          <Member name="y" typeRef="CountType"/>
+        </MemberList>
+      </AggregateParameterType>
+      <FloatParameterType name="CalType">
+        <IntegerDataEncoding sizeInBits="8">
+          <DefaultCalibrator>
+            <PolynomialCalibrator>
+              <Term coefficient="0.125" exponent="1"/>
+            </PolynomialCalibrator>
+          </DefaultCalibrator>
+        </IntegerDataEncoding>
+      </FloatParameterType>
+    </ParameterTypeSet>
+    <ParameterSet>
+      <Parameter name="Count" parameterTypeRef="CountType"/>
+    </ParameterSet>
+  </TelemetryMetaData>
+  <SpaceSystem name="Tlm">
+    <TelemetryMetaData>
+      <ParameterTypeSet>
+        <IntegerParameterType name="LevelType" signed="true">
+          <IntegerDataEncoding sizeInBits="8" encoding="twosComplement"/>
+        </IntegerParameterType>
+      </ParameterTypeSet>
+    </TelemetryMetaData>
+  </SpaceSystem>
+</SpaceSystem>

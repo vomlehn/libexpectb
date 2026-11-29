@@ -6,6 +6,7 @@ use crate::lexer::{LexicalError, Tok, TokLoc};
 use crate::parsing_error::ParsingError;
 use crate::pattern::Pattern;
 use crate::value::{NameRef, Piece, PrintExpr, PrintPiece, ValueExpr};
+use crate::xtce::XtceRef;
 use lalrpop_util::ParseError;
 
 /// A config setting's value, as written.
@@ -107,6 +108,15 @@ pub fn print_expr(pieces: Vec<PrintPiece>) -> PrintExpr {
         }
     }
     PrintExpr::new(joined)
+}
+
+/// The type after `as`.
+#[derive(Clone, Debug)]
+pub enum AsType {
+    /// A built-in type, or an array of one
+    Builtin(Type),
+    /// An XTCE parameter type, by its path
+    Xtce(XtceRef),
 }
 
 /// A clause of expect_before or expect_after.
@@ -256,7 +266,7 @@ pub enum Item<'input> {
     /// An operator: `-`, `!` or a binary operator
     Op(Tok<'input>, TokLoc<'input>),
     /// `as` and a type
-    As(Type, TokLoc<'input>),
+    As(AsType, TokLoc<'input>),
     /// Something in parentheses
     Paren(Vec<Item<'input>>, TokLoc<'input>),
     /// Something in brackets: an array, or an index or a slice
@@ -405,7 +415,19 @@ impl<'input> Pratt<'input> {
                     );
                 }
                 Some(Item::As(ty, loc)) if AS_PRECEDENCE >= min => {
-                    let piece = Piece::As(Box::new(lhs), *ty, loc.lineno());
+                    let line = loc.lineno();
+                    let piece = match ty {
+                        AsType::Builtin(ty) => {
+                            Piece::As(Box::new(lhs), *ty, line)
+                        }
+                        // Its type is known once the XTCE is looked up
+                        AsType::Xtce(x) => Piece::AsXtce(
+                            Box::new(lhs),
+                            Box::new(x.clone()),
+                            Type::Bytes,
+                            line,
+                        ),
+                    };
                     self.items.next();
                     lhs = piece;
                 }

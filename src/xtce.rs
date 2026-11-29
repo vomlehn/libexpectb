@@ -209,6 +209,59 @@ pub trait Xtce {
     /// Returns a message for a container whose size isn't fixed.
     fn pattern(&self, container: XtceId) -> Result<Vec<(u8, u8)>, String>;
 
+    /// Look a parameter type up by its own path, for a script's own name
+    /// declared with it, as `$t: /SC/Tlm/TempType = 21.5;` is.
+    ///
+    /// # Arguments
+    ///
+    /// * `base` - The SpaceSystem a relative path is taken from, or None
+    ///            for the top
+    /// * `path` - Its path
+    ///
+    /// # Returns
+    ///
+    /// Its handle, which check_value() takes, and the type a script holds
+    /// a value of it as.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if there is no such type, or it is one a script
+    /// can't hold, such as a calibrated one; by default, that parameter
+    /// types aren't supported.
+    fn parameter_type(
+        &self,
+        base: Option<XtceId>,
+        path: &str,
+    ) -> Result<(XtceId, XtceType), String> {
+        let _ = base;
+        Err(format!("{}: this XTCE has no parameter types", path))
+    }
+
+    /// Check that a value is one of a parameter type, as setting a
+    /// parameter of the type checks it: within its valid range, one of an
+    /// enumeration's values, or no longer than a string or binary value
+    /// of it may be. It allocates nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `ty`    - The handle parameter_type() gave
+    /// * `count` - How many values: 1, or an array type's elements
+    /// * `value` - Gives each value by its place, from 0
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if a value isn't one of the type; by default,
+    /// every value is.
+    fn check_value<'v>(
+        &self,
+        ty: XtceId,
+        count: usize,
+        value: &mut dyn FnMut(usize) -> XtceValue<'v>,
+    ) -> Result<(), String> {
+        let _ = (ty, count, value);
+        Ok(())
+    }
+
     /// Give an aggregate's members, in order.
     ///
     /// # Arguments

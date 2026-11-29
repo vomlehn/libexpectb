@@ -22,7 +22,8 @@ use libexpectb::xtce::{Xtce, XtceId, XtceType, XtceValue};
 use std::cell::RefCell;
 use std::rc::Rc;
 use tcs_dynxtce::{
-    Datum, Mission, NodeId, Scratch, SlotId, SpaceSystemId, Store,
+    Datum, Mission, NodeId, Scratch, SetError, SlotId, SpaceSystemId, Store,
+    Type, ValueSpace,
 };
 use tcs_xtce::buffer::Buffer;
 use tcs_xtce_model::model::{self, Encoding};
@@ -96,6 +97,7 @@ impl XtceDoc {
             decoded,
             out: Buffer::with_capacity(0),
             handles: RefCell::new(Vec::new()),
+            types: RefCell::new(Vec::new()),
         }
     }
 }
@@ -120,6 +122,23 @@ pub struct Codec {
     /// The parameters and containers looked up, by the handle given for
     /// each: the handle is the index
     handles: RefCell<Vec<Handle>>,
+    /// The parameter types looked up, each with the room checking a value
+    /// of it needs, made when it is looked up; a Handle::Type holds the
+    /// index
+    types: RefCell<Vec<TypeRoom>>,
+}
+
+/// A parameter type a script's name is declared with, and what checking a
+/// value of it needs, made once, so that checking allocates nothing.
+struct TypeRoom {
+    /// The type
+    ty: Type,
+    /// The kind of each of its values: an array's elements' kind
+    kind: String,
+    /// Where encoding a value of it works
+    space: ValueSpace,
+    /// Where a value of it is encoded, as long as the longest
+    out: Vec<u8>,
 }
 
 /// What a handle libexpectb holds stands for.
@@ -135,6 +154,8 @@ enum Handle {
     Aggregate(Vec<(String, XtceType)>),
     /// An array, used whole, by its elements
     Array,
+    /// A parameter type, by its place in the codec's types
+    Type(usize),
 }
 
 impl Codec {
@@ -489,6 +510,40 @@ fn script_type(vt: &model::VType) -> Result<XtceType, String> {
     }
 }
 
+/// Give the value tcs-dynxtce takes for one a script gives, of a type of
+/// a kind: an enumeration is given by its value, and a string as text.
+///
+/// # Arguments
+///
+/// * `kind`  - The type's kind, as tcs-dynxtce names it, such as "enum"
+/// * `value` - The value
+///
+/// # Returns
+///
+/// The value.
+///
+/// # Errors
+///
+/// Returns a message for a string that isn't UTF-8 text.
+fn to_datum<'v>(kind: &str, value: XtceValue<'v>) -> Result<Datum<'v>, String> {
+    Ok(match value {
+        XtceValue::Num(n) => match (n.kind, n.raw) {
+            (NumKind::Typed(t), Raw::Bool(b)) if t.prim == Prim::Bool => {
+                Datum::Bool(b)
+            }
+            (_, Raw::Int(i)) if kind == "enum" => Datum::Enum(i),
+            (_, Raw::Int(i)) => Datum::Int(i),
+            (_, Raw::Float(x)) => Datum::Float(x),
+            (_, Raw::Bool(b)) => Datum::Bool(b),
+        },
+        XtceValue::Bytes(b) if kind == "string" => Datum::Str(
+            std::str::from_utf8(b)
+                .map_err(|_| "a string is UTF-8 text".to_string())?,
+        ),
+        XtceValue::Bytes(b) => Datum::Binary(b),
+    })
+}
+
 /// Give a parameter's value in a store, as a script holds it.
 ///
 /// # Arguments
@@ -553,6 +608,103 @@ impl Xtce for Codec {
         }
     }
 
+    fn parameter_type(
+        &self,
+        base: Option<XtceId>,
+        path: &str,
+    ) -> Result<(XtceId, XtceType), String> {
+        let base = self.base_of(base)?;
+        let ty = self
+            .mission
+            .parameter_type(base, path)
+            .map_err(|e| format!("{:?}", e))?;
+        // Calibrators aren't needed: expectb works below physical values
+        if ty.calibrated() {
+            return Err(format!(
+                "{}: a calibrated type isn't supported, as expectb works \
+                 with values as they are encoded",
+                path
+            ));
+        }
+        let values = self.mission.value_types(&ty).ok_or_else(|| {
+            format!("{}: an array of no fixed size isn't a value", path)
+        })?;
+        let (script, kind) = match values.as_slice() {
+            [(p, t)] if p.is_empty() => {
+                (script_type(t.model())?, t.kind().to_string())
+            }
+            // An array of numbers of one type is an array value
+            [(p, first), ..] if p.starts_with('[') => {
+                let elem = script_type(first.model())?;
+                let XtceType::Num(t) = elem else {
+                    return Err(format!(
+                        "{}: an array of anything but numbers isn't a value",
+                        path
+                    ));
+                };
+                for (_, other) in &values {
+                    if script_type(other.model())? != elem {
+                        return Err(format!(
+                            "{}: an array's elements are of one type",
+                            path
+                        ));
+                    }
+                }
+                (XtceType::Array(t, values.len()), first.kind().to_string())
+            }
+            _ => {
+                return Err(format!(
+                    "{}: an aggregate type isn't a value a name can hold; \
+                     set a parameter of it by its members",
+                    path
+                ))
+            }
+        };
+        let bytes = self.mission.encoded_bytes(&ty).ok_or_else(|| {
+            format!("{}: a value of the type has no longest encoding", path)
+        })?;
+        let space = self.mission.value_space(&ty);
+        let mut types = self.types.borrow_mut();
+        types.push(TypeRoom {
+            ty,
+            kind,
+            space,
+            out: vec![0; bytes],
+        });
+        let index = types.len() - 1;
+        drop(types);
+        Ok((self.handle(Handle::Type(index)), script))
+    }
+
+    fn check_value<'v>(
+        &self,
+        ty: XtceId,
+        count: usize,
+        value: &mut dyn FnMut(usize) -> XtceValue<'v>,
+    ) -> Result<(), String> {
+        let index = match self.handles.borrow().get(ty.0) {
+            Some(Handle::Type(index)) => *index,
+            _ => return Err("not a parameter type".to_string()),
+        };
+        let mut types = self.types.borrow_mut();
+        let TypeRoom {
+            ty,
+            kind,
+            space,
+            out,
+        } = &mut types[index];
+        self.mission
+            .encode_from(
+                ty,
+                count,
+                &mut |i| to_datum(kind, value(i)).map_err(SetError::Encode),
+                space,
+                out,
+            )
+            .map(|_| ())
+            .map_err(|e| format!("{:?}", e))
+    }
+
     fn container(
         &self,
         base: Option<XtceId>,
@@ -599,24 +751,8 @@ impl Xtce for Codec {
         let (slot, _) = self
             .parameter_of(parameter)
             .ok_or("not a parameter".to_string())?;
-        // An enumeration is set by its value, and a string from text
         let kind = self.mission.slot_type(slot).kind().to_string();
-        let datum = match value {
-            XtceValue::Num(n) => match (n.kind, n.raw) {
-                (NumKind::Typed(t), Raw::Bool(b)) if t.prim == Prim::Bool => {
-                    Datum::Bool(b)
-                }
-                (_, Raw::Int(i)) if kind == "enum" => Datum::Enum(i),
-                (_, Raw::Int(i)) => Datum::Int(i),
-                (_, Raw::Float(x)) => Datum::Float(x),
-                (_, Raw::Bool(b)) => Datum::Bool(b),
-            },
-            XtceValue::Bytes(b) if kind == "string" => Datum::Str(
-                std::str::from_utf8(b)
-                    .map_err(|_| "a string is UTF-8 text".to_string())?,
-            ),
-            XtceValue::Bytes(b) => Datum::Binary(b),
-        };
+        let datum = to_datum(&kind, value)?;
         self.store.set(slot, datum).map_err(|e| format!("{:?}", e))
     }
 
@@ -1055,6 +1191,117 @@ mod tests {
             .err()
             .unwrap_or_else(|| panic!("{} compiles", script))
             .to_string();
+            assert!(e.contains(message), "{}: {}", script, e);
+        }
+    }
+
+    /// Compile and run a script with typed.xtce's parameter types, on a
+    /// file, giving what it sent.
+    ///
+    /// # Arguments
+    ///
+    /// * `script` - The script
+    ///
+    /// # Returns
+    ///
+    /// What it sent.
+    ///
+    /// # Errors
+    ///
+    /// Returns the message of a script that doesn't compile or fails.
+    fn run_typed(script: &str) -> Result<Vec<u8>, String> {
+        let typed =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("typed.xtce");
+        let codec = XtceDoc::read(&std::fs::read(&typed).unwrap())
+            .unwrap()
+            .codec();
+        let compiled = compile_with_xtce(
+            script,
+            &CompileOptions::default(),
+            &Functions::builtin(),
+            &[],
+            Some(&codec),
+        )
+        .map_err(|e| e.to_string())?;
+        let dir = TestDir::new(format!(
+            "libexpectb-xtce-typed-{}-{}",
+            std::process::id(),
+            script.len()
+        ));
+        let (i, o) = (dir.join("in"), dir.join("out"));
+        std::fs::write(&i, b"").unwrap();
+        let io = libexpectb::io::open(
+            "file",
+            &[i.to_str().unwrap(), o.to_str().unwrap()],
+        )
+        .unwrap();
+        let options = RunOptions {
+            log_user: false,
+            ..RunOptions::default()
+        };
+        let mut expectb = Expectb::new(io, compiled.cmds, &options).unwrap();
+        expectb.set_xtce(Box::new(codec));
+        let ending = expectb.execute().map_err(|e| e.to_string());
+        drop(expectb);
+        ending?;
+        Ok(std::fs::read(&o).unwrap())
+    }
+
+    #[test]
+    fn test_parameter_types() {
+        // A name declared with a parameter type holds a value of it, sent
+        // as the type encodes it, and keeps the type when assigned again
+        let sent = run_typed(
+            "$c: /SC/CountType = 42; send $c; $c = $c + 1; send $c; \
+             $t: /SC/TempType = 1.5; send $t; \
+             $m: /SC/ModeType = 2; send $m; \
+             $n: /SC/NameType = \"abcd\"; send $n; \
+             $a: /SC/ArrType = [1, 2, 3]; send $a; \
+             space_system ${/SC/Tlm} { $l: LevelType = -2; send $l; } \
+             $i = $c as i32; if $i == 43 { send \"ok\"; } \
+             $u = 7 as /SC/CountType; send $u; \
+             space_system ${/SC/Tlm} { $v = 5 as LevelType; send $v; } \
+             $w = ($u as /SC/CountType / 2) as u8; send $w;",
+        )
+        .unwrap();
+        let mut want = vec![0, 42, 0, 43];
+        want.extend(1.5f64.to_be_bytes());
+        want.extend([2]);
+        want.extend(b"abcd");
+        want.extend([0, 1, 0, 2, 0, 3, 0xfe]);
+        want.extend(b"ok");
+        want.extend([0, 7, 5, 3]);
+        assert_eq!(sent, want);
+        // A constant that isn't a value of the type is a parse error
+        for (script, message) in [
+            ("$c: /SC/CountType = 101;", "isn't one of /SC/CountType"),
+            ("$m: /SC/ModeType = 3;", "isn't one of /SC/ModeType"),
+            ("$x: /SC/AttType = 1;", "aggregate type isn't a value"),
+            ("$x: /SC/CalType = 1;", "calibrated"),
+            ("$x: /SC/NoSuchType = 1;", "neither an XTCE container"),
+            ("$x = 1 as /SC/NoSuchType;", "/SC/NoSuchType"),
+            ("$x = 1 as /SC/ArrType;", "as gives a number or bytes"),
+            ("$c: /SC/CountType = \"a\";", "can't be given the type"),
+        ] {
+            let e = run_typed(script).expect_err(script);
+            assert!(e.contains(message), "{}: {}", script, e);
+        }
+        // One worked out as the script runs is checked then, whether it is
+        // given the type or assigned to a name declared with it
+        for (script, message) in [
+            ("$c: /SC/CountType = 100; $c = $c + 1;", "isn't a value of"),
+            (
+                "$x = 101; $c: /SC/CountType = $x as u16be;",
+                "isn't a value of",
+            ),
+            (
+                "$a: /SC/ArrType = [1, 2, 3]; $a = [1, 200, 3];",
+                "isn't a value of",
+            ),
+            ("$n: /SC/NameType = \"abcd\" \"e\";", "isn't a value of"),
+            ("$x = 200; $y = $x as /SC/CountType;", "isn't one of it"),
+        ] {
+            let e = run_typed(script).expect_err(script);
             assert!(e.contains(message), "{}: {}", script, e);
         }
     }

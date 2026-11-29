@@ -213,6 +213,18 @@ pub struct SlotInfo {
     /// The type it was declared with, after `:`, which every value
     /// assigned to it is given
     pub declared: Option<Type>,
+    /// The XTCE parameter type it was declared with, if any, which every
+    /// value assigned to it is checked to be one of
+    pub xtce_ty: Option<crate::xtce::XtceId>,
+}
+
+/// What an XTCE path after `:` names.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum XtceDecl {
+    /// A container
+    Container,
+    /// A parameter type, and the type a script holds a value of it as
+    ParameterType(crate::xtce::XtceType),
 }
 
 /// The room the matcher and the program compiled while a script runs need,
@@ -583,6 +595,118 @@ impl<'f> Resolver<'f> {
                 None
             }
         }
+    }
+
+    /// Resolve the XTCE type an assignment declares a name with, after
+    /// `:`: a container, or else a parameter type.
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - The type's path, whose handle, and type for a parameter
+    ///         type, are set
+    ///
+    /// # Returns
+    ///
+    /// What it names, or None, reported, if it is neither.
+    pub fn xtce_decl(
+        &mut self,
+        x: &mut crate::xtce::XtceRef,
+    ) -> Option<XtceDecl> {
+        let xtce = self.xtce_for(x)?;
+        let base = self.spaces.last().copied();
+        let container = match xtce.container(base, &x.path) {
+            Ok((id, _)) => {
+                x.id = id;
+                return Some(XtceDecl::Container);
+            }
+            Err(message) => message,
+        };
+        match xtce.parameter_type(base, &x.path) {
+            Ok((id, ty)) => {
+                x.id = id;
+                x.ty = Some(ty);
+                Some(XtceDecl::ParameterType(ty))
+            }
+            Err(message) => {
+                self.error(
+                    x.line,
+                    &format!(
+                        "{} is neither an XTCE container ({}) nor a \
+                         parameter type ({})",
+                        x.path, container, message
+                    ),
+                );
+                None
+            }
+        }
+    }
+
+    /// Check, when the script is parsed, that a constant assigned to a name
+    /// declared with an XTCE parameter type is one of the type, reporting
+    /// it if it isn't.
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - The type, resolved
+    /// * `n` - The constant, given the type a script holds the type as
+    pub fn check_xtce_constant(
+        &mut self,
+        x: &crate::xtce::XtceRef,
+        n: crate::expr::Num,
+    ) {
+        let Some(xtce) = self.xtce else {
+            return;
+        };
+        let value = crate::xtce::XtceValue::Num(n);
+        if let Err(message) = xtce.check_value(x.id, 1, &mut |_| value) {
+            self.error(
+                x.line,
+                &format!("{} isn't one of {}: {}", n, x.path, message),
+            );
+        }
+    }
+
+    /// Resolve the XTCE parameter type `as` converts to.
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - The type's path, whose handle and type are set
+    ///
+    /// # Returns
+    ///
+    /// The type a script holds a value of it as, or None, reported, if
+    /// there is no such type.
+    pub fn xtce_parameter_type(
+        &mut self,
+        x: &mut crate::xtce::XtceRef,
+    ) -> Option<crate::xtce::XtceType> {
+        let xtce = self.xtce_for(x)?;
+        match xtce.parameter_type(self.spaces.last().copied(), &x.path) {
+            Ok((id, ty)) => {
+                x.id = id;
+                x.ty = Some(ty);
+                Some(ty)
+            }
+            Err(message) => {
+                self.error(x.line, &format!("{}: {}", x.path, message));
+                None
+            }
+        }
+    }
+
+    /// Record the XTCE parameter type a name is declared with, which every
+    /// value assigned to it is checked to be one of.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - The name's slot
+    /// * `ty`   - The type's handle, or None
+    pub fn set_xtce_ty(
+        &mut self,
+        slot: usize,
+        ty: Option<crate::xtce::XtceId>,
+    ) {
+        self.slots[slot].xtce_ty = ty;
     }
 
     /// Give an XTCE container's name and its entries' names, for printing
@@ -1137,6 +1261,7 @@ impl<'f> Resolver<'f> {
             vty: Ty::Unknown,
             elems: 0,
             declared: None,
+            xtce_ty: None,
         });
         let slot = self.slots.len() - 1;
         // A slot starts at least as wide as the pass before found it
