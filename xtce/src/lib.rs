@@ -1252,13 +1252,13 @@ mod tests {
         assert!(
             logged.contains(
                 "EchoReply { Type: 0, Code: 0, Checksum: 43981, \
-                 Identifier: 4660, SequenceNumber: 7, Data: hex [01 02 03 04 \
+                 Identifier: 4660, SequenceNumber: 7, Data: 0x[01 02 03 04 \
                  05 06 07 08 09 0a 0b 0c 0d 0e 0f 10] }\n"
             ),
             "{}",
             logged
         );
-        assert!(logged.contains("eof hex []\n"), "{}", logged);
+        assert!(logged.contains("eof 0x[]\n"), "{}", logged);
     }
 
     #[test]
@@ -1286,7 +1286,7 @@ mod tests {
         assert!(logged.contains("[3, 4, 5]\n"), "{}", logged);
         assert!(
             logged.contains(
-                "Rec { Mode: 1, Name: hex [77 78 79 7a], \
+                "Rec { Mode: 1, Name: 0x[77 78 79 7a], \
                  Att: { x: 7, y: 8 }, Arr: [3, 4, 5] }\n"
             ),
             "{}",
@@ -1396,7 +1396,7 @@ mod tests {
         for quiet in [
             "try($h) ^ ${Hk} { } try($k) ^ ${Checked} { }",
             "try($h) ${Hk} { }",
-            "try($h) ${Hk} { } try($k) hex [00 03] { }",
+            "try($h) ${Hk} { } try($k) 0x[00 03] { }",
         ] {
             assert!(warnings(quiet).is_empty(), "{}", quiet);
         }

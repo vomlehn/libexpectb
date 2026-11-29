@@ -376,7 +376,7 @@ impl fmt::Display for Pattern {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Pattern::Literal(atoms) => {
-                write!(f, "hex [")?;
+                write!(f, "0x[")?;
                 write_joined(f, atoms, " ")?;
                 write!(f, "]")
             }
@@ -385,7 +385,7 @@ impl fmt::Display for Pattern {
             Pattern::Start => write!(f, "^"),
             Pattern::Name(name) => write!(f, "{}", name),
             Pattern::Xtce(x, _) => write!(f, "{}", x),
-            Pattern::Concat(parts) if parts.is_empty() => write!(f, "hex []"),
+            Pattern::Concat(parts) if parts.is_empty() => write!(f, "0x[]"),
             Pattern::Concat(parts) => write_joined(f, parts, " "),
             Pattern::Alt(parts) => write_joined(f, parts, " | "),
             Pattern::Group(sub) => write!(f, "( {} )", sub),
@@ -485,8 +485,8 @@ mod tests {
         ]);
         assert_eq!(
             p.to_string(),
-            "hex [02] ( hex [6f 6b] | hex [e0:f0] ) .{2} .*? hex [30-39]{1,3} hex [03]{2,}"
+            "0x[02] ( 0x[6f 6b] | 0x[e0:f0] ) .{2} .*? 0x[30-39]{1,3} 0x[03]{2,}"
         );
-        assert_eq!(Pattern::empty().to_string(), "hex []");
+        assert_eq!(Pattern::empty().to_string(), "0x[]");
     }
 }

@@ -165,7 +165,7 @@ impl Value {
     }
 }
 
-/// Write bytes as a hex string, as `hex [61 62]`, or `hex []` when empty,
+/// Write bytes as a hex string, as `0x[61 62]`, or `0x[]` when empty,
 /// as a script writes them.
 ///
 /// # Arguments
@@ -177,7 +177,7 @@ impl Value {
 ///
 /// Returns an error if the writing fails.
 pub(crate) fn fmt_hex(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
-    write!(f, "hex [")?;
+    write!(f, "0x[")?;
     for (i, byte) in bytes.iter().enumerate() {
         if i > 0 {
             write!(f, " ")?;
@@ -1123,7 +1123,7 @@ impl ValueExpr {
             return Ok(());
         }
         let mut first = true;
-        out.write_all(b"hex [")?;
+        out.write_all(b"0x[")?;
         for piece in &self.pieces {
             piece_bytes(piece, expectb, self.line)?.visit(
                 expectb,
@@ -2103,7 +2103,7 @@ fn piece_bytes<'a>(
     to_bytes(eval(piece, expectb, line)?, piece, expectb, line)
 }
 
-/// Write bytes in hex, as `hex [61 62]`.
+/// Write bytes in hex, as `0x[61 62]`.
 ///
 /// # Arguments
 ///
@@ -2119,7 +2119,7 @@ fn write_hex(
     bytes: BytesEv,
     expectb: &Expectb,
 ) -> Result<(), ExpectbExecutorError> {
-    out.write_all(b"hex [")?;
+    out.write_all(b"0x[")?;
     let mut first = true;
     bytes.visit(expectb, &mut |chunk| {
         for byte in chunk {
@@ -2247,7 +2247,7 @@ fn check_joinable(r: &mut Resolver, info: Info, line: usize) {
             line,
             "a number written alone has no size or byte order, so it can't \
              be sent or joined to bytes: give it a type, as 5 as u8, or \
-             write the bytes, as dec [5]",
+             write the bytes, as 0d[5]",
         ),
     }
 }

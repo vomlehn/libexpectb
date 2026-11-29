@@ -149,7 +149,7 @@ int main(void)
 	check(strstr(eb_error(), "Parse error") != NULL, "parse error message");
 
 	/* A script that matches the input and sends a reply */
-	script = eb_script_parse("expect \"hello\" hex [0d 0a]; send \"ok\";", 0);
+	script = eb_script_parse("expect \"hello\" 0x[0d 0a]; send \"ok\";", 0);
 	check(script != NULL, "good script parses");
 	check(eb_script_match_memory(script) > 0, "match memory");
 	eb_options_init(&options);

@@ -864,7 +864,7 @@ impl Num {
                 return Err(format!(
                     "{} has no size or byte order, so it can't be sent or \
                      joined to bytes: give it a type, as {} as u8, or \
-                     write the bytes, as dec [{}]",
+                     write the bytes, as 0d[{}]",
                     self, self, self
                 ))
             }

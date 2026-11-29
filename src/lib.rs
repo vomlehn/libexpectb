@@ -2658,7 +2658,7 @@ impl Expectb {
 pub(crate) fn hex_string(bytes: &[u8]) -> String {
     let bytes: Vec<String> =
         bytes.iter().map(|byte| format!("{:02x}", byte)).collect();
-    format!("hex [{}]", bytes.join(" "))
+    format!("0x[{}]", bytes.join(" "))
 }
 
 #[derive(Error, Debug)]
@@ -3065,7 +3065,7 @@ mod tests {
         for _ in 0..2 {
             run_on_fd(
                 "config output_ber = 0.01; config ber_seed = 9; \
-                 send hex [00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 \
+                 send 0x[00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 \
                  00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 \
                  00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 \
                  00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00];",
@@ -3121,7 +3121,7 @@ mod tests {
             ("p", Value::Pattern(std::sync::Arc::new(pattern))),
         ];
         let script = "expect $p; send $host; \
-                      if $n == 2 { send hex [21]; } \
+                      if $n == 2 { send 0x[21]; } \
                       $other = $host \"2\"; send $other;";
         let compiled =
             compile_with_options(script, &options, &variables).unwrap();
@@ -3545,7 +3545,7 @@ mod tests {
         let once = compile_xtce(script).unwrap().to_string();
         assert_eq!(compile_xtce(&once).unwrap().to_string(), once);
         assert!(
-            once.contains("pack ${/M/Msg} { Data = hex [61 62]; }"),
+            once.contains("pack ${/M/Msg} { Data = 0x[61 62]; }"),
             "{}",
             once
         );
@@ -3736,7 +3736,7 @@ mod tests {
         // are known, are stored in the name's own buffer; $y can't be, as
         // an unbounded capture has no longest length
         let compiled =
-            crate::parse::compile("$a = \"a\"; $b = $a $a hex [00];").unwrap();
+            crate::parse::compile("$a = \"a\"; $b = $a $a 0x[00];").unwrap();
         let mut wrong = Vec::new();
         compiled.allocating(&mut wrong);
         assert!(wrong.is_empty(), "{:?}", wrong);
@@ -3807,7 +3807,7 @@ mod tests {
         let (result, output) = run(cmds, vec![Some(b"Hx")]);
         match result {
             Err(ExpectbExecutorError::ExpectMismatch(expected, received)) => {
-                assert_eq!(expected, "^ hex [48 69]");
+                assert_eq!(expected, "^ 0x[48 69]");
                 assert_eq!(received, b"Hx".to_vec());
             }
             _ => panic!("Unexpected result {:?}", result),
@@ -3823,7 +3823,7 @@ mod tests {
         let (result, _) = run(cmds, vec![Some(b"H"), None]);
         match result {
             Err(ExpectbExecutorError::ExpectTimeout(expected, received)) => {
-                assert_eq!(expected, "hex [48 69]");
+                assert_eq!(expected, "0x[48 69]");
                 assert_eq!(received, b"H".to_vec());
             }
             _ => panic!("Unexpected result {:?}", result),
@@ -3908,10 +3908,10 @@ mod tests {
 
         assert_eq!(
             cmds.to_string(),
-            "match { try($_) hex [00] { send hex [a0]; } try($_) hex [0a:0f] { send hex [b0]; } \
-            try($_) hex [01 02] { send hex [c0]; } \
+            "match { try($_) 0x[00] { send 0x[a0]; } try($_) 0x[0a:0f] { send 0x[b0]; } \
+            try($_) 0x[01 02] { send 0x[c0]; } \
             otherwise { println \"no \\\\ match\\r\\n\"; exit failure; } } \
-            send hex [ff]; loop { print \"x\"; break; } loop {}"
+            send 0x[ff]; loop { print \"x\"; break; } loop {}"
         );
     }
 
@@ -3934,7 +3934,7 @@ mod tests {
         let (result, _) = run(cmds, vec![Some(b"Hx")]);
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Expected ^ hex [48 69] but received hex [48 78]"
+            "Expected ^ 0x[48 69] but received 0x[48 78]"
         );
     }
 
