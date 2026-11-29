@@ -51,7 +51,7 @@ pub fn match_cmd(
 /// The command with the largest program.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Largest {
-    /// The command's name, "expect" or "match"
+    /// The command's name, "expect", "match" or "interact"
     pub kind: &'static str,
     /// The line it starts on
     pub line: usize,
@@ -68,6 +68,10 @@ pub struct Budget {
     sizing: MatchSizing,
     /// The command with the largest program so far
     largest: Option<Largest>,
+    /// If the script has an interact, what the matchers of its room need,
+    /// for what the person types and what the I/O object sends: the most
+    /// any interact needs, as one room serves them all
+    interact: Option<(MatchSizing, MatchSizing)>,
     /// Warnings about the patterns, one line each
     warnings: Vec<String>,
     /// The variables given to the script whose values are numbers, which
@@ -92,6 +96,7 @@ impl Budget {
             limit,
             sizing: MatchSizing::default(),
             largest: None,
+            interact: None,
             warnings: Vec::new(),
             constants: Vec::new(),
         }
@@ -171,13 +176,67 @@ impl Budget {
         self.fits()
     }
 
-    /// Give the number of bytes the matcher needs.
+    /// Account for an interact's patterns, and say whether the script
+    /// still fits. Its programs are counted with the others, and its two
+    /// matchers, which it has as well as the script's, by the room the
+    /// largest interact's need.
+    ///
+    /// # Arguments
+    ///
+    /// * `line`    - The line it starts on
+    /// * `inputs`  - Its patterns on what the person types
+    /// * `outputs` - Its patterns on what the I/O object sends
+    ///
+    /// # Returns
+    ///
+    /// True if the script so far fits the limit, so the interact's
+    /// patterns should be compiled.
+    pub fn admit_interact(
+        &mut self,
+        line: usize,
+        inputs: &[&Pattern],
+        outputs: &[&Pattern],
+    ) -> bool {
+        let side = |horns: &[&Pattern]| {
+            MatchSizing::for_program(Program::size(horns), horns.len() as u64)
+        };
+        let (input, output) = (side(inputs), side(outputs));
+        self.sizing.insts = self
+            .sizing
+            .insts
+            .saturating_add(input.insts)
+            .saturating_add(output.insts);
+        for insts in [input.insts, output.insts] {
+            if self.largest.map_or(true, |largest| insts > largest.insts) {
+                self.largest = Some(Largest {
+                    kind: "interact",
+                    line,
+                    insts,
+                });
+            }
+        }
+        match &mut self.interact {
+            Some((i, o)) => {
+                i.most(&input);
+                o.most(&output);
+            }
+            None => self.interact = Some((input, output)),
+        }
+
+        self.fits()
+    }
+
+    /// Give the number of bytes the matcher needs: the script's, and the
+    /// two of an interact's room, if it has one.
     ///
     /// # Returns
     ///
     /// The number of bytes.
     pub fn bytes(&self) -> u64 {
-        self.sizing.bytes()
+        let interact = self
+            .interact
+            .map_or(0, |(i, o)| i.room_bytes().saturating_add(o.room_bytes()));
+        self.sizing.bytes().saturating_add(interact)
     }
 
     /// Say whether the script fits the limit.

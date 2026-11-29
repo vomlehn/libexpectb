@@ -281,9 +281,36 @@ pub struct RunRoom {
     /// What makes the script as a whole allocate while it runs, as
     /// --mem-alloc=parsing-only reports it
     pub notes: Vec<String>,
-    /// If the script has an interact, the most it holds back of what the
-    /// person types, and the most it keeps of what the I/O object sends
-    pub interact: Option<(Size, Size)>,
+    /// If the script has an interact, what the room for one needs
+    pub interact: Option<InteractNeeds>,
+}
+
+/// What the room an interact runs in needs, the most any of the script's
+/// interacts needs, so that one room serves them all.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InteractNeeds {
+    /// The most it holds back of what the person types
+    pub held: Size,
+    /// The most it keeps of what the I/O object sends
+    pub window: Size,
+    /// What the matcher of what the person types needs
+    pub input: crate::matcher::MatchSizing,
+    /// What the matcher of what the I/O object sends needs
+    pub output: crate::matcher::MatchSizing,
+}
+
+impl InteractNeeds {
+    /// Take, for each need, the larger of these and another's.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other interact's needs
+    fn most(&mut self, other: &InteractNeeds) {
+        self.held = self.held.most(other.held);
+        self.window = self.window.most(other.window);
+        self.input.most(&other.input);
+        self.output.most(&other.output);
+    }
 }
 
 impl RunRoom {
@@ -1616,13 +1643,12 @@ impl<'f> Resolver<'f> {
     ///
     /// # Arguments
     ///
-    /// * `held`   - The most it holds back of what the person types
-    /// * `window` - The most it keeps of what the I/O object sends
-    pub fn note_interact(&mut self, held: Size, window: Size) {
-        self.room.interact = Some(match self.room.interact {
-            Some((h, w)) => (h.most(held), w.most(window)),
-            None => (held, window),
-        });
+    /// * `needs` - What it needs
+    pub fn note_interact(&mut self, needs: InteractNeeds) {
+        match &mut self.room.interact {
+            Some(most) => most.most(&needs),
+            None => self.room.interact = Some(needs),
+        }
     }
 
     /// Say what to do when a procedure calls itself.

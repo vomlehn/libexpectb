@@ -1444,7 +1444,7 @@ impl Expectb {
     /// Make what an interact in the script needs while it runs, if it has
     /// one, so that it allocates nothing then.
     fn make_interact_room(&mut self) {
-        let Some((held, window)) = self.cmds.run_room().interact else {
+        let Some(needs) = self.cmds.run_room().interact else {
             return;
         };
         let limit = self.sizing_match_max().map(|n| n as u64);
@@ -1453,9 +1453,10 @@ impl Expectb {
             s.eval(limit, tty).map_or(default, |n| n as usize)
         };
         self.interact_room = Some(interact::InteractRoom::new(
-            &self.cmds.match_sizing(),
-            size(held, 0),
-            size(window, DEFAULT_MATCH_MAX),
+            &needs.input,
+            &needs.output,
+            size(needs.held, 0),
+            size(needs.window, DEFAULT_MATCH_MAX),
             self.buffer.size(),
         ));
     }
@@ -3157,6 +3158,42 @@ mod tests {
             let (result, output) = thread.join().unwrap();
             assert!(result.is_ok(), "{:?}", result);
             assert_eq!(output, b"yes");
+        }
+    }
+
+    #[test]
+    fn test_interact_match_memory() {
+        use crate::parse::{compile_with_limit, CompileError};
+        let bytes = |script: &str| {
+            compile_with_limit(script, None).unwrap().1.bytes()
+        };
+        let alone = bytes("expect \"ab\";");
+        let empty = bytes("expect \"ab\"; interact;");
+        let watching = bytes(
+            "expect \"ab\"; interact { input($_) \"~.\" { break; } \
+             output($_) \"login:\" { send \"me\"; } }",
+        );
+        // An interact's room has two matchers besides the script's, and
+        // its programs add to the rest
+        assert!(empty > alone, "{} {}", empty, alone);
+        assert!(watching > empty, "{} {}", watching, empty);
+        // One room serves every interact, sized for the largest
+        let twice = bytes(
+            "expect \"ab\"; interact { input($_) \"~.\" { break; } \
+             output($_) \"login:\" { send \"me\"; } } \
+             interact { input($_) \"~.\" { break; } }",
+        );
+        assert!(twice > watching && twice < 2 * watching - alone);
+        // A limit the script fits without the interact is too little
+        let over = compile_with_limit(
+            "expect \"ab\"; interact { input($_) \"~.\" { break; } }",
+            Some(alone),
+        );
+        match over {
+            Err(CompileError::MatchMemory(message)) => {
+                assert!(message.contains("--max-match-memory"), "{}", message)
+            }
+            other => panic!("{:?}", other.map(|_| ())),
         }
     }
 

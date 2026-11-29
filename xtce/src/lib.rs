@@ -439,7 +439,7 @@ impl Codec {
 /// string, an aggregate, an array, or a calibrated value.
 fn script_type(vt: &model::VType) -> Result<XtceType, String> {
     let order = |o: &model::Order, bits: i64| match (o, bits) {
-        (_, 8) => Ok(None),
+        (_, ..=8) => Ok(None),
         (model::Order::Be, _) => Ok(Some(Order::Be)),
         (model::Order::Le, _) => Ok(Some(Order::Le)),
         _ => Err(format!("{}: its byte order has no expectb type", vt.key)),
@@ -447,22 +447,7 @@ fn script_type(vt: &model::VType) -> Result<XtceType, String> {
     let num = |prim, order| Ok(XtceType::Num(NumType { prim, order }));
     match (vt.kind.as_str(), &vt.enc) {
         ("int", Encoding::Int(e)) if vt.calibrator.is_none() => {
-            let prim = match (e.bits, e.signed()) {
-                (8, false) => Prim::U8,
-                (16, false) => Prim::U16,
-                (32, false) => Prim::U32,
-                (64, false) => Prim::U64,
-                (8, true) => Prim::I8,
-                (16, true) => Prim::I16,
-                (32, true) => Prim::I32,
-                (64, true) => Prim::I64,
-                (bits, _) => {
-                    return Err(format!(
-                        "{}: {} bits has no expectb type",
-                        vt.key, bits
-                    ))
-                }
-            };
+            let prim = int_prim(vt, e.bits, e.signed())?;
             num(prim, order(&e.order, e.bits)?)
         }
         ("float", Encoding::Float(e)) if vt.calibrator.is_none() => {
@@ -478,25 +463,12 @@ fn script_type(vt: &model::VType) -> Result<XtceType, String> {
             };
             num(prim, order(&e.order, e.bits)?)
         }
-        ("bool", Encoding::Int(e)) if e.bits == 8 => num(Prim::Bool, None),
+        ("bool", Encoding::Int(e)) if (1..=64).contains(&e.bits) => {
+            num(Prim::Bool, None)
+        }
         // An enumeration is its value, an integer of its encoding's size
         ("enum", Encoding::Int(e)) => {
-            let prim = match (e.bits, e.signed()) {
-                (8, false) => Prim::U8,
-                (16, false) => Prim::U16,
-                (32, false) => Prim::U32,
-                (64, false) => Prim::U64,
-                (8, true) => Prim::I8,
-                (16, true) => Prim::I16,
-                (32, true) => Prim::I32,
-                (64, true) => Prim::I64,
-                (bits, _) => {
-                    return Err(format!(
-                        "{}: {} bits has no expectb type",
-                        vt.key, bits
-                    ))
-                }
-            };
+            let prim = int_prim(vt, e.bits, e.signed())?;
             num(prim, order(&e.order, e.bits)?)
         }
         // A string is its bytes, at most as many as it may hold
@@ -511,6 +483,64 @@ fn script_type(vt: &model::VType) -> Result<XtceType, String> {
             vt.key, kind
         )),
     }
+}
+
+/// Give a number that looks random, the same each time for the same
+/// input: SplitMix64's mixing of it.
+///
+/// # Arguments
+///
+/// * `x` - The input
+///
+/// # Returns
+///
+/// The number.
+fn mix(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Give the built-in integer type a script holds an XTCE integer as: the
+/// smallest of 8, 16, 32 and 64 bits that holds its encoding's, so that
+/// a field of 11 bits, as a CCSDS APID, is held as 16. The XTCE type
+/// still checks each value, so 2048 isn't an 11-bit APID.
+///
+/// # Arguments
+///
+/// * `vt`     - The XTCE type
+/// * `bits`   - Its encoding's size in bits
+/// * `signed` - True if it is signed
+///
+/// # Returns
+///
+/// The type.
+///
+/// # Errors
+///
+/// Returns a message for an integer of more than 64 bits.
+fn int_prim(
+    vt: &model::VType,
+    bits: i64,
+    signed: bool,
+) -> Result<Prim, String> {
+    Ok(match (bits, signed) {
+        (1..=8, false) => Prim::U8,
+        (9..=16, false) => Prim::U16,
+        (17..=32, false) => Prim::U32,
+        (33..=64, false) => Prim::U64,
+        (1..=8, true) => Prim::I8,
+        (9..=16, true) => Prim::I16,
+        (17..=32, true) => Prim::I32,
+        (33..=64, true) => Prim::I64,
+        (bits, _) => {
+            return Err(format!(
+                "{}: {} bits has no expectb type",
+                vt.key, bits
+            ))
+        }
+    })
 }
 
 /// Give the value tcs-dynxtce takes for one a script gives, of a type of
@@ -836,29 +866,88 @@ impl Xtce for Codec {
                 t.labels().iter().map(|(_, v)| *v).collect()
             })
             .collect();
-        let variants = labels.iter().map(Vec::len).max().unwrap_or(0).max(3);
+        // A field whose size another gives makes the container's vary,
+        // and a pattern is of fixed size
+        for slot in &slots {
+            let vt = self.mission.slot_type(*slot);
+            if tcs_xtce_model::compile::layout::fixed_bits(vt.model()).is_none()
+            {
+                return Err(format!(
+                    "its size isn't fixed: the size of {} varies",
+                    self.mission.path_of_slot(*slot)
+                ));
+            }
+        }
+        // Beyond all zeros and all ones, packings with values drawn at
+        // random, from a fixed seed, so that a field the codec works out
+        // from the others, as a CRC, checksum or parity bit, is seen to
+        // vary: a bit of it agrees across them all only by a chance of
+        // one in 2^(PACKINGS - 1)
+        const PACKINGS: usize = 64;
+        let variants =
+            labels.iter().map(Vec::len).max().unwrap_or(0).max(PACKINGS);
         let mut packed: Vec<Vec<u8>> = Vec::new();
         for k in 0..variants {
             let mut store = self.mission.store();
-            for (slot, labels) in slots.iter().zip(&labels) {
+            for (i, (slot, labels)) in slots.iter().zip(&labels).enumerate() {
                 let vt = self.mission.slot_type(*slot);
+                let random = || mix(((k as u64) << 32) | i as u64);
                 let text;
                 let bytes;
                 let datum = match (vt.kind(), &vt.model().enc) {
                     ("enum", _) => {
                         Datum::Enum(labels[k % labels.len()] as i128)
                     }
-                    ("bool", _) => Datum::Bool(k % 2 == 1),
+                    // Any value but 0 is true, so a boolean's bits are set
+                    // raw, as an integer's are
+                    ("bool", Encoding::Int(e)) => {
+                        let ones = (1i128 << e.bits) - 1;
+                        let n = match k {
+                            0 => 0,
+                            1 => ones,
+                            _ => random() as i128 & ones,
+                        };
+                        store
+                            .set_raw(*slot, Datum::Int(n))
+                            .map_err(|e| e.to_string())?;
+                        continue;
+                    }
+                    // 0.0 and the NaN whose bits are all ones differ in
+                    // every bit, as an integer's zeros and ones do
+                    ("float", Encoding::Float(e)) => {
+                        let bits = match k {
+                            0 => 0,
+                            1 => u64::MAX,
+                            _ => random(),
+                        };
+                        Datum::Float(match e.bits {
+                            32 => f32::from_bits(bits as u32) as f64,
+                            _ => f64::from_bits(bits),
+                        })
+                    }
                     ("int", Encoding::Int(e)) => {
-                        Datum::Int(match (k % 2 == 1, e.signed()) {
-                            (false, _) => 0,
-                            (true, true) => -1,
-                            (true, false) => (1i128 << e.bits) - 1,
+                        let ones = (1i128 << e.bits) - 1;
+                        let n = match k {
+                            0 => 0,
+                            1 => ones,
+                            _ => random() as i128 & ones,
+                        };
+                        // A signed field's top bit is its sign
+                        let top = 1i128 << (e.bits - 1);
+                        Datum::Int(match e.signed() && n & top != 0 {
+                            true => n - (1i128 << e.bits),
+                            false => n,
                         })
                     }
                     ("binary", Encoding::Binary(e)) => {
-                        let fill = if k % 2 == 1 { 0xff } else { 0 };
-                        bytes = vec![fill; (e.bits as usize).div_ceil(8)];
+                        let n = (e.bits as usize).div_ceil(8);
+                        bytes = (0..n)
+                            .map(|j| match k {
+                                0 => 0,
+                                1 => 0xff,
+                                _ => mix(random() ^ j as u64) as u8,
+                            })
+                            .collect::<Vec<u8>>();
                         Datum::Binary(&bytes)
                     }
                     ("string", Encoding::String(e)) => {
@@ -945,12 +1034,14 @@ impl Xtce for Codec {
         Ok((name, names))
     }
 
+    /// Bytes that aren't the container are a normal outcome as a script
+    /// runs, so the message is left empty, which allocates nothing.
     fn check(&mut self, container: XtceId, bytes: &[u8]) -> Result<(), String> {
         let node = self.container_of(container)?;
         self.mission
             .unpack(node, bytes, &mut self.scratch)
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(|_| String::new())
     }
 
     fn field(
@@ -1201,6 +1292,76 @@ mod tests {
             "{}",
             logged
         );
+    }
+
+    #[test]
+    fn test_packets() {
+        // Packets back to back on a stream, each matched from the start of
+        // what is left with ^, and read: an 11-bit APID, signed, little-
+        // endian, float and boolean fields, and a CRC; then one whose CRC
+        // is wrong, which isn't the container
+        let packets =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("packets.xtce");
+        let (sent, logged) = run_logged(
+            &packets,
+            "space_system ${/S} { \
+                 $c: Checked = { Spare = 0; Value = 0x1234; }; send $c; \
+                 $n = 0; \
+                 loop { \
+                     match within 1 { \
+                         try($h) ^ ${Hk} { println \"Hk \" $h.APID \" \" \
+                             $h.Temp \" \" $h.Uptime \" \" $h.Volts \" \" \
+                             $h.Heater; } \
+                         try($k) ^ ${Checked} { println \"Checked \" \
+                             $k.Value; } \
+                     } \
+                     $n += 1; \
+                     if $n == 3 { break; } \
+                 } \
+                 $b: Checked = expect within 1; \
+                 if $b == nomatch { println \"bad CRC\"; } \
+             }",
+            &[
+                0x00, 0x03, 0x00, 0x04, 0x12, 0x34, 0x2f, 0xc4, // Checked
+                0x00, 0x01, 0x00, 0x0b, 0xff, 0xf4, 0x04, 0x03, 0x02, 0x01,
+                0x40, 0x50, 0x00, 0x00, 0x01, // Hk, Heater 1
+                0x00, 0x01, 0x00, 0x0b, 0x00, 0x07, 0x01, 0x00, 0x00, 0x00,
+                0xbf, 0xc0, 0x00, 0x00, 0xff, // Hk, Heater 0xff
+                0x00, 0x03, 0x00, 0x04, 0x12, 0x34, 0x00, 0x00, // bad CRC
+            ],
+        );
+        // What the script built is what came first
+        assert_eq!(sent, [0x00, 0x03, 0x00, 0x04, 0x12, 0x34, 0x2f, 0xc4]);
+        assert_eq!(
+            logged,
+            "Checked 4660\nHk 1 -12 16909060 3.25 true\n\
+             Hk 1 7 1 -1.5 true\nbad CRC\n"
+        );
+    }
+
+    #[test]
+    fn test_packet_patterns() {
+        // The bits a container's pattern fixes are those the XTCE fixes:
+        // a CRC, a float and a boolean, which any value but 0 makes true,
+        // are free, as the spare bits are
+        let packets =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("packets.xtce");
+        let codec = XtceDoc::read(&std::fs::read(&packets).unwrap())
+            .unwrap()
+            .codec();
+        let (checked, _) = codec.container(None, "/S/Checked").unwrap();
+        let pattern = codec.pattern(checked).unwrap();
+        assert_eq!(pattern[..4], [(0, 0x07), (3, 0xff), (0, 0xff), (4, 0xff)]);
+        assert!(pattern[4..].iter().all(|(_, mask)| *mask == 0));
+        let (hk, _) = codec.container(None, "/S/Hk").unwrap();
+        let pattern = codec.pattern(hk).unwrap();
+        assert_eq!(pattern[..4], [(0, 0x07), (1, 0xff), (0, 0xff), (11, 0xff)]);
+        assert!(pattern[4..].iter().all(|(_, mask)| *mask == 0));
+        // A container whose size another field gives can't be one, and
+        // the error says which field
+        let (event, _) = codec.container(None, "/S/Event").unwrap();
+        let e = codec.pattern(event).unwrap_err();
+        assert!(e.contains("/S/Note"), "{}", e);
     }
 
     #[test]

@@ -1,0 +1,121 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Packets of a CCSDS-like kind, for the tests of matching and reading
+     containers: a header of a 5-bit spare field, an 11-bit APID and a
+     length field, then one of three packets, told apart by APID:
+
+     Hk       APID 1   a signed 16-bit Temp, a little-endian 32-bit
+                       Uptime, a 32-bit float Volts and an 8-bit
+                       boolean Heater
+     Event    APID 2   a NoteSize and a Note of that many bytes, so its
+                       size varies
+     Checked  APID 3   a 16-bit Value and a CRC-16 of the packet -->
+<SpaceSystem xmlns="http://www.omg.org/spec/XTCE/20250214" name="S">
+  <TelemetryMetaData>
+    <ParameterTypeSet>
+      <IntegerParameterType name="U5" signed="false">
+        <IntegerDataEncoding sizeInBits="5"/>
+      </IntegerParameterType>
+      <IntegerParameterType name="U8" signed="false">
+        <IntegerDataEncoding sizeInBits="8"/>
+      </IntegerParameterType>
+      <IntegerParameterType name="U11" signed="false">
+        <IntegerDataEncoding sizeInBits="11"/>
+      </IntegerParameterType>
+      <IntegerParameterType name="U16" signed="false">
+        <IntegerDataEncoding sizeInBits="16"/>
+      </IntegerParameterType>
+      <IntegerParameterType name="I16" signed="true">
+        <IntegerDataEncoding sizeInBits="16" encoding="twosComplement"/>
+      </IntegerParameterType>
+      <IntegerParameterType name="U32LE" signed="false">
+        <IntegerDataEncoding sizeInBits="32"
+          byteOrder="leastSignificantByteFirst"/>
+      </IntegerParameterType>
+      <FloatParameterType name="F32">
+        <FloatDataEncoding sizeInBits="32"/>
+      </FloatParameterType>
+      <BooleanParameterType name="Flag">
+        <IntegerDataEncoding sizeInBits="8"/>
+      </BooleanParameterType>
+      <BinaryParameterType name="NoteType">
+        <BinaryDataEncoding>
+          <SizeInBits>
+            <DynamicValue>
+              <ParameterInstanceRef parameterRef="NoteSize"/>
+              <LinearAdjustment slope="8"/>
+            </DynamicValue>
+          </SizeInBits>
+        </BinaryDataEncoding>
+      </BinaryParameterType>
+    </ParameterTypeSet>
+    <ParameterSet>
+      <Parameter name="Spare" parameterTypeRef="U5"/>
+      <Parameter name="APID" parameterTypeRef="U11"/>
+      <Parameter name="Length" parameterTypeRef="U16">
+        <AncillaryDataSet>
+          <AncillaryData name="tcs-xtce.length">0</AncillaryData>
+        </AncillaryDataSet>
+      </Parameter>
+      <Parameter name="Temp" parameterTypeRef="I16"/>
+      <Parameter name="Uptime" parameterTypeRef="U32LE"/>
+      <Parameter name="Volts" parameterTypeRef="F32"/>
+      <Parameter name="Heater" parameterTypeRef="Flag"/>
+      <Parameter name="NoteSize" parameterTypeRef="U8"/>
+      <Parameter name="Note" parameterTypeRef="NoteType"/>
+      <Parameter name="Value" parameterTypeRef="U16"/>
+      <Parameter name="Crc" parameterTypeRef="U16"/>
+    </ParameterSet>
+    <ContainerSet>
+      <SequenceContainer name="Header" abstract="true">
+        <EntryList>
+          <ParameterRefEntry parameterRef="Spare"/>
+          <ParameterRefEntry parameterRef="APID"/>
+          <ParameterRefEntry parameterRef="Length"/>
+        </EntryList>
+      </SequenceContainer>
+      <SequenceContainer name="Hk">
+        <EntryList>
+          <ParameterRefEntry parameterRef="Temp"/>
+          <ParameterRefEntry parameterRef="Uptime"/>
+          <ParameterRefEntry parameterRef="Volts"/>
+          <ParameterRefEntry parameterRef="Heater"/>
+        </EntryList>
+        <BaseContainer containerRef="Header">
+          <RestrictionCriteria>
+            <Comparison parameterRef="APID" value="1"/>
+          </RestrictionCriteria>
+        </BaseContainer>
+      </SequenceContainer>
+      <SequenceContainer name="Event">
+        <EntryList>
+          <ParameterRefEntry parameterRef="NoteSize"/>
+          <ParameterRefEntry parameterRef="Note"/>
+        </EntryList>
+        <BaseContainer containerRef="Header">
+          <RestrictionCriteria>
+            <Comparison parameterRef="APID" value="2"/>
+          </RestrictionCriteria>
+        </BaseContainer>
+      </SequenceContainer>
+      <SequenceContainer name="Checked">
+        <BinaryEncoding>
+          <ErrorDetectCorrect>
+            <CRC width="16" parameterRef="Crc">
+              <Polynomial>1021</Polynomial>
+              <InitRemainder>FFFF</InitRemainder>
+            </CRC>
+          </ErrorDetectCorrect>
+        </BinaryEncoding>
+        <EntryList>
+          <ParameterRefEntry parameterRef="Value"/>
+          <ParameterRefEntry parameterRef="Crc"/>
+        </EntryList>
+        <BaseContainer containerRef="Header">
+          <RestrictionCriteria>
+            <Comparison parameterRef="APID" value="3"/>
+          </RestrictionCriteria>
+        </BaseContainer>
+      </SequenceContainer>
+    </ContainerSet>
+  </TelemetryMetaData>
+</SpaceSystem>

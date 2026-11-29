@@ -174,7 +174,8 @@ impl InteractRoom {
     ///
     /// # Arguments
     ///
-    /// * `sizing` - What its matchers need
+    /// * `input`  - What the matcher of what is typed needs
+    /// * `output` - What the matcher of what the I/O object sends needs
     /// * `held`   - The most it holds back of what is typed
     /// * `window` - The most it keeps of what the I/O object sends
     /// * `read`   - The size of a read
@@ -183,14 +184,15 @@ impl InteractRoom {
     ///
     /// The room.
     pub fn new(
-        sizing: &crate::matcher::MatchSizing,
+        input: &crate::matcher::MatchSizing,
+        output: &crate::matcher::MatchSizing,
         held: usize,
         window: usize,
         read: usize,
     ) -> InteractRoom {
         InteractRoom {
-            input: crate::matcher::Matcher::new(sizing),
-            output: crate::matcher::Matcher::new(sizing),
+            input: crate::matcher::Matcher::new(input),
+            output: crate::matcher::Matcher::new(output),
             held: Vec::with_capacity(held.max(1)),
             window: vec![0; window.max(1)],
             window_count: 0,
@@ -520,7 +522,12 @@ impl Interact {
         }
         r.leave_loop();
         r.leave_interact(clauses);
-        r.note_interact(held, window);
+        r.note_interact(crate::resolve::InteractNeeds {
+            held,
+            window,
+            input: Self::prog_sizing(&self.input_prog),
+            output: Self::prog_sizing(&self.output_prog),
+        });
     }
 
     /// Give the blocks of commands inside the interact.
@@ -544,19 +551,34 @@ impl Interact {
         blocks
     }
 
-    /// Work out what the matchers need for the interact and its clauses.
+    /// Work out what a matcher needs to run one of the interact's own
+    /// programs.
+    ///
+    /// # Arguments
+    ///
+    /// * `prog` - The program
+    ///
+    /// # Returns
+    ///
+    /// The sizing.
+    fn prog_sizing(
+        prog: &crate::nfa::Program,
+    ) -> crate::matcher::MatchSizing {
+        crate::matcher::MatchSizing::for_program(
+            prog.insts().len() as u64,
+            prog.horns() as u64,
+        )
+    }
+
+    /// Work out what the script's matcher needs for the expects and
+    /// matches in the clauses. The interact's own programs run on the
+    /// matchers of its room, which resolving it sizes.
     ///
     /// # Returns
     ///
     /// The sizing.
     pub(crate) fn match_sizing(&self) -> crate::matcher::MatchSizing {
         let mut sizing = crate::matcher::MatchSizing::default();
-        for prog in [&self.input_prog, &self.output_prog] {
-            sizing.combine(&crate::matcher::MatchSizing::for_program(
-                prog.insts().len() as u64,
-                prog.horns() as u64,
-            ));
-        }
         for block in self.blocks() {
             sizing.combine(&block.match_sizing());
         }

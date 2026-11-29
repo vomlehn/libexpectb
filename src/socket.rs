@@ -31,7 +31,7 @@ impl<'input> Socket {
         const EMPTY: &str = "";
 
         // Start with the attributes of the socket
-        let address_family = if attributes.len() <= 0 {
+        let address_family = if attributes.is_empty() {
             EMPTY
         } else {
             attributes[0]

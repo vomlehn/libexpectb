@@ -230,7 +230,8 @@ impl Pattern {
     }
 
     /// Give the XTCE container a pattern is, if it is just one, once
-    /// resolved, so that what it matches has the container's type.
+    /// resolved, so that what it matches has the container's type. `^`
+    /// and `$` around it match no bytes, so `^ ${C}` is the container too.
     ///
     /// # Returns
     ///
@@ -239,7 +240,15 @@ impl Pattern {
         match self {
             Pattern::Xtce(x, Some(_)) => Some(x.id),
             Pattern::Group(sub) => sub.container(),
-            Pattern::Concat(parts) if parts.len() == 1 => parts[0].container(),
+            Pattern::Concat(parts) => {
+                let mut rest = parts
+                    .iter()
+                    .filter(|p| !matches!(p, Pattern::Start | Pattern::End));
+                match (rest.next(), rest.next()) {
+                    (Some(only), None) => only.container(),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }

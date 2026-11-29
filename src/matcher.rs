@@ -59,6 +59,18 @@ impl MatchSizing {
         self.max_horns = self.max_horns.max(other.max_horns);
     }
 
+    /// Take, for each measure, the larger of these and another's, for a
+    /// matcher that runs either's program at a time.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other sizing
+    pub fn most(&mut self, other: &MatchSizing) {
+        self.insts = self.insts.max(other.insts);
+        self.max_insts = self.max_insts.max(other.max_insts);
+        self.max_horns = self.max_horns.max(other.max_horns);
+    }
+
     /// Work out how many bytes the matcher needs: the programs, the
     /// thread lists and closure stack for the largest program, the record
     /// of each horn's match and the tail of bytes looked at.
@@ -67,7 +79,19 @@ impl MatchSizing {
     ///
     /// The number of bytes, saturating rather than overflowing.
     pub fn bytes(&self) -> u64 {
-        let programs = self.insts.saturating_mul(size_of::<Inst>() as u64);
+        self.insts
+            .saturating_mul(size_of::<Inst>() as u64)
+            .saturating_add(self.room_bytes())
+    }
+
+    /// Work out how many bytes a matcher needs besides the programs: the
+    /// thread lists and closure stack for the largest program, the record
+    /// of each horn's match and the tail of bytes looked at.
+    ///
+    /// # Returns
+    ///
+    /// The number of bytes, saturating rather than overflowing.
+    pub fn room_bytes(&self) -> u64 {
         let threads = self
             .max_insts
             .saturating_mul(THREAD_BYTES_PER_INST)
@@ -75,8 +99,7 @@ impl MatchSizing {
         let horns = self
             .max_horns
             .saturating_mul(size_of::<Option<(u64, u64)>>() as u64);
-        programs
-            .saturating_add(threads)
+        threads
             .saturating_add(horns)
             .saturating_add(TAIL_SIZE as u64)
     }

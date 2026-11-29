@@ -1793,11 +1793,8 @@ mod test {
 
     #[test]
     fn test_lexer_comment() {
-        let lexer = Lexer::new("# This is a comment\n");
-        for _token in lexer {
-            panic!("There shouldn't be aything in lexer");
-        }
-        println!("Reached EOF");
+        let mut lexer = Lexer::new("# This is a comment\n");
+        assert!(lexer.next().is_none(), "a comment gives no tokens");
     }
 
     #[test]

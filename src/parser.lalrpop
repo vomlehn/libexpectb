@@ -312,6 +312,7 @@ BreakCmd: Result<Box<dyn Cmd>, ParsingError> = {
 InteractCmd: Result<Box<dyn Cmd>, ParsingError> = {
     <i:InteractExpr>=>Ok(Box::new(i?)),
     <loc:@L> Interact <options:MatchOpts> Semicolon=>{
+        budget.borrow_mut().admit_interact(loc.lineno(), &[], &[]);
         let options = MatchOptions { line: loc.lineno(), ..options };
         Ok(Box::new(InteractCommand::new(options, Vec::new(), Vec::new(),
                                          None, None)))
@@ -322,8 +323,17 @@ InteractExpr: Result<InteractCommand, ParsingError> = {
     <loc:@L> Interact <options:MatchOpts> LBrace <clauses:InteractClause*>
         <ends:InteractEndClause*> RBrace=>? {
         let options = MatchOptions { line: loc.lineno(), ..options };
+        let watching = |which: &str| -> Vec<&Pattern> {
+            clauses.iter()
+                .filter(|(_, side, ..)| *side == which)
+                .map(|(_, _, _, pattern, _)| pattern)
+                .collect()
+        };
+        let fits = budget.borrow_mut().admit_interact(
+            loc.lineno(), &watching("input"), &watching("output"));
         let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
         for (cloc, side, name, pattern, cmds) in clauses {
+            let pattern = if fits { pattern } else { Pattern::empty() };
             let cmds = match cmds {
                 Ok(cmds) => cmds,
                 Err(e) => return Ok(Err(e)),
