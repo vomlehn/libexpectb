@@ -1947,6 +1947,41 @@ fn tries_max_len(r: &Resolver, tries: &[Try]) -> Option<Size> {
     })
 }
 
+/// Warn of a match with more than one try of an XTCE container, any of
+/// which searches, as a pattern does without `^`. When packets come one
+/// after another on a stream, the first try written that matches what
+/// came wins, as in expect(1), even if what it matches is a later
+/// packet, and the packets before it are lost; `^ ${C}` matches each
+/// where the last ended.
+///
+/// # Arguments
+///
+/// * `r`     - The resolver
+/// * `line`  - The line the match starts on
+/// * `tries` - Its tries, resolved
+fn warn_searching_containers(r: &mut Resolver, line: usize, tries: &[Try]) {
+    let containers: Vec<&Pattern> = tries
+        .iter()
+        .map(|t| &t.pattern)
+        .filter(|p| p.container().is_some())
+        .collect();
+    let searching = containers.iter().filter(|p| !p.anchored()).count();
+    if containers.len() > 1 && searching > 0 {
+        r.warn(
+            line,
+            &format!(
+                "this match has {} tries of XTCE containers, {} of them \
+                 searching what came: when packets come one after another, \
+                 the first try that matches any of them wins, and the \
+                 packets before it are lost; start each with ^, as \
+                 ^ ${{C}}, to match each where the last ended",
+                containers.len(),
+                searching
+            ),
+        );
+    }
+}
+
 /// Wait for input that some try's pattern matches, then execute the
 /// commands of the first try that matched.
 #[derive(Clone)]
@@ -2168,6 +2203,7 @@ impl Match {
             r.note_peek(max, line);
         }
         self.anchored = self.tries.iter().all(|t| t.pattern.anchored());
+        warn_searching_containers(r, line, &self.tries);
         let limit = self.options.max;
         let (value, window) = limit.sizes(max_len, self.anchored);
         self.keep = value;

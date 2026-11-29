@@ -1365,6 +1365,44 @@ mod tests {
     }
 
     #[test]
+    fn test_searching_containers_warn() {
+        // A match with more than one container, any of which searches,
+        // is warned of; with each anchored by ^, or with one alone, it
+        // isn't
+        let packets =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("packets.xtce");
+        let codec = XtceDoc::read(&std::fs::read(&packets).unwrap())
+            .unwrap()
+            .codec();
+        let warnings = |tries: &str| {
+            compile_with_xtce(
+                &format!(
+                    "space_system ${{/S}} {{\nmatch {{ {} timeout {{ }} }}\n}}",
+                    tries
+                ),
+                &CompileOptions::default(),
+                &Functions::builtin(),
+                &[],
+                Some(&codec),
+            )
+            .unwrap_or_else(|e| panic!("{}", e))
+            .warnings
+        };
+        let warned = warnings("try($h) ${Hk} { } try($k) ^ ${Checked} { }");
+        assert_eq!(warned.len(), 1, "{:?}", warned);
+        assert!(warned[0].starts_with("line 2: warning:"), "{}", warned[0]);
+        assert!(warned[0].contains("2 tries of XTCE containers, 1 of"));
+        assert!(warned[0].contains("^ ${C}"), "{}", warned[0]);
+        for quiet in [
+            "try($h) ^ ${Hk} { } try($k) ^ ${Checked} { }",
+            "try($h) ${Hk} { }",
+            "try($h) ${Hk} { } try($k) hex [00 03] { }",
+        ] {
+            assert!(warnings(quiet).is_empty(), "{}", quiet);
+        }
+    }
+
+    #[test]
     fn test_whole_value_errors() {
         // An aggregate isn't a value, and an array is set from an array
         // of as many
