@@ -1326,6 +1326,33 @@ impl Expectb {
 
     /// Stop capturing: what is captured is the winner's match, or, if
     /// nothing matched, what came, the newest within the window.
+    /// Say whether what was captured, once a try has won, is the XTCE
+    /// container its pattern is: bytes can match a container's pattern
+    /// without being one, as a packet whose CRC is wrong does.
+    ///
+    /// # Arguments
+    ///
+    /// * `container` - The container's handle
+    /// * `line`      - The line of the command, for an error
+    ///
+    /// # Returns
+    ///
+    /// True if the bytes decode as the container.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the script has no XTCE to check with.
+    pub(crate) fn captured_decodes(
+        &mut self,
+        container: crate::xtce::XtceId,
+        line: usize,
+    ) -> Result<bool, ExpectbExecutorError> {
+        let mut xtce = self.take_xtce(line)?;
+        let decodes = xtce.check(container, &self.capture).is_ok();
+        self.put_xtce(xtce);
+        Ok(decodes)
+    }
+
     pub(crate) fn end_capture(&mut self) {
         self.capturing = false;
         if !self.capture_matched {

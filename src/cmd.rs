@@ -1570,11 +1570,39 @@ impl Expect {
         expectb.end_capture();
         let outcome = outcome?;
         let kind = match outcome.winner {
+            Some(_) if !self.decodes(expectb)? => BytesKind::NoMatch,
             Some(_) => BytesKind::Bytes,
             None => unmatched_kind(expectb, &outcome),
         };
         expectb.store_capture(slot, kind);
         Ok(())
+    }
+
+    /// Say whether what the expect matched, if its pattern is an XTCE
+    /// container, decodes as one: a packet whose CRC is wrong matches the
+    /// pattern without being the container.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script, with what matched captured
+    ///
+    /// # Returns
+    ///
+    /// True if it decodes, or the pattern isn't a container.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the script has no XTCE to check with.
+    fn decodes(
+        &self,
+        expectb: &mut Expectb,
+    ) -> Result<bool, ExpectbExecutorError> {
+        match self.compiled.pattern.container() {
+            Some(container) => {
+                expectb.captured_decodes(container, self.options.line)
+            }
+            None => Ok(true),
+        }
     }
 }
 
@@ -1626,6 +1654,11 @@ impl Cmd for Expect {
         }
 
         let keep = self.keep(expectb);
+        // What an XTCE container matches is kept, to check it decodes
+        let container = self.compiled.pattern.container().is_some();
+        if container {
+            expectb.start_capture(keep);
+        }
         let outcome = match_with(
             expectb,
             &self.compiled.program,
@@ -1633,9 +1666,14 @@ impl Cmd for Expect {
             |_| &self.compiled.pattern,
             &self.options,
             keep,
-        )?;
+        );
+        if container {
+            expectb.end_capture();
+        }
+        let outcome = outcome?;
         match outcome.winner {
-            Some(_) => Ok(false),
+            Some(_) if self.decodes(expectb)? => Ok(false),
+            Some(_) => Err(self.failure(expectb, &outcome)),
             None => Err(self.failure(expectb, &outcome)),
         }
     }
@@ -4839,7 +4877,9 @@ fn run_clauses(
         || ends.keep
         || before.as_deref().is_some_and(|b| b.keep)
         || after.as_deref().is_some_and(|a| a.keep)
-        || (0..horns.len()).any(|i| horns.at(i).capture.is_some());
+        || (0..horns.len()).any(|i| horns.at(i).capture.is_some())
+        // A container's match is checked to decode, so it is kept too
+        || (0..horns.len()).any(|i| horns.at(i).pattern.container().is_some());
     // expect_before's and expect_after's tries are matched with the
     // command's own, so what is kept is for all of them
     let (mut max_len, mut anchored) = sizes;
@@ -4863,7 +4903,19 @@ fn run_clauses(
         expectb.end_capture();
     }
     let outcome = outcome?;
-    let kind = match outcome.winner {
+    // A try of an XTCE container wins only if what it matched decodes as
+    // the container: a packet whose CRC is wrong matches the pattern but
+    // isn't one. Its bytes are taken, and it is as if nothing matched,
+    // so otherwise runs with them
+    let mut winner = outcome.winner;
+    if let Some(horn) = winner {
+        if let Some(container) = horns.at(horn).pattern.container() {
+            if !expectb.captured_decodes(container, options.line)? {
+                winner = None;
+            }
+        }
+    }
+    let kind = match winner {
         Some(_) => BytesKind::Bytes,
         None => unmatched_kind(expectb, &outcome),
     };
@@ -4873,7 +4925,7 @@ fn run_clauses(
         expectb.store_capture(slot, kind);
     }
 
-    if let Some(horn) = outcome.winner {
+    if let Some(horn) = winner {
         let one_try = horns.at(horn);
         if let Some(name) = &one_try.capture {
             expectb.store_capture(name.slot, BytesKind::Bytes);
@@ -4920,7 +4972,7 @@ fn run_clauses(
             let left = clause.execute(expectb, kind)?;
             Ok(Ran::Done(left))
         }
-        None => Ok(Ran::Unhandled(outcome)),
+        None => Ok(Ran::Unhandled(Outcome { winner, ..outcome })),
     }
 }
 

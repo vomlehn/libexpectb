@@ -5,6 +5,8 @@ edition = "2021"
 authors = ["David VomLehn"]
 license = "MIT OR Apache-2.0"
 description = "The Python interface to libexpectb: the expectb package"
+# Not published on crates.io: expectb is used from its checkout.
+publish = false
 
 # The extension module, expectb.expectb_native, inside the expectb package,
 # whose __init__.py gives its names. It uses Python's stable ABI, so one

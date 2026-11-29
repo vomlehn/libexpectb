@@ -4,7 +4,10 @@ version = "0.1.0"
 edition = "2021"
 authors = ["David VomLehn"]
 license = "MIT OR Apache-2.0"
+readme = "README.md"
 description = "Reads XTCE documents for libexpectb's scripts, with tcs-xtce's run-time codec"
+# Not published on crates.io: expectb is used from its checkout.
+publish = false
 
 [dependencies]
 libexpectb = { path = ".." }

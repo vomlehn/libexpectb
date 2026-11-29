@@ -12,6 +12,7 @@ name = "expectb"
 version = "0.1.0"
 description = "Run expectb scripts, which hold byte-level conversations over sockets, serial lines and other I/O"
 requires-python = ">=3.10"
+readme = "README.md"
 license = "MIT OR Apache-2.0"
 authors = [{ name = "David VomLehn" }]
 

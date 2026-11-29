@@ -5,6 +5,8 @@ edition = "2021"
 authors = ["David VomLehn"]
 license = "MIT OR Apache-2.0"
 description = "The C and C++ interface to libexpectb: libexpectb.so and expectb.h"
+# Not published on crates.io: expectb is used from its checkout.
+publish = false
 
 # The library is called expectb, so that it is built as libexpectb.so and
 # libexpectb.a, which C and C++ programs link with -lexpectb

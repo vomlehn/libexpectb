@@ -492,16 +492,23 @@ fn script_type(vt: &model::VType) -> Result<XtceType, String> {
 ///
 /// # Arguments
 ///
-/// * `error` - The codec's error
+/// * `mission` - The mission the error is of, which holds the names
+/// * `error`   - The codec's error, which holds the field's number
 ///
 /// # Returns
 ///
 /// The error.
-fn codec_error(error: &tcs_dynxtce::RunError) -> XtceError {
-    // tcs-dynxtce's message names the field itself for now; once its
-    // errors carry the field's id rather than a copy of its name, the
-    // name is looked up in the mission here
-    XtceError::new(error)
+fn codec_error(mission: &Mission, error: &tcs_dynxtce::RunError) -> XtceError {
+    match error {
+        // The error holds the field's number, looked up in the mission,
+        // as Mission::describe does, but written in place
+        tcs_dynxtce::RunError::Packet(e) => XtceError::new(format_args!(
+            "{}: {}",
+            mission.field_name(e),
+            e.error
+        )),
+        other => XtceError::new(other),
+    }
 }
 
 /// Give a number that looks random, the same each time for the same
@@ -846,7 +853,7 @@ impl Xtce for Codec {
                 &self.store,
                 self.out.get_mut().unwrap_or_else(|e| e.into_inner()),
             )
-            .map_err(|e| codec_error(&e))?;
+            .map_err(|e| codec_error(&self.mission, &e))?;
         out.clear();
         out.extend_from_slice(packed);
         Ok(())
@@ -1067,7 +1074,7 @@ impl Xtce for Codec {
         libexpectb::alloc::handling_error(|| {
             mission.unpack(node, bytes, scratch).map(|_| ())
         })
-        .map_err(|e| codec_error(&e))
+        .map_err(|e| codec_error(mission, &e))
     }
 
     fn field(
@@ -1084,7 +1091,7 @@ impl Xtce for Codec {
         libexpectb::alloc::handling_error(|| {
             mission
                 .unpack(node, bytes, scratch)
-                .map_err(|e| codec_error(&e))
+                .map_err(|e| codec_error(mission, &e))
         })?;
         // Only this entry is read, so only it is cleared of the last
         // container's value
@@ -1107,7 +1114,7 @@ impl Xtce for Codec {
         libexpectb::alloc::handling_error(|| {
             mission
                 .unpack(node, bytes, scratch)
-                .map_err(|e| codec_error(&e))
+                .map_err(|e| codec_error(mission, &e))
         })?;
         self.store.commit(&self.scratch).map_err(XtceError::new)
     }
@@ -1343,7 +1350,7 @@ mod tests {
                              $h.Temp \" \" $h.Uptime \" \" $h.Volts \" \" \
                              $h.Heater; } \
                          try($k) ^ ${Checked} { println \"Checked \" \
-                             $k.Value; } \
+                             $k.Value \" \" $k.Length \" \" $k.Crc; } \
                      } \
                      $n += 1; \
                      if $n == 3 { break; } \
@@ -1364,9 +1371,84 @@ mod tests {
         assert_eq!(sent, [0x00, 0x03, 0x00, 0x04, 0x12, 0x34, 0x2f, 0xc4]);
         assert_eq!(
             logged,
-            "Checked 4660\nHk 1 -12 16909060 3.25 true\n\
+            "Checked 4660 4 12228\nHk 1 -12 16909060 3.25 true\n\
              Hk 1 7 1 -1.5 true\nbad CRC\n"
         );
+    }
+
+    #[test]
+    fn test_match_packet_that_doesnt_decode() {
+        // A packet that matches a container's pattern but doesn't decode,
+        // as one whose CRC is wrong, doesn't run its try: its bytes are
+        // taken and otherwise runs with them, and the packet after it is
+        // matched; an assigned match is nomatch
+        let packets =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("packets.xtce");
+        let bad = [0x00, 0x03, 0x00, 0x04, 0x12, 0x34, 0x00, 0x00];
+        let good = [0x00, 0x03, 0x00, 0x04, 0x12, 0x34, 0x2f, 0xc4];
+        let mut input = bad.to_vec();
+        input.extend(good);
+        input.extend(bad);
+        input.extend(bad);
+        let (_, logged) = run_logged(
+            &packets,
+            "space_system ${/S} { \
+                 loop { \
+                     match within 1 { \
+                         try($k) ^ ${Checked} { println \"Checked \" \
+                             $k.Value; break; } \
+                         otherwise($o) { println \"otherwise \" $o; } \
+                     } \
+                 } \
+                 $m = match within 1 { \
+                     try($k) ^ ${Checked} { println \"ran\"; } \
+                 } \
+                 println $m; \
+                 $x = expect within 1 ^ ${Checked}; \
+                 println $x; \
+             }",
+            &input,
+        );
+        assert_eq!(
+            logged,
+            "otherwise nomatch 0x[00 03 00 04 12 34 00 00]\n\
+             Checked 4660\n\
+             nomatch 0x[00 03 00 04 12 34 00 00]\n\
+             nomatch 0x[00 03 00 04 12 34 00 00]\n"
+        );
+        // A bare expect of the container fails on it, as on any pattern
+        // that doesn't match
+        let codec = XtceDoc::read(&std::fs::read(&packets).unwrap())
+            .unwrap()
+            .codec();
+        let compiled = compile_with_xtce(
+            "expect within 1 ^ ${/S/Checked};",
+            &CompileOptions::default(),
+            &Functions::builtin(),
+            &[],
+            Some(&codec),
+        )
+        .unwrap_or_else(|e| panic!("{}", e));
+        let dir = TestDir::new(format!(
+            "libexpectb-xtce-bare-{}",
+            std::process::id()
+        ));
+        let (i, o) = (dir.join("in"), dir.join("out"));
+        std::fs::write(&i, bad).unwrap();
+        let io = libexpectb::io::open(
+            "file",
+            &[i.to_str().unwrap(), o.to_str().unwrap()],
+        )
+        .unwrap();
+        let options = RunOptions {
+            check_allocation: false,
+            log_user: false,
+            ..RunOptions::default()
+        };
+        let mut expectb = Expectb::new(io, compiled.cmds, &options).unwrap();
+        expectb.set_xtce(Box::new(codec));
+        let e = expectb.execute().unwrap_err().to_string();
+        assert!(e.contains("Expected ^ ${/S/Checked}"), "{}", e);
     }
 
     #[test]

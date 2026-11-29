@@ -1,0 +1,70 @@
+# expectb for Python
+Runs expectb scripts from Python: conversations held over an I/O object,
+such as a network socket, a serial line, a pipe to a program, a FIFO or
+a file, following expect(1). A script sends bytes, expects a reply that
+matches a pattern, and acts on what came back, so a test can play the
+other end of a protocol and see at once when the software it talks to
+says something unexpected. It is
+[libexpectb](https://crates.io/crates/libexpectb), the Rust library the
+`expectb` command is built on, as a Python extension module.
+
+> **Warning:** expectb is an alpha release. It is not fully tested, it is
+> not feature complete, and it is subject to rapid change.
+
+## Installing
+
+    pip install expectb
+
+One wheel serves every Python from 3.10 on, as it uses Python's stable
+ABI. To build one from a checkout, run `maturin build --release` in
+`libexpectb/python`.
+
+## Using it
+
+```python
+import expectb
+
+script = expectb.Script('send "hello\r\n"; expect "HELLO";')
+try:
+    ok = script.run("socket:inet,dgram,udp", ["127.0.0.1:9999"])
+except expectb.Error as e:
+    print(e)
+
+login = expectb.Script('expect "login: "; send $user "\r";',
+                       variables={"user": "admin"})
+```
+
+- **`Script(text, ...)`** parses a script once; it can then be run as
+  often as wanted. It takes the variables the script starts with,
+  functions it may call, written in Python as `expectb.Function`s,
+  whether a procedure may call itself, and an XTCE document, as
+  `expectb.Xtce(text)`, whose names the script may use.
+- **`run(io, args, ...)`** runs it on an I/O object written as on
+  expectb's command line, such as `"socket:inet,stream,tcp"` with
+  `["127.0.0.1:9999"]`, or `"tty:115200:8n1"` with `["/dev/ttyUSB0"]`.
+  It gives True if the script succeeded and False if it ran
+  `exit failure`, and raises `expectb.Error` if a command fails. Its
+  keywords are the settings of expectb's command line options: the
+  timeout, `log_user`, the memory policy and the rest.
+- **The memory a script needs** is worked out when it is parsed, and by
+  default it is refused if it would allocate while it runs.
+
+A `Script` and an `Xtce` stay on the thread that made them.
+
+## See also
+
+- [libexpectb](https://crates.io/crates/libexpectb): the Rust library
+  this package is, with the API documentation.
+- [expectb](https://crates.io/crates/expectb): the command, with the
+  manual page for the script language.
+- [libexpectb-xtce](https://crates.io/crates/libexpectb-xtce): the XTCE
+  support `expectb.Xtce` uses.
+- [TCSpecial](https://vomlehn.github.io/tcspecial/): flight software that
+  relays commands and telemetry between an operations center and a
+  vehicle's devices; expectb is one of the TCS projects around it.
+
+## License
+
+Licensed under either of the Apache License, Version 2.0
+(<http://www.apache.org/licenses/LICENSE-2.0>) or the MIT license
+(<http://opensource.org/licenses/MIT>), at your option.
