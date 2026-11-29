@@ -44,13 +44,14 @@ Link with
 .Bd -literal
 import expectb
 script = expectb.Script(text, max_match_memory=65536, variables=None,
-                        overrides="allow", functions=None, xtce=None)
+                        functions=None, xtce=None)
 xtce = expectb.Xtce(text)
 function = expectb.Function(body, args=None, min_args=None,
                             max_len=None)
 ok = script.run(io, args, read_size=None, timeout=10.0, max_retries=None,
                 log_user=True, verbose=False, interact=False,
-                mem_alloc="any", match_max=2000, expect_tty_max=None)
+                mem_alloc="parsing-only", match_max=2000,
+                expect_tty_max=2000)
 .Ed
 .Ss Rust
 .Bd -literal
@@ -116,20 +117,23 @@ to, as variables: each a name, which the script writes with a
 .Ql $
 in front, and a value of the same kinds a variable the script sets itself
 holds.
-The script starts as if it had set them, in a block around its own, so a
-script that sets one changes it.
+The script starts as if it had set them, in a block around its own.
+They are read-only: a script that assigns to one, or binds its name
+again, doesn't parse.
 .Xr expect 1
 gives a script its command line as
 .Va $argv ;
 expectb scripts have no built-in arguments, and get them this way
 instead.
-.It Overriding
-Binding a name anew in a block inside one where it is already bound, as
-a try's name, a clause's or an assignment with a type does, overrides it
-until the inner block ends, and an assignment changes a variable given
-to the script.
-Both are allowed; the parse options can instead make them warnings,
-given with the parsed script, or errors.
+.It Hiding
+Only an assignment with a type may bind a name anew in a block inside
+one where it is already bound, hiding it until the inner block ends.
+Binding a name twice in one block, a try's name or a clause's that would
+hide one, and binding a variable given to the script again, are errors,
+whatever the options.
+.Li $_
+is never bound, so it may be written anywhere a name is bound, and can't
+be read.
 .It Running
 The I/O object is opened, the script is run on it, and the I/O object is
 closed when the script ends.
@@ -188,7 +192,12 @@ and
 .Va expect_tty_max
 (the longest line
 .Ic expect_tty
-takes, negative for none, the default).
+takes, 2000 unless set, negative for no limit).
+.Fn eb_options_init
+sets
+.Va mem_alloc
+to
+.Dv EB_MEM_ALLOC_PARSING_ONLY .
 .Pp
 .Fn eb_script_parse
 parses a script;
@@ -207,13 +216,7 @@ sets an
 .Vt eb_parse_options
 to the defaults; its fields are
 .Va max_match_memory ,
-as above, and
-.Va overrides :
-.Dv EB_OVERRIDES_ALLOW ,
-the default,
-.Dv EB_OVERRIDES_WARN
-or
-.Dv EB_OVERRIDES_ERROR ;
+as above;
 .Va functions
 and
 .Va function_count ,
@@ -254,7 +257,9 @@ or
 .Va min_args ,
 the fewest it takes;
 .Va max_len ,
-the longest result it gives, or negative if that isn't known;
+the longest result it gives, or negative if that isn't known, which
+makes a script that calls it refused under the default
+.Dv EB_MEM_ALLOC_PARSING_ONLY ;
 .Va body ;
 and
 .Va data ,
@@ -409,13 +414,8 @@ for no limit.
 .Fa variables
 is a dict from each variable's name to its value: bytes or a str, as
 bytes; an int or a float, as a number; or
-.Dv None .
-.Fa overrides
-is
-.Qq allow ,
-.Qq warn
-or
-.Qq error .
+.Dv None ;
+they are read-only.
 .Fa functions
 is a dict from the name of each function the script may call to a
 callable, or to an
@@ -462,9 +462,7 @@ parses a script into its commands, and
 .Fn libexpectb::parse::compile_with_options
 parses one with a
 .Vt CompileOptions ,
-holding the memory limit and an
-.Vt Overrides ,
-and variables, each a name and a
+holding the memory limit, and variables, each a name and a
 .Vt libexpectb::value::Value ,
 the type a script's own variables hold, patterns included, giving a
 .Vt Compiled
@@ -481,9 +479,12 @@ them
 .Xr expect 1 ,
 and
 .Va expect_tty_max ,
-and whose
+2000 by default, and whose
 .Fn default
-gives expectb's defaults; then
+gives expectb's defaults, among them
+.Va mem_alloc
+.Dv MemAlloc::ParsingOnly ,
+the more restrictive choice; then
 .Fn execute
 runs them, returning an
 .Vt Ending :
@@ -537,15 +538,15 @@ writes the counts, as the
 command does.
 In C, C++ and Python the policy is
 .Va mem_alloc :
+.Dv EB_MEM_ALLOC_PARSING_ONLY ,
+the default, or
 .Dv EB_MEM_ALLOC_ANY
-or
-.Dv EB_MEM_ALLOC_PARSING_ONLY
 in
 .Vt eb_options ,
 and
+.Qq parsing-only ,
+the default, or
 .Qq any
-or
-.Qq parsing-only
 for
 .Fn run ;
 those runs aren't checked, since such programs don't install the

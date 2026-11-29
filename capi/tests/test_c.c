@@ -184,29 +184,17 @@ int main(void)
 		variables[0].value.kind = EB_VALUE_BYTES;
 	}
 
-	/* Overriding a variable warns, or is an error, as the options say */
+	/* A variable given to a script is read-only */
 	{
 		eb_variable host = { "host", { EB_VALUE_BYTES, "h", 1, 0 } };
-		eb_parse_options parse;
 
-		eb_parse_options_init(&parse);
-		script = eb_script_parse_with("$host = \"x\";", &parse,
-					      &host, 1);
-		check(script && strcmp(eb_script_warnings(script), "") == 0,
-		      "overriding allowed");
-		eb_script_free(script);
-		parse.overrides = EB_OVERRIDES_WARN;
-		script = eb_script_parse_with("$host = \"x\";", &parse,
-					      &host, 1);
-		check(script && strstr(eb_script_warnings(script),
-				       "$host changes") != NULL,
-		      "overriding warns");
-		eb_script_free(script);
-		parse.overrides = EB_OVERRIDES_ERROR;
-		check(eb_script_parse_with("$host = \"x\";", &parse,
+		check(eb_script_parse_with("$host = \"x\";", NULL,
 					   &host, 1) == NULL &&
-		      strstr(eb_error(), "$host changes") != NULL,
-		      "overriding is an error");
+		      strstr(eb_error(), "$host is a variable given") != NULL,
+		      "changing a variable is an error");
+		script = eb_script_parse_with("$h = $host;", NULL, &host, 1);
+		check(script != NULL, "reading a variable");
+		eb_script_free(script);
 	}
 
 	/* Under EB_MEM_ALLOC_PARSING_ONLY, a script that would allocate is

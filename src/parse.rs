@@ -7,7 +7,6 @@ use crate::functions::Functions;
 use crate::lexer::Lexer;
 use crate::parser;
 use crate::parser_error::ParserError;
-pub use crate::resolve::Overrides;
 use crate::resolve::Resolver;
 use crate::value::Value;
 use std::cell::RefCell;
@@ -91,18 +90,13 @@ pub fn compile_with_limit(
 pub struct CompileOptions {
     /// The most bytes the matcher may use, or None for no limit
     pub max_match_memory: Option<u64>,
-    /// What to do when a name is bound in a block inside one where it is
-    /// already bound, as a variable given to the script is, overriding it
-    pub overrides: Overrides,
 }
 
 impl Default for CompileOptions {
-    /// Give the defaults: expectb's limit on the matcher's memory, and
-    /// overriding allowed without a word.
+    /// Give the defaults: expectb's limit on the matcher's memory.
     fn default() -> CompileOptions {
         CompileOptions {
             max_match_memory: Some(DEFAULT_MAX_MATCH_MEMORY),
-            overrides: Overrides::Allow,
         }
     }
 }
@@ -121,8 +115,8 @@ pub struct Compiled {
 /// Compile a script, with options, that may start with variables already
 /// set, as a program gives them: each is a name the script uses with a
 /// `$` in front, and a Value, the same as a variable the script sets
-/// itself holds. They are in a block around the script's own, so a
-/// script that sets one overrides it.
+/// itself holds. They are in a block around the script's own, and are
+/// read-only: the script may neither change one nor bind its name again.
 ///
 /// # Arguments
 ///
@@ -244,8 +238,7 @@ pub fn compile_with_xtce(
         Ok(Ok(cmds)) => cmds,
     };
     let mut cmds = cmds;
-    let resolver =
-        resolve_settled(&mut cmds, functions, xtce, options, &checked);
+    let resolver = resolve_settled(&mut cmds, functions, xtce, &checked);
     cmds.set_match_limit(options.max_match_memory);
     if !resolver.errors().is_empty() {
         return Err(CompileError::Resolve(resolver.errors().join("\n")));
@@ -278,7 +271,6 @@ const MAX_PASSES: usize = 8;
 /// * `cmds`      - The script
 /// * `functions` - The functions it may call
 /// * `xtce`      - The XTCE its names come from, if any
-/// * `options`   - How it is compiled
 /// * `variables` - The variables given to it
 ///
 /// # Returns
@@ -288,12 +280,11 @@ fn resolve_settled<'f>(
     cmds: &mut Cmds,
     functions: &'f Functions,
     xtce: Option<&'f dyn crate::xtce::Xtce>,
-    options: &CompileOptions,
     variables: &[(&str, Value)],
 ) -> Resolver<'f> {
     let mut floor = Vec::new();
     for pass in 0.. {
-        let mut resolver = Resolver::new(functions, options.overrides)
+        let mut resolver = Resolver::new(functions)
             .with_floor(floor.clone())
             .with_xtce(xtce);
         cmds.resolve_script(&mut resolver, variables);

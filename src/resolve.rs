@@ -309,18 +309,24 @@ pub enum FunctionRef {
     Crc(CrcParams),
 }
 
-/// What to do when a name is bound in a block inside one where it is
-/// already bound, overriding it there, which is allowed.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum Overrides {
-    /// Say nothing
-    #[default]
-    Allow,
-    /// Give a warning
-    Warn,
-    /// Make it an error, so the script doesn't compile
-    Error,
+/// How a name comes to be bound, which decides whether it may hide one
+/// of the same name bound in a block outside.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BindHow {
+    /// By an assignment with a type, which may hide one, since the type
+    /// shows that it may
+    Typed,
+    /// By an assignment of a pattern, a loop or an untyped value bound
+    /// for the first time, a try's capture or a clause's name, none of
+    /// which may hide one
+    Untyped,
+    /// As a variable given to the script, which is read-only
+    Given,
 }
+
+/// The name that discards what is bound to it: it is never bound, so it
+/// never hides another, and can't be read.
+pub const DISCARD: &str = "_";
 
 /// A name bound in a block.
 struct Binding {
@@ -360,8 +366,6 @@ pub struct Resolver<'f> {
     functions: &'f Functions,
     /// The errors found, each with its line
     errors: Vec<String>,
-    /// What to do when a name overrides one bound outside its block
-    overrides: Overrides,
     /// The warnings given, each with its line
     warnings: Vec<String>,
     /// The most bytes a command joins in the scratch buffer, as a send of
@@ -400,13 +404,11 @@ impl<'f> Resolver<'f> {
     /// # Arguments
     ///
     /// * `functions` - The functions the script may call
-    /// * `overrides` - What to do when a name overrides one bound outside
-    ///                 its block
     ///
     /// # Returns
     ///
     /// The resolver.
-    pub fn new(functions: &'f Functions, overrides: Overrides) -> Resolver<'f> {
+    pub fn new(functions: &'f Functions) -> Resolver<'f> {
         Resolver {
             xtce: None,
             print_whole: false,
@@ -418,7 +420,6 @@ impl<'f> Resolver<'f> {
             loops: Vec::new(),
             functions,
             errors: Vec::new(),
-            overrides,
             warnings: Vec::new(),
             controls: Vec::new(),
             scratch_size: Size::default(),
@@ -956,8 +957,8 @@ impl<'f> Resolver<'f> {
     }
 
     /// Find the slot of a value a name is bound to here, for an
-    /// assignment to update, reporting it if the name is a variable
-    /// given to the script and the overrides setting says so.
+    /// assignment to update, with an error if the name is a variable
+    /// given to the script, which is read-only.
     ///
     /// # Arguments
     ///
@@ -975,13 +976,14 @@ impl<'f> Resolver<'f> {
             return None;
         }
         if line == 0 {
-            let message =
-                format!("{} changes the variable given to the script", name);
-            match self.overrides {
-                Overrides::Allow => {}
-                Overrides::Warn => self.warn(name.line, &message),
-                Overrides::Error => self.error(name.line, &message),
-            }
+            self.error(
+                name.line,
+                &format!(
+                    "{} is a variable given to the script, which can't be \
+                     changed: assign to another name",
+                    name
+                ),
+            );
         }
         Some(slot)
     }
@@ -1271,19 +1273,23 @@ impl<'f> Resolver<'f> {
         slot
     }
 
-    /// Bind a name to a slot, in the current block. Binding a name that is
-    /// already bound replaces it from here on; if it is bound in a block
-    /// outside this one, it overrides it until this block ends, and is
-    /// reported as the overrides setting says.
+    /// Bind a name to a slot, in the current block. A name may be bound
+    /// only once in a block, and may hide one bound in a block outside
+    /// only when it is bound with a type; a variable given to the script
+    /// may not be hidden at all. The discard, `$_`, is never bound.
     ///
     /// # Arguments
     ///
     /// * `name` - The name being bound, whose slot is set
     /// * `slot` - The slot
-    pub fn bind(&mut self, name: &mut NameRef, slot: usize) {
+    /// * `how`  - How it is bound
+    pub fn bind(&mut self, name: &mut NameRef, slot: usize, how: BindHow) {
         name.slot = slot;
-        if self.overrides != Overrides::Allow {
-            self.check_override(name);
+        if name.name == DISCARD {
+            return;
+        }
+        if how != BindHow::Given {
+            self.check_hiding(name, how);
         }
         self.frames
             .last_mut()
@@ -1295,41 +1301,51 @@ impl<'f> Resolver<'f> {
             });
     }
 
-    /// Report a binding that overrides a name bound in a block outside
-    /// the current one, as the overrides setting says.
+    /// Report a binding that isn't allowed: of a name already bound in
+    /// the current block, of one bound in a block outside without a
+    /// type, or of a variable given to the script.
     ///
     /// # Arguments
     ///
     /// * `name` - The name being bound
-    fn check_override(&mut self, name: &NameRef) {
-        let (_, outer) =
+    /// * `how`  - How it is bound
+    fn check_hiding(&mut self, name: &NameRef, how: BindHow) {
+        let (current, outer) =
             self.frames.split_last().expect("internal error: no block");
-        if self
-            .frames
-            .last()
-            .is_some_and(|f| f.iter().any(|b| b.name == name.name))
-        {
-            // Already bound in this block, so it was reported then
-            return;
-        }
-        let found = outer
-            .iter()
-            .rev()
-            .find_map(|frame| frame.iter().rev().find(|b| b.name == name.name));
-        let line = match found {
-            Some(binding) => binding.line,
-            None => return,
+        let here = current.iter().find(|b| b.name == name.name);
+        let message = match here {
+            Some(binding) if binding.line == 0 => Some(format!(
+                "{} is a variable given to the script, which can't be \
+                 bound again: use another name",
+                name
+            )),
+            Some(binding) => Some(format!(
+                "{} is already bound in this block, on line {}: use another \
+                 name",
+                name, binding.line
+            )),
+            None => outer
+                .iter()
+                .rev()
+                .find_map(|frame| {
+                    frame.iter().rev().find(|b| b.name == name.name)
+                })
+                .and_then(|binding| match (binding.line, how) {
+                    (0, _) => Some(format!(
+                        "{} is a variable given to the script, which can't \
+                         be hidden: use another name",
+                        name
+                    )),
+                    (_, BindHow::Typed) => None,
+                    (line, _) => Some(format!(
+                        "{} would hide the one bound on line {}: use another \
+                         name, or give a type, as {}: T = ..., to hide it",
+                        name, line, name
+                    )),
+                }),
         };
-        let message = match line {
-            0 => format!("{} overrides the variable given to the script", name),
-            line => {
-                format!("{} overrides the one bound on line {}", name, line)
-            }
-        };
-        match self.overrides {
-            Overrides::Allow => {}
-            Overrides::Warn => self.warn(name.line, &message),
-            Overrides::Error => self.error(name.line, &message),
+        if let Some(message) = message {
+            self.error(name.line, &message);
         }
     }
 
@@ -1340,14 +1356,16 @@ impl<'f> Resolver<'f> {
     /// * `name`    - The name being bound
     /// * `ty`      - What it holds
     /// * `max_len` - The longest value it can hold, if known
+    /// * `how`     - How it is bound
     pub fn bind_new(
         &mut self,
         name: &mut NameRef,
         ty: NameType,
         max_len: Option<Size>,
+        how: BindHow,
     ) {
         let slot = self.new_slot(ty, max_len);
-        self.bind(name, slot);
+        self.bind(name, slot, how);
     }
 
     /// Find the slot a name is bound to, innermost first, and set it in
@@ -1370,7 +1388,14 @@ impl<'f> Resolver<'f> {
                 return Some(self.slots[binding.slot]);
             }
         }
-        self.error(name.line, &format!("{} isn't bound here", name));
+        let message = match name.name.as_str() {
+            DISCARD => format!(
+                "{} discards what is bound to it, so it can't be read",
+                name
+            ),
+            _ => format!("{} isn't bound here", name),
+        };
+        self.error(name.line, &message);
         None
     }
 

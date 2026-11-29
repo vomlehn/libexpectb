@@ -14,11 +14,14 @@
 use libexpectb::alloc::MemAlloc;
 use libexpectb::functions::{Arg, ArgKind, Context, Functions};
 use libexpectb::parse::{
-    compile_with_xtce, CompileOptions, Overrides, DEFAULT_MAX_MATCH_MEMORY,
+    compile_with_xtce, CompileOptions, DEFAULT_MAX_MATCH_MEMORY,
 };
 use libexpectb::value::Value;
 use libexpectb::xtce::Xtce;
-use libexpectb::{cmd::Cmds, Ending, Expectb, RunOptions, DEFAULT_MATCH_MAX};
+use libexpectb::{
+    cmd::Cmds, Ending, Expectb, RunOptions, DEFAULT_EXPECT_TTY_MAX,
+    DEFAULT_MATCH_MAX,
+};
 use libexpectb_xtce::XtceDoc;
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
@@ -123,17 +126,17 @@ pub struct eb_options {
     /// True to connect the terminal to the I/O object once a script
     /// has run to its end, as --interact
     pub interact: bool,
-    /// When memory may be allocated: EB_MEM_ALLOC_ANY, or
-    /// EB_MEM_ALLOC_PARSING_ONLY, as --mem-alloc=parsing-only, under which
-    /// a script whose commands or I/O object would allocate while it runs
-    /// is refused; the run itself isn't checked
+    /// When memory may be allocated: EB_MEM_ALLOC_PARSING_ONLY, the
+    /// default, as --mem-alloc=parsing-only, under which a script whose
+    /// commands or I/O object would allocate while it runs is refused, or
+    /// EB_MEM_ALLOC_ANY; the run itself isn't checked
     pub mem_alloc: c_int,
     /// The most an expect or match keeps of what came, unless it gives
     /// its own max, or a negative number for no limit, as --match-max
     pub match_max: i64,
     /// The longest line expect_tty and expect_tty_secret take, unless
-    /// they give their own max, or a negative number for no limit, as
-    /// --expect-tty-max
+    /// they give their own max, 2000 by default, or a negative number for
+    /// no limit, as --expect-tty-max
     pub expect_tty_max: i64,
 }
 
@@ -491,9 +494,9 @@ pub unsafe extern "C" fn eb_options_init(options: *mut eb_options) {
             log_user: true,
             verbose: false,
             interact: false,
-            mem_alloc: EB_MEM_ALLOC_ANY,
+            mem_alloc: EB_MEM_ALLOC_PARSING_ONLY,
             match_max: DEFAULT_MATCH_MAX as i64,
-            expect_tty_max: -1,
+            expect_tty_max: DEFAULT_EXPECT_TTY_MAX as i64,
         };
     }
 }
@@ -513,22 +516,12 @@ pub struct eb_script {
     warnings: CString,
 }
 
-/// Overriding a name is allowed without a word
-pub const EB_OVERRIDES_ALLOW: c_int = 0;
-/// Overriding a name gives a warning
-pub const EB_OVERRIDES_WARN: c_int = 1;
-/// Overriding a name is an error
-pub const EB_OVERRIDES_ERROR: c_int = 2;
-
 /// How to parse a script.
 #[repr(C)]
 pub struct eb_parse_options {
     /// The most memory, in bytes, its expect and match commands may use:
     /// 0 for expectb's default, or a negative number for no limit
     pub max_match_memory: i64,
-    /// What to do when a name is bound in a block inside one where it is
-    /// already bound, overriding it: an EB_OVERRIDES_ value
-    pub overrides: c_int,
     /// The functions scripts may call besides the built-in ones, or NULL
     pub functions: *const eb_function,
     /// The number of functions
@@ -539,7 +532,7 @@ pub struct eb_parse_options {
 }
 
 /// Set parse options to their defaults: expectb's limit on the matcher's
-/// memory, and overriding allowed.
+/// memory, and no functions or XTCE.
 ///
 /// # Safety
 ///
@@ -549,7 +542,6 @@ pub unsafe extern "C" fn eb_parse_options_init(options: *mut eb_parse_options) {
     if let Some(options) = options.as_mut() {
         *options = eb_parse_options {
             max_match_memory: 0,
-            overrides: EB_OVERRIDES_ALLOW,
             functions: std::ptr::null(),
             function_count: 0,
             xtce: std::ptr::null(),
@@ -565,25 +557,15 @@ pub unsafe extern "C" fn eb_parse_options_init(options: *mut eb_parse_options) {
 ///
 /// # Returns
 ///
-/// The options, or None, with the error set, if overrides isn't one.
-fn compile_options(options: &eb_parse_options) -> Option<CompileOptions> {
-    let overrides = match options.overrides {
-        EB_OVERRIDES_ALLOW => Overrides::Allow,
-        EB_OVERRIDES_WARN => Overrides::Warn,
-        EB_OVERRIDES_ERROR => Overrides::Error,
-        n => {
-            set_error(&format!("{} isn't an overrides setting", n));
-            return None;
-        }
-    };
-    Some(CompileOptions {
+/// The options.
+fn compile_options(options: &eb_parse_options) -> CompileOptions {
+    CompileOptions {
         max_match_memory: match options.max_match_memory {
             0 => Some(DEFAULT_MAX_MATCH_MEMORY),
             n if n < 0 => None,
             n => Some(n as u64),
         },
-        overrides,
-    })
+    }
 }
 
 /// Parse a script.
@@ -598,7 +580,6 @@ pub unsafe extern "C" fn eb_script_parse(
 ) -> *mut eb_script {
     let options = eb_parse_options {
         max_match_memory,
-        overrides: EB_OVERRIDES_ALLOW,
         functions: std::ptr::null(),
         function_count: 0,
         xtce: std::ptr::null(),
@@ -627,16 +608,12 @@ pub unsafe extern "C" fn eb_script_parse_with(
         };
         let defaults = eb_parse_options {
             max_match_memory: 0,
-            overrides: EB_OVERRIDES_ALLOW,
             functions: std::ptr::null(),
             function_count: 0,
             xtce: std::ptr::null(),
         };
         let given = options.as_ref().unwrap_or(&defaults);
-        let options = match compile_options(given) {
-            Some(options) => options,
-            None => return std::ptr::null_mut(),
-        };
+        let options = compile_options(given);
         let host = match host_functions(given) {
             Ok(host) => host,
             Err(message) => {

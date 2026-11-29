@@ -10,17 +10,17 @@
 use libexpectb::alloc::MemAlloc;
 use libexpectb::functions::{Arg, ArgKind, Context, Functions};
 use libexpectb::parse::{
-    compile_with_xtce, CompileOptions, Overrides, DEFAULT_MAX_MATCH_MEMORY,
+    compile_with_xtce, CompileOptions, DEFAULT_MAX_MATCH_MEMORY,
 };
-use libexpectb::xtce::Xtce as XtceTrait;
-use libexpectb_xtce::XtceDoc;
-use std::cell::RefCell;
 use libexpectb::value::Value;
+use libexpectb::xtce::Xtce as XtceTrait;
 use libexpectb::{cmd::Cmds, Ending, Expectb, RunOptions};
+use libexpectb_xtce::XtceDoc;
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyString, PyTuple};
+use std::cell::RefCell;
 use std::time::Duration;
 
 create_exception!(
@@ -62,9 +62,8 @@ impl Xtce {
             Ok(s) => s.to_str()?.as_bytes().to_vec(),
             Err(_) => text.extract::<Vec<u8>>()?,
         };
-        let doc = XtceDoc::read(&bytes).map_err(|m| {
-            Error::new_err(format!("the XTCE document: {}", m))
-        })?;
+        let doc = XtceDoc::read(&bytes)
+            .map_err(|m| Error::new_err(format!("the XTCE document: {}", m)))?;
         Ok(Xtce { doc })
     }
 }
@@ -124,13 +123,15 @@ impl Function {
                         "value" => ArgKind::Value,
                         "word" => ArgKind::Word,
                         other => {
-                            return Err(pyo3::exceptions::PyValueError::new_err(
-                                format!(
+                            return Err(
+                                pyo3::exceptions::PyValueError::new_err(
+                                    format!(
                                     "an argument is \"value\" or \"word\", \
                                      not \"{}\"",
                                     other
                                 ),
-                            ))
+                                ),
+                            )
                         }
                     });
                 }
@@ -171,10 +172,17 @@ fn parameters(
         .import("inspect")?
         .getattr("signature")?
         .call1((body.bind(py),))?;
-    let empty = py.import("inspect")?.getattr("Parameter")?.getattr("empty")?;
+    let empty = py
+        .import("inspect")?
+        .getattr("Parameter")?
+        .getattr("empty")?;
     let mut kinds = Vec::new();
     let mut required = 0;
-    for p in signature.getattr("parameters")?.call_method0("values")?.try_iter()? {
+    for p in signature
+        .getattr("parameters")?
+        .call_method0("values")?
+        .try_iter()?
+    {
         let p = p?;
         kinds.push(ArgKind::Value);
         if p.getattr("default")?.is(&empty) {
@@ -212,13 +220,16 @@ fn py_arg(py: Python<'_>, arg: &Arg) -> PyResult<Py<PyAny>> {
     use libexpectb::expr::Raw;
     Ok(match arg {
         Arg::Word(w) => PyString::new(py, w).into_any().unbind(),
-        Arg::Value(Value::Number(n)) => n.into_pyobject(py)?.into_any().unbind(),
+        Arg::Value(Value::Number(n)) => {
+            n.into_pyobject(py)?.into_any().unbind()
+        }
         Arg::Value(Value::Num(n)) => match n.raw {
             Raw::Int(i) => i.into_pyobject(py)?.into_any().unbind(),
             Raw::Float(x) => x.into_pyobject(py)?.into_any().unbind(),
-            Raw::Bool(b) => {
-                pyo3::types::PyBool::new(py, b).to_owned().into_any().unbind()
-            }
+            Raw::Bool(b) => pyo3::types::PyBool::new(py, b)
+                .to_owned()
+                .into_any()
+                .unbind(),
         },
         Arg::Value(v) => match v.received() {
             Some(b) => PyBytes::new(py, b).into_any().unbind(),
@@ -259,14 +270,15 @@ fn functions(py: Python<'_>, host: &[HostFunction]) -> PyResult<Functions> {
                         let r = r.bind(py);
                         if let Ok(s) = r.downcast::<PyString>() {
                             out.extend_from_slice(
-                                s.to_str().map_err(|e| e.to_string())?.as_bytes(),
+                                s.to_str()
+                                    .map_err(|e| e.to_string())?
+                                    .as_bytes(),
                             );
                         } else if let Ok(b) = r.downcast::<PyBytes>() {
                             out.extend_from_slice(b.as_bytes());
                         } else if !r.is_none() {
-                            return Err(
-                                "a function gives bytes, str or None".to_string()
-                            );
+                            return Err("a function gives bytes, str or None"
+                                .to_string());
                         }
                         Ok(())
                     }
@@ -274,7 +286,13 @@ fn functions(py: Python<'_>, host: &[HostFunction]) -> PyResult<Functions> {
             })
         };
         table
-            .add(&f.name, f.args.clone(), f.min_args, f.max_len, Box::new(call))
+            .add(
+                &f.name,
+                f.args.clone(),
+                f.min_args,
+                f.max_len,
+                Box::new(call),
+            )
             .map_err(|e| Error::new_err(e.to_string()))?;
     }
     Ok(table)
@@ -338,11 +356,7 @@ impl Script {
     ///                        match commands may use, or None for no limit
     /// * `variables`        - The variables it starts with, by name, with
     ///                        or without the `$`: bytes or str, a number,
-    ///                        or None
-    /// * `overrides`        - What binding a name in a block inside one
-    ///                        where it is already bound, as a variable
-    ///                        given is, does: "allow", "warn", giving a
-    ///                        warning in warnings, or "error"
+    ///                        or None; they are read-only
     ///
     /// # Returns
     ///
@@ -350,16 +364,14 @@ impl Script {
     ///
     /// # Errors
     ///
-    /// Raises expectb.Error if it doesn't parse, ValueError for an
-    /// overrides that isn't one, or TypeError for a variable whose value
-    /// can't be one.
+    /// Raises expectb.Error if it doesn't parse, or TypeError for a
+    /// variable whose value can't be one.
     #[new]
     #[pyo3(signature = (
         text,
         max_match_memory = Some(DEFAULT_MAX_MATCH_MEMORY),
         *,
         variables = None,
-        overrides = "allow",
         functions = None,
         xtce = None,
     ))]
@@ -368,22 +380,9 @@ impl Script {
         text: &str,
         max_match_memory: Option<u64>,
         variables: Option<&Bound<'_, PyDict>>,
-        overrides: &str,
         functions: Option<&Bound<'_, PyDict>>,
         xtce: Option<PyRef<'_, Xtce>>,
     ) -> PyResult<Script> {
-        let overrides = match overrides {
-            "allow" => Overrides::Allow,
-            "warn" => Overrides::Warn,
-            "error" => Overrides::Error,
-            other => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "overrides must be \"allow\", \"warn\" or \"error\", \
-                     not \"{}\"",
-                    other
-                )))
-            }
-        };
         let mut names = Vec::new();
         let mut values = Vec::new();
         for (name, v) in variables.into_iter().flat_map(|d| d.iter()) {
@@ -393,10 +392,7 @@ impl Script {
         }
         let list: Vec<(&str, Value)> =
             names.iter().map(String::as_str).zip(values).collect();
-        let options = CompileOptions {
-            max_match_memory,
-            overrides,
-        };
+        let options = CompileOptions { max_match_memory };
         let mut host = Vec::new();
         for (name, f) in functions.into_iter().flat_map(|d| d.iter()) {
             let name: String = name.extract()?;
@@ -428,7 +424,9 @@ impl Script {
         .map_err(|e| Error::new_err(e.to_string()))?;
         Ok(Script {
             functions: host,
-            xtce: RefCell::new(codec.map(|c| Box::new(c) as Box<dyn XtceTrait>)),
+            xtce: RefCell::new(
+                codec.map(|c| Box::new(c) as Box<dyn XtceTrait>),
+            ),
             cmds: compiled.cmds,
             match_memory: compiled.budget.bytes(),
             warnings: compiled.warnings,
@@ -465,15 +463,17 @@ impl Script {
     /// * `verbose`        - True to print each command on standard error
     /// * `interact`       - True to connect the terminal to the I/O object
     ///                      once the script has run to its end
-    /// * `mem_alloc`      - When memory may be allocated: "any", or
-    ///                      "parsing-only", under which a script whose
+    /// * `mem_alloc`      - When memory may be allocated: "parsing-only",
+    ///                      the default, under which a script whose
     ///                      commands or I/O object would allocate while it
-    ///                      runs is refused; the run itself isn't checked
+    ///                      runs is refused, or "any"; the run itself isn't
+    ///                      checked
     /// * `match_max`      - The most an expect or match keeps of what came,
     ///                      unless it gives its own max, or None for no
     ///                      limit
     /// * `expect_tty_max` - The longest line expect_tty takes, unless it
-    ///                      gives its own max, or None for no limit
+    ///                      gives its own max, 2000 by default, or None
+    ///                      for no limit
     ///
     /// # Returns
     ///
@@ -486,9 +486,10 @@ impl Script {
     #[pyo3(signature = (io, args, *, read_size = None, timeout = Some(10.0),
                         max_retries = None, log_user = true,
                         verbose = false, interact = false,
-                        mem_alloc = "any",
+                        mem_alloc = "parsing-only",
                         match_max = Some(libexpectb::DEFAULT_MATCH_MAX),
-                        expect_tty_max = None))]
+                        expect_tty_max =
+                            Some(libexpectb::DEFAULT_EXPECT_TTY_MAX)))]
     #[allow(clippy::too_many_arguments)]
     fn run(
         &self,

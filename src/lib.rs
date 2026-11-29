@@ -318,10 +318,12 @@ pub struct RunOptions {
 }
 
 impl Default for RunOptions {
-    /// Give expectb's defaults, which are expect(1)'s: the I/O object's
-    /// read size, no limit on reads, a ten-second timeout, no trace,
-    /// log_user on, 2000 bytes kept of what came, no limit on a line
-    /// typed, and memory allocated at any time, checked.
+    /// Give expectb's defaults, which are expect(1)'s where it has them:
+    /// the I/O object's read size, no limit on reads, a ten-second
+    /// timeout, no trace, log_user on, 2000 bytes kept of what came, a
+    /// line typed of up to 2000 bytes, and memory allocated only until
+    /// the script runs, checked. The more restrictive choice is the
+    /// default, as expectb is for places where memory is short.
     fn default() -> RunOptions {
         RunOptions {
             read_size: None,
@@ -330,8 +332,8 @@ impl Default for RunOptions {
             verbose: 0,
             log_user: true,
             match_max: Some(DEFAULT_MATCH_MAX),
-            expect_tty_max: None,
-            mem_alloc: alloc::MemAlloc::Any,
+            expect_tty_max: Some(DEFAULT_EXPECT_TTY_MAX),
+            mem_alloc: alloc::MemAlloc::ParsingOnly,
             check_allocation: true,
         }
     }
@@ -396,6 +398,10 @@ impl BytesKind {
 /// The most an expect or match keeps of what came, by default, as
 /// expect(1)'s match_max
 pub const DEFAULT_MATCH_MAX: usize = 2000;
+
+/// The longest line expect_tty and expect_tty_secret take, by default:
+/// expect(1)'s match_max, which limits its expect_user too
+pub const DEFAULT_EXPECT_TTY_MAX: usize = 2000;
 
 /// How a script's run ended, when no command failed.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2462,7 +2468,8 @@ pub enum ExpectbExecutorError {
     /// --mem-alloc=parsing-only
     #[error(
         "--mem-alloc=parsing-only can't be kept: these would allocate while \
-         the script runs: {0}"
+         the script runs: {0}; give each a limit, or allow memory to be \
+         allocated while the script runs with --mem-alloc=any"
     )]
     CantKeepParsingOnly(String),
     /// A checked run without the counting allocator
@@ -2570,6 +2577,9 @@ mod tests {
             max_retries: Some(3),
             timeout: None,
             log_user: false,
+            // MockIo keeps what is written in a Vec, which grows, so the
+            // tests allow allocation unless they test it
+            mem_alloc: crate::alloc::MemAlloc::Any,
             ..crate::RunOptions::default()
         }
     }
@@ -2677,8 +2687,13 @@ mod tests {
         let script = format!("config log_user = false; {}", script);
         let compiled = crate::parse::compile(&script).unwrap();
         let io = crate::io::open("fd", &[&fd.to_string()]).unwrap();
-        let mut expectb =
-            Expectb::new(io, compiled, &crate::RunOptions::default()).unwrap();
+        // The test binary has no counting allocator, so the run can't be
+        // checked
+        let options = crate::RunOptions {
+            check_allocation: false,
+            ..crate::RunOptions::default()
+        };
+        let mut expectb = Expectb::new(io, compiled, &options).unwrap();
         expectb.execute()
     }
 
@@ -2828,13 +2843,13 @@ mod tests {
         ];
         let script = "expect $p; send $host; \
                       if $n == 2 { send hex [21]; } \
-                      $host = \"h2\"; send $host;";
+                      $other = $host \"2\"; send $other;";
         let compiled =
             compile_with_options(script, &options, &variables).unwrap();
         assert!(compiled.warnings.is_empty());
         let (result, output) = run(compiled.cmds, vec![Some(b"ok")]);
         assert!(result.is_ok(), "{:?}", result);
-        assert_eq!(output, b"h1!h2".to_vec());
+        assert_eq!(output, b"h1!h12".to_vec());
 
         // Not given, a name is unbound, as before
         assert!(crate::parse::compile("send $host;").is_err());
@@ -2849,47 +2864,69 @@ mod tests {
     }
 
     #[test]
-    fn test_overrides() {
+    fn test_hiding() {
         use crate::parse::{
-            compile_with_options, CompileError, CompileOptions, Overrides,
+            compile_with_options, CompileError, CompileOptions,
         };
         use crate::value::Value;
         let host = [("host", Value::Bytes(b"h1".to_vec()))];
-        // Changing a variable given to the script, then binding a name of
-        // the script's own anew, with a type, in an inner block; setting a
-        // name again, in its own block or an inner one, updates it
-        let script = "$host = \"h2\";\n$x = \"a\";\n$x = \"b\";\n\
-                      if $x == \"b\" {\n$x: bytes = \"c\";\n$x = \"d\"; }";
-        let options = |overrides| CompileOptions {
-            overrides,
-            ..CompileOptions::default()
+        let compile = |script: &str| {
+            compile_with_options(script, &CompileOptions::default(), &host)
         };
-
-        let allowed =
-            compile_with_options(script, &options(Overrides::Allow), &host)
-                .unwrap();
-        assert!(allowed.warnings.is_empty());
-
-        let warned =
-            compile_with_options(script, &options(Overrides::Warn), &host)
-                .unwrap();
-        assert_eq!(
-            warned.warnings,
-            vec![
-                "line 1: warning: $host changes the variable given to \
-                 the script",
-                "line 5: warning: $x overrides the one bound on line 2",
-            ]
-        );
-
-        match compile_with_options(script, &options(Overrides::Error), &host) {
-            Err(CompileError::Resolve(message)) => assert_eq!(
-                message,
-                "line 1: $host changes the variable given to the script\n\
-                 line 5: $x overrides the one bound on line 2"
+        // Setting a name again, in its own block or an inner one, updates
+        // it; a type hides it in an inner block; the discard, $_, is never
+        // bound, so it can be bound again anywhere; a variable given to
+        // the script can be read
+        let fine = "$x = \"a\";\n$x = \"b\";\nif $x == \"b\" {\n\
+                    $x: bytes = \"c\";\n$x = \"d\"; }\n\
+                    match { try($_) \"a\" { match { try($_) \"b\" {} } } }\n\
+                    $y = $host;";
+        let compiled = compile(fine).unwrap_or_else(|e| panic!("{}", e));
+        assert!(compiled.warnings.is_empty());
+        let refused = [
+            (
+                "$host = \"h2\";",
+                "line 1: $host is a variable given to the script, which \
+                 can't be changed: assign to another name",
             ),
-            Err(e) => panic!("{}", e),
-            Ok(_) => panic!("overriding compiled"),
+            (
+                "$host: bytes = \"h2\";",
+                "line 1: $host is a variable given to the script, which \
+                 can't be hidden: use another name",
+            ),
+            (
+                "$x = 1;\n$x: u8 = 2;",
+                "line 2: $x is already bound in this block, on line 1: use \
+                 another name",
+            ),
+            (
+                "$p = pattern \"a\";\n$p = pattern \"b\";",
+                "line 2: $p is already bound in this block, on line 1: use \
+                 another name",
+            ),
+            (
+                "$s = 1;\nmatch { try($s) \"a\" {} }",
+                "line 2: $s would hide the one bound on line 1: use another \
+                 name, or give a type, as $s: T = ..., to hide it",
+            ),
+            (
+                "$e = 1;\nmatch { try($_) \"a\" {} eof($e) {} }",
+                "line 2: $e would hide the one bound on line 1: use another \
+                 name, or give a type, as $e: T = ..., to hide it",
+            ),
+            (
+                "match { try($_) \"a\" { send $_; } }",
+                "line 1: $_ discards what is bound to it, so it can't be read",
+            ),
+        ];
+        for (script, want) in refused {
+            match compile(script) {
+                Err(CompileError::Resolve(message)) => {
+                    assert_eq!(message, want, "{}", script)
+                }
+                Err(e) => panic!("{}: {}", script, e),
+                Ok(_) => panic!("{} compiled", script),
+            }
         }
     }
 

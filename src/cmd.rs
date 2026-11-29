@@ -7,7 +7,9 @@ use crate::functions::{crc_call, Arg, ArgKind, Context, CrcParams, MAX_ARGS};
 use crate::matcher::{MatchSizing, Outcome};
 use crate::nfa::Program;
 use crate::pattern::Pattern;
-use crate::resolve::{self, FunctionRef, Resolver, RunRoom, Size, XtceDecl};
+use crate::resolve::{
+    self, BindHow, FunctionRef, Resolver, RunRoom, Size, XtceDecl,
+};
 use crate::send::SendExpr;
 use crate::value::{
     NameRef, NameType, Piece, PrintExpr, PrintPiece, Ty, Value, ValueExpr,
@@ -295,8 +297,8 @@ impl Cmds {
 
     /// Resolve a script: its names and calls, in a block of its own, and
     /// record the slots they need. The variables are bound first, in a
-    /// block around the script's, so that a script setting one overrides
-    /// it, as a block inside the script overrides the script's names.
+    /// block around the script's; they are read-only, so the script may
+    /// neither change one nor bind its name again.
     ///
     /// # Arguments
     ///
@@ -343,7 +345,7 @@ impl Cmds {
                 ),
             };
             let mut name = NameRef::new(name, 0);
-            r.bind_new(&mut name, ty, max_len);
+            r.bind_new(&mut name, ty, max_len, BindHow::Given);
             // What the parser knows of its type, to check its uses
             let vty = match &value {
                 Value::Num(n) => Ty::Num(n.kind),
@@ -1263,7 +1265,7 @@ impl Clause {
     fn resolve(&mut self, r: &mut Resolver, keep: Option<Size>) {
         r.push();
         if let Some(name) = &mut self.name {
-            r.bind_new(name, NameType::Value, keep);
+            r.bind_new(name, NameType::Value, keep, BindHow::Untyped);
         }
         r.enter_clause();
         self.cmds.resolve(r);
@@ -1784,7 +1786,7 @@ impl Try {
         if let Some(name) = &mut self.capture {
             let (keep, _) = limit.keep(self.pattern.max_len(r));
             self.keep = keep;
-            r.bind_new(name, NameType::Value, keep);
+            r.bind_new(name, NameType::Value, keep, BindHow::Untyped);
             // What a container matches has the container's type, so its
             // fields can be read
             if let Some(id) = self.pattern.container() {
@@ -2054,6 +2056,7 @@ impl Match {
     /// * `target`   - The name the match is assigned to, if it is
     /// * `existing` - The slot the name is already bound to, for an
     ///                assignment that updates it
+    /// * `how`      - How the name is bound, if it isn't already
     ///
     /// # Returns
     ///
@@ -2063,6 +2066,7 @@ impl Match {
         r: &mut Resolver,
         target: Option<&mut NameRef>,
         existing: Option<usize>,
+        how: BindHow,
     ) -> Option<Size> {
         let line = self.options.line;
         for one_try in &mut self.tries {
@@ -2098,7 +2102,9 @@ impl Match {
                 target.slot = slot;
                 r.widen_slot(slot, value);
             }
-            (Some(target), None) => r.bind_new(target, NameType::Value, value),
+            (Some(target), None) => {
+                r.bind_new(target, NameType::Value, value, how)
+            }
             (None, _) => {}
         }
         for one_try in &mut self.tries {
@@ -2171,7 +2177,7 @@ impl Cmd for Match {
     }
 
     fn resolve(&mut self, r: &mut Resolver) {
-        self.resolve_match(r, None, None);
+        self.resolve_match(r, None, None, BindHow::Untyped);
     }
 
     fn match_sizing(&self) -> MatchSizing {
@@ -4212,6 +4218,11 @@ impl Cmd for Assign {
             (Source::Pattern(_), _) | (_, Some(_)) => None,
             _ => r.find_value(&self.target),
         };
+        // Only a type may hide a name bound in a block outside
+        let how = match self.ty {
+            Some(_) => BindHow::Typed,
+            None => BindHow::Untyped,
+        };
         let declared = match existing {
             Some(slot) => r.slot(slot).declared,
             None => self.ty,
@@ -4265,7 +4276,7 @@ impl Cmd for Assign {
                 // The match binds the name once its patterns are
                 // resolved, so that its clauses see it
                 self.max_len =
-                    m.resolve_match(r, Some(&mut self.target), existing);
+                    m.resolve_match(r, Some(&mut self.target), existing, how);
                 r.widen_slot_type(
                     self.target.slot,
                     container_ty.unwrap_or(Ty::Bytes),
@@ -4286,7 +4297,7 @@ impl Cmd for Assign {
                 l.resolve_loop(r, Some(slot));
                 match existing {
                     Some(slot) => self.target.slot = slot,
-                    None => r.bind(&mut self.target, slot),
+                    None => r.bind(&mut self.target, slot, how),
                 }
                 return;
             }
@@ -4339,7 +4350,7 @@ impl Cmd for Assign {
                 let max = p.max_len(r);
                 let insts = pattern_insts(r, p);
                 self.max_len = max;
-                r.bind_new(&mut self.target, NameType::Pattern, max);
+                r.bind_new(&mut self.target, NameType::Pattern, max, how);
                 r.set_slot_insts(self.target.slot, insts);
                 return;
             }
@@ -4355,7 +4366,7 @@ impl Cmd for Assign {
                 r.widen_slot_type(slot, vty, false);
             }
             None => {
-                r.bind_new(&mut self.target, ty, max_len);
+                r.bind_new(&mut self.target, ty, max_len, how);
                 r.set_slot_type(self.target.slot, vty);
                 r.set_declared(self.target.slot, self.ty);
                 r.set_xtce_ty(self.target.slot, self.xtce_check);

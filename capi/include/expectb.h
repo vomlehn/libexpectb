@@ -55,17 +55,17 @@ typedef struct eb_options {
 	/** True to connect the terminal to the I/O object once a script
 	 *  has run to its end, as --interact */
 	bool interact;
-	/** When memory may be allocated: EB_MEM_ALLOC_ANY, or
-	 *  EB_MEM_ALLOC_PARSING_ONLY, as --mem-alloc=parsing-only, under
-	 *  which a script whose commands or I/O object would allocate while
-	 *  it runs is refused; the run itself isn't checked */
+	/** When memory may be allocated: EB_MEM_ALLOC_PARSING_ONLY, the
+	 *  default, as --mem-alloc=parsing-only, under which a script whose
+	 *  commands or I/O object would allocate while it runs is refused,
+	 *  or EB_MEM_ALLOC_ANY; the run itself isn't checked */
 	int mem_alloc;
 	/** The most an expect or match keeps of what came, unless it gives
 	 *  its own max, or a negative number for no limit, as --match-max */
 	int64_t match_max;
 	/** The longest line expect_tty and expect_tty_secret take, unless
-	 *  they give their own max, or a negative number for no limit, as
-	 *  --expect-tty-max */
+	 *  they give their own max, 2000 by default, or a negative number
+	 *  for no limit, as --expect-tty-max */
 	int64_t expect_tty_max;
 } eb_options;
 
@@ -121,17 +121,6 @@ typedef struct eb_variable {
 
 /** A parsed script, ready to run any number of times. */
 typedef struct eb_script eb_script;
-
-/** What to do when a script binds a name in a block inside one where it
- *  is already bound, as a variable given to it is, overriding it there. */
-typedef enum eb_overrides {
-	/** Allow it without a word */
-	EB_OVERRIDES_ALLOW = 0,
-	/** Allow it, with a warning, which eb_script_warnings() gives */
-	EB_OVERRIDES_WARN = 1,
-	/** Make it an error, so the script doesn't parse */
-	EB_OVERRIDES_ERROR = 2,
-} eb_overrides;
 
 /** An XTCE document, read and resolved by eb_xtce_parse(), which any
  *  number of scripts can be parsed with, each keeping the current values
@@ -192,8 +181,6 @@ typedef struct eb_parse_options {
 	 *  use: 0 for expectb's default of 64K, or a negative number for
 	 *  no limit */
 	int64_t max_match_memory;
-	/** What to do when a name overrides another, an eb_overrides */
-	int overrides;
 	/** The functions scripts may call besides the built-in ones, or
 	 *  NULL; they are copied, but their data isn't */
 	const eb_function *functions;
@@ -254,7 +241,7 @@ void eb_options_init(eb_options *options);
 
 /**
  * Set parse options to their defaults: expectb's limit on the matcher's
- * memory, and overriding allowed.
+ * memory, and no functions or XTCE.
  *
  * @param options	The options to set
  */
@@ -279,7 +266,8 @@ eb_script *eb_script_parse(const char *text, int64_t max_match_memory);
  * Parse a script, with options, that starts with variables already set,
  * as if it began by setting them. A program gives a script what it needs
  * to know, such as a host to log in to, this way. The variables are in a
- * block around the script's own, so a script that sets one overrides it.
+ * block around the script's own, and are read-only: a script that sets
+ * one, or binds its name again, doesn't parse.
  *
  * @param text		The script
  * @param options	How to parse it, or NULL for the defaults

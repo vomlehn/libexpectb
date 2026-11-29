@@ -52,18 +52,14 @@ class TestExpectb(unittest.TestCase):
         with self.assertRaisesRegex(expectb.Error, "isn't a name"):
             expectb.Script("", variables={"1x": None})
 
-    def test_overrides(self):
-        """Overriding a variable warns, or is an error, if asked."""
-        text = '$host = "x";'
+    def test_variables_read_only(self):
+        """A variable given to a script can be read, not changed."""
         given = {"host": "h"}
-        self.assertEqual(expectb.Script(text, variables=given).warnings, [])
-        warned = expectb.Script(text, variables=given, overrides="warn")
-        self.assertEqual(len(warned.warnings), 1)
-        self.assertIn("$host changes", warned.warnings[0])
-        with self.assertRaisesRegex(expectb.Error, "changes"):
-            expectb.Script(text, variables=given, overrides="error")
-        with self.assertRaises(ValueError):
-            expectb.Script(text, overrides="maybe")
+        self.assertEqual(
+            expectb.Script("$h = $host;", variables=given).warnings, []
+        )
+        with self.assertRaisesRegex(expectb.Error, "variable given"):
+            expectb.Script('$host = "x";', variables=given)
 
     def test_mem_alloc(self):
         """Under parsing-only, a script that would allocate is refused."""
@@ -166,13 +162,16 @@ class TestFunctionsAndXtce(unittest.TestCase):
         def shout(value, word="down"):
             return value.upper() if word == "up" else value
 
+        # Each gives its longest result, so that the script runs under
+        # the default, mem_alloc="parsing-only"
         script = expectb.Script(
             'send call twice("ab"); send call shout("cd", up); '
             'send call shout("ef");',
             functions={
-                "twice": lambda v: v + v,
+                "twice": expectb.Function(lambda v: v + v, args=["value"],
+                                          max_len=8),
                 "shout": expectb.Function(shout, args=["value", "word"],
-                                          min_args=1),
+                                          min_args=1, max_len=8),
             })
         self.assertEqual(self.sent(script), b"ababCDef")
 
@@ -181,7 +180,9 @@ class TestFunctionsAndXtce(unittest.TestCase):
         def fails():
             raise RuntimeError("told to")
 
-        script = expectb.Script("call fails();", functions={"fails": fails})
+        script = expectb.Script(
+            "call fails();",
+            functions={"fails": expectb.Function(fails, max_len=0)})
         with self.assertRaisesRegex(expectb.Error, "told to"):
             script.run("file", [self.input, self.output], log_user=False)
         with self.assertRaisesRegex(ValueError, "value"):

@@ -95,7 +95,7 @@ impl XtceDoc {
             store,
             scratch,
             decoded,
-            out: Buffer::with_capacity(0),
+            out: RefCell::new(Buffer::with_capacity(0)),
             handles: RefCell::new(Vec::new()),
             types: RefCell::new(Vec::new()),
         }
@@ -117,8 +117,9 @@ pub struct Codec {
     /// The values of the latest container decoded to read a field of a
     /// script's value, kept apart from the current values
     decoded: Store,
-    /// Where pack() packs a container
-    out: Buffer,
+    /// Where pack() packs a container, with room made for the longest of
+    /// those looked up, as they are, so that packing allocates nothing
+    out: RefCell<Buffer>,
     /// The parameters and containers looked up, by the handle given for
     /// each: the handle is the index
     handles: RefCell<Vec<Handle>>,
@@ -322,7 +323,9 @@ impl Codec {
         path: &str,
         slots: &[SlotId],
     ) -> Result<(XtceId, XtceType), String> {
-        let first = slots.first().ok_or(format!("{} holds nothing", path))?;
+        let first = slots
+            .first()
+            .ok_or_else(|| format!("{} holds nothing", path))?;
         let first = self.mission.path_of_slot(*first);
         // Where its own path ends in its scalars' paths
         let tail = path.rsplit('/').next().unwrap_or(path);
@@ -408,7 +411,8 @@ impl Codec {
                     }
                 }
             }
-            let elem = elem.ok_or(format!("{} has no elements", path))?;
+            let elem =
+                elem.ok_or_else(|| format!("{} has no elements", path))?;
             return Ok(XtceType::Array(elem, groups.len()));
         }
         let mut members = Vec::new();
@@ -715,6 +719,14 @@ impl Xtce for Codec {
             .container(self.base_of(base)?, path)
             .map_err(|e| e.to_string())?;
         let max = self.mission.max_bytes(node);
+        // Room to pack it, made while the script is parsed
+        if let Some(max) = max {
+            let mut out = self.out.borrow_mut();
+            if out.capacity() < max {
+                let len = out.len();
+                out.reserve(max - len);
+            }
+        }
         Ok((self.handle(Handle::Container(node)), max))
     }
 
@@ -750,9 +762,11 @@ impl Xtce for Codec {
     ) -> Result<(), String> {
         let (slot, _) = self
             .parameter_of(parameter)
-            .ok_or("not a parameter".to_string())?;
-        let kind = self.mission.slot_type(slot).kind().to_string();
-        let datum = to_datum(&kind, value)?;
+            .ok_or_else(|| "not a parameter".to_string())?;
+        // The kind is borrowed from the mission, as copying it would
+        // allocate each time a parameter is set
+        let ty = self.mission.slot_type(slot);
+        let datum = to_datum(ty.kind(), value)?;
         self.store.set(slot, datum).map_err(|e| e.to_string())
     }
 
@@ -764,7 +778,7 @@ impl Xtce for Codec {
         let node = self.container_of(container)?;
         let packed = self
             .mission
-            .pack(node, &self.store, &mut self.out)
+            .pack(node, &self.store, self.out.get_mut())
             .map_err(|e| e.to_string())?;
         out.clear();
         out.extend_from_slice(packed);
@@ -928,8 +942,9 @@ impl Xtce for Codec {
         entry: XtceId,
     ) -> Result<XtceValue<'_>, String> {
         let node = self.container_of(container)?;
-        let (slot, ty) =
-            self.parameter_of(entry).ok_or("not a field".to_string())?;
+        let (slot, ty) = self
+            .parameter_of(entry)
+            .ok_or_else(|| "not a field".to_string())?;
         self.mission
             .unpack(node, bytes, &mut self.scratch)
             .map_err(|e| e.to_string())?;
@@ -943,7 +958,7 @@ impl Xtce for Codec {
         // criteria give, isn't decoded: its value is the fixed one
         value_of(&self.decoded, slot, ty)
             .or_else(|| self.fixed(node, slot, ty))
-            .ok_or("it has no value".to_string())
+            .ok_or_else(|| "it has no value".to_string())
     }
 
     fn unpack(
@@ -1094,8 +1109,13 @@ mod tests {
             &[i.to_str().unwrap(), o.to_str().unwrap()],
         )
         .unwrap();
-        let mut expectb =
-            Expectb::new(io, compiled.cmds, &RunOptions::default()).unwrap();
+        // The test binary has no counting allocator, so the run can't be
+        // checked
+        let options = RunOptions {
+            check_allocation: false,
+            ..RunOptions::default()
+        };
+        let mut expectb = Expectb::new(io, compiled.cmds, &options).unwrap();
         expectb.set_xtce(Box::new(codec));
         let ending = expectb.execute();
         drop(expectb);
@@ -1235,6 +1255,7 @@ mod tests {
         .unwrap();
         let options = RunOptions {
             log_user: false,
+            check_allocation: false,
             ..RunOptions::default()
         };
         let mut expectb = Expectb::new(io, compiled.cmds, &options).unwrap();
@@ -1367,8 +1388,13 @@ mod tests {
         .unwrap();
         let (i, o) = (input.to_str().unwrap(), output.to_str().unwrap());
         let io = libexpectb::io::open("file", &[i, o]).unwrap();
-        let mut expectb =
-            Expectb::new(io, compiled.cmds, &RunOptions::default()).unwrap();
+        // The test binary has no counting allocator, so the run can't be
+        // checked
+        let options = RunOptions {
+            check_allocation: false,
+            ..RunOptions::default()
+        };
+        let mut expectb = Expectb::new(io, compiled.cmds, &options).unwrap();
         expectb.set_xtce(Box::new(codec));
         let ending = expectb.execute();
         drop(expectb);

@@ -80,8 +80,10 @@ int main()
 
 	// Functions the program gives, and an XTCE document
 	{
+		// Each gives its longest result, so that a script calling it
+		// runs under the default, EB_MEM_ALLOC_PARSING_ONLY
 		std::vector<expectb::Function> functions = {
-			{ "twice", { EB_ARG_VALUE }, 1, -1,
+			{ "twice", { EB_ARG_VALUE }, 1, 8,
 			  [](const std::vector<expectb::Arg> &args) {
 				  return args[0].bytes + args[0].bytes;
 			  } },
