@@ -14,8 +14,6 @@ tcs-xtce-model = { path = "../../../tcs-xtce/rust/tcs-xtce-model" }
 # The model's fixed values are big integers
 num-traits = "0.2"
 
-# This builds on its own, not in expectb's workspace: tcs-xtce's run-time
-# codec, tcs-dynxtce, isn't on crates.io yet, so it comes from a
-# checkout beside expectb's until it is published; then this can join the
-# workspace, and expectb's own command can read XTCE too
-[workspace]
+# tcs-xtce's crates come from a checkout beside expectb's until tcs-xtce
+# has all expectb needs and is published; then these become versions
+# from crates.io

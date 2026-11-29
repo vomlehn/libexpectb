@@ -51,8 +51,28 @@ impl XtceDoc {
     ///
     /// Returns a message if the document can't be read or resolved.
     pub fn read(text: &[u8]) -> Result<XtceDoc, String> {
-        let mission =
-            Mission::read_from([text]).map_err(|e| format!("{:?}", e))?;
+        XtceDoc::read_all(&[text])
+    }
+
+    /// Read the documents a mission is split across, resolved together,
+    /// as `expectb -x core.xtce -x payload.xtce` reads them.
+    ///
+    /// # Arguments
+    ///
+    /// * `texts` - Each document's text, in the order they build on one
+    ///             another
+    ///
+    /// # Returns
+    ///
+    /// The documents, as one.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if a document can't be read, or they can't be
+    /// resolved together.
+    pub fn read_all(texts: &[&[u8]]) -> Result<XtceDoc, String> {
+        let mission = Mission::read_from(texts.iter().copied())
+            .map_err(|e| format!("{:?}", e))?;
         Ok(XtceDoc {
             mission: Rc::new(mission),
         })
