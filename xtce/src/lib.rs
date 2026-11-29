@@ -813,6 +813,48 @@ mod tests {
     use libexpectb::{Expectb, RunOptions};
     use std::path::PathBuf;
 
+    /// A directory of a test's own, under the system's temporary
+    /// directory, removed when it is dropped, so that a test that fails
+    /// leaves nothing behind.
+    struct TestDir {
+        /// The directory
+        path: std::path::PathBuf,
+    }
+
+    impl TestDir {
+        /// Make an empty directory for a test, removing any a test that
+        /// ran before with the same name left.
+        ///
+        /// # Arguments
+        ///
+        /// * `name` - The directory's name, unique to the test
+        ///
+        /// # Returns
+        ///
+        /// The directory.
+        fn new(name: String) -> TestDir {
+            let path = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            TestDir { path }
+        }
+    }
+
+    // A test's directory is used as the path it is
+    impl std::ops::Deref for TestDir {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
     /// Give the directory expectb's examples are in.
     fn examples() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples")
@@ -873,12 +915,11 @@ mod tests {
         let codec = XtceDoc::read(&std::fs::read(xtce).unwrap())
             .unwrap()
             .codec();
-        let dir = std::env::temp_dir().join(format!(
+        let dir = TestDir::new(format!(
             "libexpectb-xtce-{}-{}",
             std::process::id(),
             script.len()
         ));
-        std::fs::create_dir_all(&dir).unwrap();
         let (i, o, l) = (dir.join("in"), dir.join("out"), dir.join("log"));
         std::fs::write(&i, input).unwrap();
         let script = format!(
@@ -909,7 +950,6 @@ mod tests {
         let logged =
             String::from_utf8_lossy(&std::fs::read(&l).unwrap_or_default())
                 .into_owned();
-        std::fs::remove_dir_all(&dir).unwrap();
         (sent, logged)
     }
 
@@ -1050,9 +1090,10 @@ mod tests {
             Some(&codec),
         )
         .unwrap_or_else(|e| panic!("{}", e));
-        let dir = std::env::temp_dir()
-            .join(format!("expectb-ping-xtce-kinds-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new(format!(
+            "expectb-ping-xtce-kinds-{}",
+            std::process::id()
+        ));
         let (input, output) = (dir.join("in"), dir.join("out"));
         std::fs::write(
             &input,
@@ -1067,7 +1108,6 @@ mod tests {
         let ending = expectb.execute();
         drop(expectb);
         let sent = std::fs::read(&output).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
         assert!(ending.is_ok(), "{:?}", ending);
         assert_eq!(
             sent,

@@ -92,6 +92,9 @@ typedef enum eb_value_kind {
 	EB_VALUE_EOF = 5,
 	/** A word given to a function, such as be or le, in bytes and len */
 	EB_VALUE_WORD = 6,
+	/** More came than the command keeps, the bytes in bytes and len, as
+	 *  "overrun" */
+	EB_VALUE_OVERRUN = 7,
 } eb_value_kind;
 
 /** A value, as a variable of a script holds. */

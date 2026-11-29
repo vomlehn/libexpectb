@@ -118,13 +118,16 @@ pub enum ExtraClause {
     /// What to do at the end of the input, and the name its value is
     /// bound to
     Eof(Option<NameRef>, Result<Cmds, ParsingError>),
+    /// What to do if more comes than the command keeps, and the name its
+    /// value is bound to
+    Overrun(Option<NameRef>, Result<Cmds, ParsingError>),
 }
 
 /// The type the grammar's commands are.
 type CmdResult = Result<Box<dyn Cmd>, ParsingError>;
 
-/// Make expect_before or expect_after from its clauses, each of timeout and
-/// eof given at most once.
+/// Make expect_before or expect_after from its clauses, each of timeout,
+/// eof and overrun given at most once.
 ///
 /// # Arguments
 ///
@@ -138,7 +141,7 @@ type CmdResult = Result<Box<dyn Cmd>, ParsingError>;
 ///
 /// # Errors
 ///
-/// Returns an error if timeout or eof is given twice.
+/// Returns an error if timeout, eof or overrun is given twice.
 pub fn extra_cmd<'input>(
     line: usize,
     after: bool,
@@ -150,10 +153,11 @@ pub fn extra_cmd<'input>(
     let mut tries = Vec::new();
     let mut timeout = None;
     let mut eof = None;
+    let mut overrun = None;
     for (loc, clause) in clauses {
         let twice = || ParseError::User {
             error: LexicalError::Invalid(
-                "timeout and eof may each be given once",
+                "timeout, eof and overrun may each be given once",
                 loc,
             ),
         };
@@ -182,11 +186,20 @@ pub fn extra_cmd<'input>(
                     Err(e) => return Ok(Err(e)),
                 }
             }
+            ExtraClause::Overrun(name, cmds) => {
+                if overrun.is_some() {
+                    return Err(twice());
+                }
+                match cmds {
+                    Ok(cmds) => overrun = Some(Clause::new(name, cmds)),
+                    Err(e) => return Ok(Err(e)),
+                }
+            }
         }
     }
     Ok(Ok(Box::new(ExpectExtra::new(
         after,
-        Extra::new(tries, timeout, eof),
+        Extra::new(tries, timeout, eof, overrun),
         line,
     ))))
 }

@@ -160,6 +160,9 @@ pub const EB_VALUE_TIMEOUT: c_int = 4;
 pub const EB_VALUE_EOF: c_int = 5;
 /// A word given to a function, such as be or le, as its bytes
 pub const EB_VALUE_WORD: c_int = 6;
+/// More came than the command keeps, the bytes in bytes and len, as
+/// `overrun`
+pub const EB_VALUE_OVERRUN: c_int = 7;
 
 /// A function's argument that is a value
 pub const EB_ARG_VALUE: c_int = 0;
@@ -266,6 +269,7 @@ fn c_value(arg: &Arg) -> eb_value {
         Arg::Value(Value::NoMatch(b)) => bytes(EB_VALUE_NOMATCH, b),
         Arg::Value(Value::Timeout(b)) => bytes(EB_VALUE_TIMEOUT, b),
         Arg::Value(Value::Eof(b)) => bytes(EB_VALUE_EOF, b),
+        Arg::Value(Value::Overrun(b)) => bytes(EB_VALUE_OVERRUN, b),
         Arg::Value(Value::Number(n)) => number(*n),
         Arg::Value(Value::Num(n)) => number(n.as_f64().unwrap_or(f64::NAN)),
         Arg::Value(_) => eb_value {
@@ -461,6 +465,7 @@ unsafe fn value(value: &eb_value) -> Option<Value> {
         EB_VALUE_NOMATCH => Value::NoMatch(bytes()?),
         EB_VALUE_TIMEOUT => Value::Timeout(bytes()?),
         EB_VALUE_EOF => Value::Eof(bytes()?),
+        EB_VALUE_OVERRUN => Value::Overrun(bytes()?),
         kind => {
             set_error(&format!("{} isn't a kind of value", kind));
             return None;

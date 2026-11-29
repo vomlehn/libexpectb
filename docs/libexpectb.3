@@ -300,9 +300,10 @@ with
 .Dv EB_VALUE_NONE ;
 or
 .Dv EB_VALUE_NOMATCH ,
-.Dv EB_VALUE_TIMEOUT
+.Dv EB_VALUE_TIMEOUT ,
+.Dv EB_VALUE_EOF
 or
-.Dv EB_VALUE_EOF ,
+.Dv EB_VALUE_OVERRUN ,
 with the bytes received before.
 The values are copied.
 .Fn eb_script_warnings

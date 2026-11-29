@@ -117,10 +117,11 @@ pub struct Expectb {
     scratch: Vec<u8>,
     /// True while a command that captures is matching
     capturing: bool,
-    /// True if the last command cut short was cut short by the end of
-    /// the input, not by the time or the reads running out
-    last_eof: bool,
-    /// True to match letters in the input as if they were lower case, as
+    /// What cut the last command cut short short: the time or the reads
+    /// running out, the end of the input, or more coming than it keeps
+    last_cut: BytesKind,
+    /// The most the last command overrun could keep
+    last_most: usize,
     /// True for letters to match in either case, from config anycase
     anycase: bool,
     /// True for config log_file to append to the file it opens, as
@@ -236,6 +237,9 @@ pub(crate) struct Keep {
     /// The most bytes of what came stored when nothing matched, the
     /// newest, or None for all
     pub came: Option<usize>,
+    /// The most that may come with nothing matched before the command is
+    /// cut short by an overrun, or None for no limit
+    pub overrun: Option<usize>,
 }
 
 /// A setting's value, borrowed.
@@ -344,6 +348,8 @@ pub enum BytesKind {
     Timeout,
     /// The input ended
     Eof,
+    /// More came than the command keeps, with nothing matched
+    Overrun,
 }
 
 impl BytesKind {
@@ -362,6 +368,7 @@ impl BytesKind {
             BytesKind::NoMatch => Value::NoMatch(bytes),
             BytesKind::Timeout => Value::Timeout(bytes),
             BytesKind::Eof => Value::Eof(bytes),
+            BytesKind::Overrun => Value::Overrun(bytes),
         }
     }
 
@@ -380,6 +387,7 @@ impl BytesKind {
             Value::NoMatch(_) => Some(BytesKind::NoMatch),
             Value::Timeout(_) => Some(BytesKind::Timeout),
             Value::Eof(_) => Some(BytesKind::Eof),
+            Value::Overrun(_) => Some(BytesKind::Overrun),
             _ => None,
         }
     }
@@ -546,7 +554,8 @@ impl Expectb {
             num_scratch: Vec::new(),
             scratch: Vec::new(),
             capturing: false,
-            last_eof: false,
+            last_cut: BytesKind::Timeout,
+            last_most: 0,
             anycase: false,
             log_append: true,
             log_all: false,
@@ -639,7 +648,8 @@ impl Expectb {
                         Value::Bytes(b)
                         | Value::NoMatch(b)
                         | Value::Timeout(b)
-                        | Value::Eof(b) => b,
+                        | Value::Eof(b)
+                        | Value::Overrun(b) => b,
                         _ => &mut self.spare[slot],
                     };
                     buffer.reserve(*size);
@@ -1882,14 +1892,23 @@ impl Expectb {
         self.capture.push(byte);
     }
 
-    /// Say whether the last command cut short was cut short by the end of
-    /// the input.
+    /// Say what cut the last command cut short short.
     ///
     /// # Returns
     ///
-    /// True for the end of the input, false for a timeout.
-    pub(crate) fn last_was_eof(&self) -> bool {
-        self.last_eof
+    /// Timeout, for the time or the reads running out; Eof, for the end
+    /// of the input; Overrun, for more coming than it keeps.
+    pub(crate) fn last_cut(&self) -> BytesKind {
+        self.last_cut
+    }
+
+    /// Give the most the last command overrun could keep.
+    ///
+    /// # Returns
+    ///
+    /// The bytes.
+    pub(crate) fn last_most(&self) -> usize {
+        self.last_most
     }
 
     /// Make sure the matcher has room for a program compiled while the
@@ -2121,7 +2140,7 @@ impl Expectb {
         if own_capture {
             self.start_capture(keep);
         }
-        let outcome = self.match_input(prog, options.within, options.anycase);
+        let outcome = self.match_input(prog, options, keep.overrun);
         if options.peek && matches!(&outcome, Ok(o) if o.winner.is_some()) {
             self.buffer.unread(&self.capture);
         }
@@ -2135,7 +2154,9 @@ impl Expectb {
     /// Match a command's program against the input. The bytes already
     /// buffered are looked at first; more are read only when they run
     /// out. The command is cut short when the timeout expires, the
-    /// maximum number of reads has been issued or the input ends.
+    /// maximum number of reads has been issued or the input ends, or by
+    /// an overrun, when a byte comes that would make what came more than
+    /// it keeps; that byte is left for the next command.
     ///
     /// Every byte that some thread advanced over is consumed. The byte
     /// that decided the command by failing every thread, and the rest of
@@ -2143,11 +2164,12 @@ impl Expectb {
     ///
     /// # Arguments
     ///
-    /// * `prog`   - The command's program
-    /// * `within`  - The command's own timeout, if it has one, in place
-    ///               of the script's
-    /// * `anycase` - True for letters to match in either case for this
-    ///               command, as its anycase option asks
+    /// * `prog`    - The command's program
+    /// * `options` - How it matches: its own timeout, if it has one, in
+    ///               place of the script's, and whether letters match in
+    ///               either case
+    /// * `most`    - The most that may come with nothing matched, or None
+    ///               for no limit
     ///
     /// # Returns
     ///
@@ -2159,9 +2181,10 @@ impl Expectb {
     fn match_input(
         &mut self,
         prog: &Program,
-        within: Option<Duration>,
-        anycase: bool,
+        options: &cmd::MatchOptions,
+        most: Option<usize>,
     ) -> Result<Outcome, ExpectbExecutorError> {
+        let (within, anycase) = (options.within, options.anycase);
         let deadline = self.carry_deadline.take().or_else(|| {
             within
                 .or(self.timeout.map(Duration::from))
@@ -2171,16 +2194,24 @@ impl Expectb {
         let mut reads = 0;
 
         self.matcher.start(prog);
-        self.last_eof = false;
+        self.last_cut = BytesKind::Timeout;
+        // What has come since the command started, to find an overrun
+        let mut came = 0;
 
         loop {
             while !self.matcher.is_decided() {
                 match self.buffer.peek() {
                     None => break,
                     Some(byte) => {
+                        if let Some(most) = most.filter(|&most| came >= most) {
+                            self.last_cut = BytesKind::Overrun;
+                            self.last_most = most;
+                            return Ok(self.decide(prog, true));
+                        }
                         // With anycase, a letter matches in either case
                         let anycase = anycase || self.anycase;
                         if self.matcher.step(prog, byte, anycase) {
+                            came += 1;
                             self.buffer.advance();
                             if self.capturing {
                                 self.capture_byte(byte);
@@ -2224,7 +2255,7 @@ impl Expectb {
             match self.io.read(space, timeout)? {
                 None => return Ok(self.decide(prog, true)),
                 Some(0) => {
-                    self.last_eof = true;
+                    self.last_cut = BytesKind::Eof;
                     return Ok(self.decide(prog, true));
                 }
                 Some(size) => {
@@ -2382,6 +2413,12 @@ pub enum ExpectbExecutorError {
     ExpectMismatch(String, Vec<u8>),
     #[error("Timed out waiting for {0}, received {}", hex_string(.1))]
     ExpectTimeout(String, Vec<u8>),
+    #[error(
+        "More than {1} bytes came waiting for {0}, the most kept; \
+         received {}",
+        hex_string(.2)
+    )]
+    ExpectOverrun(String, usize, Vec<u8>),
     #[error("Unable to look up \"{0}\": {1}")]
     DnsLookupError(String, #[source] std::io::Error),
     #[error("I/O error: {0}")]

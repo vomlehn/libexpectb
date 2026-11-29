@@ -275,7 +275,8 @@ ExpectContinueCmd: Result<Box<dyn Cmd>, ParsingError> = {
     <loc:@L> Expect Continue Semicolon=>Ok(Box::new(ExpectContinue::new(loc.lineno()))),
 }
 
-// expect_before and expect_after: tries, and timeout and eof clauses
+// expect_before and expect_after: tries, and timeout, eof and overrun
+// clauses
 ExpectExtraCmd: Result<Box<dyn Cmd>, ParsingError> = {
     <loc:@L> ExpectBefore LBrace <clauses:ExtraClause*> RBrace=>?
         extra_cmd(loc.lineno(), false, clauses),
@@ -287,6 +288,8 @@ ExtraClause: (TokLoc<'input>, ExtraClause) = {
     <loc:@L> <t:TryClause>=>(loc, ExtraClause::Try(t)),
     <loc:@L> Timeout <name:BoundName?> <cmds:Block>=>(loc, ExtraClause::Timeout(name, cmds)),
     <loc:@L> Eof <name:BoundName?> <cmds:Block>=>(loc, ExtraClause::Eof(name, cmds)),
+    <loc:@L> Overrun <name:BoundName?> <cmds:Block>=>
+        (loc, ExtraClause::Overrun(name, cmds)),
 }
 
 BreakCmd: Result<Box<dyn Cmd>, ParsingError> = {
@@ -437,9 +440,10 @@ Source: Result<Source, ParsingError> = {
     },
     <loc:@L> Match <options:MatchOpts> LBrace <tries:TryClauses> <ends:MatchEnds> RBrace=>{
         let options = MatchOptions { line: loc.lineno(), ..options };
-        let (timeout, eof, otherwise) = ends?;
+        let (timeout, eof, overrun, otherwise) = ends?;
         Ok(Source::Match(match_cmd(budget, loc, tries?, otherwise)
-                             .with_ends(timeout, eof).with_options(options)))
+                             .with_ends(timeout, eof, overrun)
+                             .with_options(options)))
     },
     Loop <cmds:Block>=>Ok(Source::Loop(Loop::new(cmds?))),
     Env <loc:@L> <name:TextString> Semicolon=>? {
@@ -559,6 +563,8 @@ Item: Item<'input> = {
     <loc:@L> Timeout=>
         Item::Operand(Piece::Kind(Value::Timeout(Vec::new())), loc),
     <loc:@L> Eof=>Item::Operand(Piece::Kind(Value::Eof(Vec::new())), loc),
+    <loc:@L> Overrun=>
+        Item::Operand(Piece::Kind(Value::Overrun(Vec::new())), loc),
     <loc:@L> NoMatch=>
         Item::Operand(Piece::Kind(Value::NoMatch(Vec::new())), loc),
     <loc:@L> NoneValue=>Item::Operand(Piece::Kind(Value::NoneValue), loc),
@@ -966,18 +972,21 @@ LoopCmd: Result<Box<dyn Cmd>, ParsingError> = {
 MatchCmd: Result<Box<dyn Cmd>, ParsingError> = {
     <loc:@L> Match <options:MatchOpts> LBrace <tries:TryClauses> <ends:MatchEnds> RBrace=>{
         let options = MatchOptions { line: loc.lineno(), ..options };
-        let (timeout, eof, otherwise) = ends?;
+        let (timeout, eof, overrun, otherwise) = ends?;
         Ok(Box::new(match_cmd(budget, loc, tries?, otherwise)
-                        .with_ends(timeout, eof).with_options(options)))
+                        .with_ends(timeout, eof, overrun)
+                        .with_options(options)))
     },
 }
 
-// A match's clauses for when no try wins: timeout, eof and otherwise, as
-// expect(1)'s timeout, eof and default patterns, each at most once, in
-// any order
-MatchEnds: Result<(Option<Clause>, Option<Clause>, Option<Clause>), ParsingError> = {
+// A match's clauses for when no try wins: timeout, eof, overrun and
+// otherwise, as expect(1)'s timeout, eof, full_buffer and default
+// patterns, each at most once, in any order
+MatchEnds: Result<(Option<Clause>, Option<Clause>, Option<Clause>,
+                   Option<Clause>), ParsingError> = {
     <ends:MatchEnd*>=>? {
-        let (mut timeout, mut eof, mut otherwise) = (None, None, None);
+        let (mut timeout, mut eof, mut overrun, mut otherwise) =
+            (None, None, None, None);
         for (loc, word, name, cmds) in ends {
             let cmds = match cmds {
                 Ok(cmds)=>cmds,
@@ -986,6 +995,8 @@ MatchEnds: Result<(Option<Clause>, Option<Clause>, Option<Clause>), ParsingError
             let (slot, twice) = match word {
                 "timeout"=>(&mut timeout, "a match has more than one timeout clause"),
                 "eof"=>(&mut eof, "a match has more than one eof clause"),
+                "overrun"=>(&mut overrun,
+                            "a match has more than one overrun clause"),
                 _=>(&mut otherwise, "a match has more than one otherwise clause"),
             };
             if slot.is_some() {
@@ -993,7 +1004,7 @@ MatchEnds: Result<(Option<Clause>, Option<Clause>, Option<Clause>), ParsingError
             }
             *slot = Some(Clause::new(name, cmds));
         }
-        Ok(Ok((timeout, eof, otherwise)))
+        Ok(Ok((timeout, eof, overrun, otherwise)))
     }
 }
 
@@ -1001,12 +1012,14 @@ MatchEnds: Result<(Option<Clause>, Option<Clause>, Option<Clause>), ParsingError
 MatchEnd: (TokLoc<'input>, &'static str, Option<NameRef>, Result<Cmds, ParsingError>) = {
     <loc:@L> Timeout <name:BoundName?> <cmds:Block>=>(loc, "timeout", name, cmds),
     <loc:@L> Eof <name:BoundName?> <cmds:Block>=>(loc, "eof", name, cmds),
+    <loc:@L> Overrun <name:BoundName?> <cmds:Block>=>
+        (loc, "overrun", name, cmds),
     <loc:@L> Otherwise <name:BoundName?> <cmds:Block>=>(loc, "otherwise", name, cmds),
 }
 
 // The name a clause binds the command's value to, in parentheses, as a
 // Rust match arm takes apart an enum variant: what came, with the kind
-// timeout, eof or nomatch
+// timeout, eof, overrun or nomatch
 BoundName: NameRef = {
     LParen <loc:@L> <name:Name> RParen=>name_ref(name, loc),
 }
@@ -1317,6 +1330,7 @@ extern {
         Else=>Tok::Else(_),
         Env=>Tok::Env(_),
         Eof=>Tok::Eof(_),
+        Overrun=>Tok::Overrun(_),
         EqEq=>Tok::EqEq(_),
         Eprint=>Tok::Eprint(_),
         Eprintln=>Tok::Eprintln(_),

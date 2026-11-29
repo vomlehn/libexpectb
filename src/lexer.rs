@@ -47,6 +47,8 @@ pub enum Tok<'input> {
     Else(&'input str),
     Env(&'input str),
     Eof(&'input str),
+    /// The overrun keyword
+    Overrun(&'input str),
     EqEq(&'input str),
     Eprint(&'input str),
     Eprintln(&'input str),
@@ -357,6 +359,7 @@ impl<'input> fmt::Display for Tok<'input> {
             | Tok::Else(token)
             | Tok::Env(token)
             | Tok::Eof(token)
+            | Tok::Overrun(token)
             | Tok::EqEq(token)
             | Tok::False(token)
             | Tok::If(token)
@@ -1171,6 +1174,7 @@ impl<'input> Lexer<'input> {
             "else" => Tok::Else(self.token()),
             "env" => Tok::Env(self.token()),
             "eof" => Tok::Eof(self.token()),
+            "overrun" => Tok::Overrun(self.token()),
             "false" => Tok::False(self.token()),
             "if" => Tok::If(self.token()),
             "nomatch" => Tok::NoMatch(self.token()),

@@ -957,7 +957,7 @@ impl<'a> Horns<'a> {
 }
 
 /// Give the kind of value an expect or match that nothing matched has:
-/// nomatch, timeout or eof.
+/// nomatch, timeout, eof or overrun.
 ///
 /// # Arguments
 ///
@@ -968,10 +968,9 @@ impl<'a> Horns<'a> {
 ///
 /// The kind.
 fn unmatched_kind(expectb: &Expectb, outcome: &Outcome) -> BytesKind {
-    match (outcome.cut_short, expectb.last_was_eof()) {
-        (false, _) => BytesKind::NoMatch,
-        (true, true) => BytesKind::Eof,
-        (true, false) => BytesKind::Timeout,
+    match outcome.cut_short {
+        false => BytesKind::NoMatch,
+        true => expectb.last_cut(),
     }
 }
 
@@ -1187,10 +1186,18 @@ impl MatchOptions {
             (Some(a), Some(b)) => Some(a.max(b) + expectb.window_slack()),
             _ => None,
         };
+        // More may come than a pattern anchored with ^ can match only up
+        // to a max the command gives
+        let overrun = match (self.max, bounded_anchored) {
+            (Limit::Bytes(n), _) => Some(n as usize),
+            (_, true) => None,
+            (_, false) => limit,
+        };
         Keep {
             window,
             matched,
             came,
+            overrun,
         }
     }
 }
@@ -1269,7 +1276,7 @@ impl Clause {
     /// # Arguments
     ///
     /// * `expectb` - The running script
-    /// * `kind`    - The kind of value: timeout, eof or nomatch
+    /// * `kind`    - The kind of value: timeout, eof, overrun or nomatch
     ///
     /// # Returns
     ///
@@ -1571,18 +1578,24 @@ impl Expect {
     ///
     /// # Returns
     ///
-    /// The error: a mismatch, or a timeout or the end of the input.
+    /// The error: a mismatch, an overrun, or a timeout or the end of the
+    /// input.
     fn failure(
         &self,
         expectb: &Expectb,
         outcome: &Outcome,
     ) -> ExpectbExecutorError {
-        match outcome.cut_short {
-            false => ExpectbExecutorError::ExpectMismatch(
+        match (outcome.cut_short, expectb.last_cut()) {
+            (false, _) => ExpectbExecutorError::ExpectMismatch(
                 self.compiled.pattern.to_string(),
                 expectb.looked_at(),
             ),
-            true => ExpectbExecutorError::ExpectTimeout(
+            (true, BytesKind::Overrun) => ExpectbExecutorError::ExpectOverrun(
+                self.compiled.pattern.to_string(),
+                expectb.last_most(),
+                expectb.looked_at(),
+            ),
+            (true, _) => ExpectbExecutorError::ExpectTimeout(
                 self.compiled.pattern.to_string(),
                 expectb.looked_at(),
             ),
@@ -1864,6 +1877,9 @@ pub struct Match {
     /// What to do if no horn matched before the input ended, in place of
     /// otherwise, as expect(1)'s eof pattern
     eof: Option<Clause>,
+    /// What to do if more came than the command keeps with no horn
+    /// matched, in place of otherwise, as expect(1)'s full_buffer pattern
+    overrun: Option<Clause>,
     /// Every horn's pattern compiled into one program, if none uses names
     program: Option<Program>,
     /// How it matches
@@ -1910,6 +1926,7 @@ impl Match {
             otherwise,
             timeout: None,
             eof: None,
+            overrun: None,
             program,
             options: MatchOptions::default(),
             keeps: false,
@@ -1922,12 +1939,13 @@ impl Match {
         }
     }
 
-    /// Give the match its timeout and eof clauses.
+    /// Give the match its timeout, eof and overrun clauses.
     ///
     /// # Arguments
     ///
     /// * `timeout` - What to do on a timeout, if anything
     /// * `eof`     - What to do at the end of the input, if anything
+    /// * `overrun` - What to do if more comes than it keeps, if anything
     ///
     /// # Returns
     ///
@@ -1936,9 +1954,11 @@ impl Match {
         mut self,
         timeout: Option<Clause>,
         eof: Option<Clause>,
+        overrun: Option<Clause>,
     ) -> Match {
         self.timeout = timeout;
         self.eof = eof;
+        self.overrun = overrun;
         self
     }
 
@@ -1969,9 +1989,9 @@ impl Match {
     ///
     /// # Returns
     ///
-    /// The timeout, eof and otherwise clauses, those there are.
+    /// The timeout, eof, overrun and otherwise clauses, those there are.
     fn ends(&self) -> impl Iterator<Item = &Clause> {
-        [&self.timeout, &self.eof, &self.otherwise]
+        [&self.timeout, &self.eof, &self.overrun, &self.otherwise]
             .into_iter()
             .flatten()
     }
@@ -2005,6 +2025,7 @@ impl Match {
                     otherwise: self.otherwise.as_ref(),
                     timeout: self.timeout.as_ref(),
                     eof: self.eof.as_ref(),
+                    overrun: self.overrun.as_ref(),
                     keep: self.keeps,
                 },
                 target,
@@ -2085,9 +2106,14 @@ impl Match {
         }
         // A clause's name holds what came, as nothing matched
         let came = limit.came(max_len, self.anchored);
-        for clause in [&mut self.timeout, &mut self.eof, &mut self.otherwise]
-            .into_iter()
-            .flatten()
+        for clause in [
+            &mut self.timeout,
+            &mut self.eof,
+            &mut self.overrun,
+            &mut self.otherwise,
+        ]
+        .into_iter()
+        .flatten()
         {
             clause.resolve(r, came);
         }
@@ -2104,6 +2130,7 @@ impl fmt::Display for Match {
         for (word, clause) in [
             ("timeout", &self.timeout),
             ("eof", &self.eof),
+            ("overrun", &self.overrun),
             ("otherwise", &self.otherwise),
         ] {
             if let Some(clause) = clause {
@@ -4372,6 +4399,8 @@ pub struct Extra {
     timeout: Option<Clause>,
     /// What to do at the end of the input, if anything
     eof: Option<Clause>,
+    /// What to do if more comes than the command keeps, if anything
+    overrun: Option<Clause>,
     /// True if a clause binds a name to what came, so it is kept
     keep: bool,
     /// The longest match of its tries, once resolved, if known
@@ -4388,6 +4417,8 @@ impl Extra {
     /// * `tries`   - The tries
     /// * `timeout` - What to do on a timeout, if anything
     /// * `eof`     - What to do at the end of the input, if anything
+    /// * `overrun` - What to do if more comes than the command keeps, if
+    ///               anything
     ///
     /// # Returns
     ///
@@ -4396,30 +4427,33 @@ impl Extra {
         tries: Vec<Try>,
         timeout: Option<Clause>,
         eof: Option<Clause>,
+        overrun: Option<Clause>,
     ) -> Extra {
         Extra {
             tries,
             timeout,
             eof,
+            overrun,
             keep: false,
             max_len: Some(Size::default()),
             anchored: true,
         }
     }
 
-    /// Give the clause for a timeout or the end of the input.
+    /// Give the clause for what cut a command short.
     ///
     /// # Arguments
     ///
-    /// * `eof` - True for the end of the input
+    /// * `cut` - What cut it short: Timeout, Eof or Overrun
     ///
     /// # Returns
     ///
     /// The clause, if any.
-    fn clause(&self, eof: bool) -> Option<&Clause> {
-        match eof {
-            true => self.eof.as_ref(),
-            false => self.timeout.as_ref(),
+    fn clause(&self, cut: BytesKind) -> Option<&Clause> {
+        match cut {
+            BytesKind::Eof => self.eof.as_ref(),
+            BytesKind::Overrun => self.overrun.as_ref(),
+            _ => self.timeout.as_ref(),
         }
     }
 }
@@ -4434,6 +4468,8 @@ struct Ends<'a> {
     timeout: Option<&'a Clause>,
     /// The clause for the end of the input
     eof: Option<&'a Clause>,
+    /// The clause for more coming than the command keeps
+    overrun: Option<&'a Clause>,
     /// True if a clause binds a name to what came, so it must be kept
     keep: bool,
 }
@@ -4549,13 +4585,14 @@ fn run_clauses(
         return Ok(Ran::Done(left));
     }
 
-    let eof = kind == BytesKind::Eof;
     let stopped = outcome.cut_short;
-    // The command's own timeout or eof clause, for what cut it short
-    let own_end = match (stopped, eof) {
+    // The command's own timeout, eof or overrun clause, for what cut it
+    // short
+    let own_end = match (stopped, kind) {
         (false, _) => None,
-        (true, true) => ends.eof,
-        (true, false) => ends.timeout,
+        (true, BytesKind::Eof) => ends.eof,
+        (true, BytesKind::Overrun) => ends.overrun,
+        (true, _) => ends.timeout,
     };
     // An assigned match runs otherwise only when nothing matched; a
     // timeout or the end of input is its value, after its own clause for
@@ -4572,14 +4609,14 @@ fn run_clauses(
     let handler = before
         .as_deref()
         .filter(|_| stopped)
-        .and_then(|b| b.clause(eof))
+        .and_then(|b| b.clause(kind))
         .or(own_end)
         .or(ends.otherwise)
         .or_else(|| {
             after
                 .as_deref()
                 .filter(|_| stopped)
-                .and_then(|a| a.clause(eof))
+                .and_then(|a| a.clause(kind))
         });
     match handler {
         Some(clause) => {
@@ -4623,7 +4660,8 @@ impl ExpectExtra {
     pub fn new(after: bool, extra: Extra, line: usize) -> ExpectExtra {
         let empty = extra.tries.is_empty()
             && extra.timeout.is_none()
-            && extra.eof.is_none();
+            && extra.eof.is_none()
+            && extra.overrun.is_none();
         ExpectExtra {
             after,
             extra: (!empty).then(|| Rc::new(extra)),
@@ -4650,6 +4688,9 @@ impl fmt::Display for ExpectExtra {
             if let Some(clause) = &extra.eof {
                 write!(f, " eof{}", clause)?;
             }
+            if let Some(clause) = &extra.overrun {
+                write!(f, " overrun{}", clause)?;
+            }
         }
         write!(f, " }}")
     }
@@ -4667,7 +4708,7 @@ impl Cmd for ExpectExtra {
         if let Some(extra) = &self.extra {
             blocks.extend(extra.tries.iter().map(|t| &t.cmds));
             blocks.extend(
-                [&extra.timeout, &extra.eof]
+                [&extra.timeout, &extra.eof, &extra.overrun]
                     .into_iter()
                     .flatten()
                     .map(|c| &c.cmds),
@@ -4711,12 +4752,14 @@ impl Cmd for ExpectExtra {
         for one_try in &mut extra.tries {
             one_try.resolve_body(r, Limit::Default);
         }
-        for clause in [&mut extra.timeout, &mut extra.eof].into_iter().flatten()
+        for clause in [&mut extra.timeout, &mut extra.eof, &mut extra.overrun]
+            .into_iter()
+            .flatten()
         {
             clause.to_default = true;
             clause.resolve(r, Some(Size::match_max()));
         }
-        extra.keep = [&extra.timeout, &extra.eof]
+        extra.keep = [&extra.timeout, &extra.eof, &extra.overrun]
             .into_iter()
             .flatten()
             .any(|c| c.name.is_some())

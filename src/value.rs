@@ -34,6 +34,9 @@ pub enum Value {
     Timeout(Vec<u8>),
     /// The input ended first, after these bytes
     Eof(Vec<u8>),
+    /// More came than the command keeps, its max, with nothing matched:
+    /// these bytes, all that it keeps
+    Overrun(Vec<u8>),
     /// A number, from config
     Number(f64),
     /// A number of a built-in type, as an expression gives
@@ -67,7 +70,8 @@ impl Value {
             Value::Bytes(b)
             | Value::NoMatch(b)
             | Value::Timeout(b)
-            | Value::Eof(b) => Some(b),
+            | Value::Eof(b)
+            | Value::Overrun(b) => Some(b),
             _ => None,
         }
     }
@@ -82,7 +86,8 @@ impl Value {
             Value::Bytes(b)
             | Value::NoMatch(b)
             | Value::Timeout(b)
-            | Value::Eof(b) => Some(b),
+            | Value::Eof(b)
+            | Value::Overrun(b) => Some(b),
             _ => None,
         }
     }
@@ -98,6 +103,7 @@ impl Value {
             Value::NoMatch(_) => "nomatch",
             Value::Timeout(_) => "timeout",
             Value::Eof(_) => "eof",
+            Value::Overrun(_) => "overrun",
             Value::Number(_) | Value::Num(_) => "a number",
             Value::Array(_) => "an array",
             Value::NoneValue => "none",
@@ -106,8 +112,8 @@ impl Value {
     }
 
     /// Compare two values as `==` does: bytes with bytes exactly, numbers
-    /// as numbers, and a value of kind nomatch, timeout or eof equals only
-    /// the word for its kind, whatever its bytes.
+    /// as numbers, and a value of kind nomatch, timeout, eof or overrun
+    /// equals only the word for its kind, whatever its bytes.
     ///
     /// # Arguments
     ///
@@ -130,6 +136,7 @@ impl Value {
             (Value::NoMatch(_), Value::NoMatch(_))
             | (Value::Timeout(_), Value::Timeout(_))
             | (Value::Eof(_), Value::Eof(_))
+            | (Value::Overrun(_), Value::Overrun(_))
             | (Value::NoneValue, Value::NoneValue) => true,
             (Value::Array(a), Value::Array(b)) => a == b,
             _ => false,
@@ -145,7 +152,10 @@ impl Value {
     pub fn write_text(&self, out: &mut Vec<u8>) {
         match self {
             Value::Bytes(b) => out.extend_from_slice(b),
-            Value::NoMatch(b) | Value::Timeout(b) | Value::Eof(b) => {
+            Value::NoMatch(b)
+            | Value::Timeout(b)
+            | Value::Eof(b)
+            | Value::Overrun(b) => {
                 out.extend_from_slice(self.kind_word().as_bytes());
                 out.push(b' ');
                 out.extend_from_slice(b);
@@ -204,7 +214,10 @@ impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Value::Bytes(b) => fmt_hex(f, b),
-            Value::NoMatch(b) | Value::Timeout(b) | Value::Eof(b) => {
+            Value::NoMatch(b)
+            | Value::Timeout(b)
+            | Value::Eof(b)
+            | Value::Overrun(b) => {
                 write!(f, "{} ", self.kind_word())?;
                 fmt_hex(f, b)
             }
