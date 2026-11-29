@@ -178,6 +178,9 @@ pub struct Expectb {
     truncated: Vec<bool>,
     /// How many calls of procedures are running, one inside another
     depth: usize,
+    /// What an interact in the script needs while it runs, if it has one,
+    /// made before the run; taken while an interact runs
+    interact_room: Option<interact::InteractRoom>,
     /// The lowest address of the stack of the thread running the script,
     /// once it runs, if it can be found, to stop calls before they
     /// overflow it
@@ -345,6 +348,20 @@ impl Default for RunOptions {
             check_allocation: true,
         }
     }
+}
+
+/// What a read from the I/O object gave.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Read {
+    /// Nothing came in time
+    Timeout,
+    /// The input ended
+    Eof,
+    /// A message came, but was dropped, as an injected error would have
+    /// spoilt it
+    Dropped,
+    /// Bytes came, which are in the input buffer
+    Data,
 }
 
 /// The kinds of value that hold bytes.
@@ -525,6 +542,7 @@ impl Expectb {
         expectb.match_max = options.match_max;
         expectb.max_match_memory = expectb.cmds.match_limit();
         expectb.checked = options.check_allocation;
+        expectb.make_interact_room();
         expectb.apply_mem_alloc(options.mem_alloc)?;
         Ok(expectb)
     }
@@ -604,6 +622,7 @@ impl Expectb {
             carry_deadline: None,
             truncated: vec![false; slots],
             depth: 0,
+            interact_room: None,
             stack_low: None,
             match_max: Some(DEFAULT_MATCH_MAX),
             capture_keep: Keep::default(),
@@ -1420,6 +1439,122 @@ impl Expectb {
     /// * `cmds` - The commands
     pub(crate) fn set_on_exit(&mut self, cmds: std::sync::Arc<Cmds>) {
         self.on_exit = Some(cmds);
+    }
+
+    /// Make what an interact in the script needs while it runs, if it has
+    /// one, so that it allocates nothing then.
+    fn make_interact_room(&mut self) {
+        let Some((held, window)) = self.cmds.run_room().interact else {
+            return;
+        };
+        let limit = self.sizing_match_max().map(|n| n as u64);
+        let tty = self.expect_tty_max.map(|n| n as u64);
+        let size = |s: resolve::Size, default: usize| {
+            s.eval(limit, tty).map_or(default, |n| n as usize)
+        };
+        self.interact_room = Some(interact::InteractRoom::new(
+            &self.cmds.match_sizing(),
+            size(held, 0),
+            size(window, DEFAULT_MATCH_MAX),
+            self.buffer.size(),
+        ));
+    }
+
+    /// Take what an interact needs while it runs.
+    ///
+    /// # Returns
+    ///
+    /// The room, or None if the script has no interact, or one is running.
+    pub(crate) fn take_interact_room(
+        &mut self,
+    ) -> Option<interact::InteractRoom> {
+        self.interact_room.take()
+    }
+
+    /// Put back what take_interact_room() gave.
+    ///
+    /// # Arguments
+    ///
+    /// * `room` - The room
+    pub(crate) fn put_interact_room(&mut self, room: interact::InteractRoom) {
+        self.interact_room = Some(room);
+    }
+
+    /// Give the file descriptor the I/O object's input arrives on.
+    ///
+    /// # Returns
+    ///
+    /// The descriptor, or None if it has none to wait on.
+    pub(crate) fn io_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        self.io.raw_fd()
+    }
+
+    /// Say whether the I/O object is standard input and output.
+    ///
+    /// # Returns
+    ///
+    /// True if it is.
+    pub(crate) fn io_is_stdio(&self) -> bool {
+        self.io.is_stdio()
+    }
+
+    /// Say whether Enter reaches the I/O object as a newline in an
+    /// interactive session.
+    ///
+    /// # Returns
+    ///
+    /// True if it does.
+    pub(crate) fn io_enter_is_newline(&self) -> bool {
+        self.io.enter_is_newline()
+    }
+
+    /// Say whether config anycase is on.
+    ///
+    /// # Returns
+    ///
+    /// True if it is.
+    pub(crate) fn anycase(&self) -> bool {
+        self.anycase
+    }
+
+    /// Give the bytes read from the I/O object that nothing has used yet.
+    ///
+    /// # Returns
+    ///
+    /// The bytes.
+    pub(crate) fn unused_input(&self) -> &[u8] {
+        self.buffer.unused()
+    }
+
+    /// Mark bytes read from the I/O object as used.
+    ///
+    /// # Arguments
+    ///
+    /// * `n` - How many, from the first unused
+    pub(crate) fn use_input(&mut self, n: usize) {
+        for _ in 0..n {
+            self.buffer.advance();
+        }
+    }
+
+    /// Send bytes to the I/O object, all of them.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The bytes
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a write fails.
+    pub(crate) fn io_send(
+        &mut self,
+        mut bytes: &[u8],
+    ) -> Result<(), ExpectbExecutorError> {
+        while !bytes.is_empty() {
+            let n = self.io.write(bytes)?;
+            bytes = &bytes[n..];
+        }
+        Ok(())
     }
 
     /// Give the script, shared, for a call to find a procedure's body in
@@ -2371,45 +2506,71 @@ impl Expectb {
             };
 
             reads += 1;
-            let space = self.buffer.space();
-            match self.io.read(space, timeout)? {
-                None => return Ok(self.decide(prog, true)),
-                Some(0) => {
+            match self.read_input(timeout, self.log_user)? {
+                Read::Timeout => return Ok(self.decide(prog, true)),
+                Read::Eof => {
                     self.last_cut = BytesKind::Eof;
                     return Ok(self.decide(prog, true));
                 }
-                Some(size) => {
-                    if self.input_errors.active() {
-                        if self.io.messages() {
-                            // A message that would hold an error is
-                            // dropped, judged by its whole length
-                            let len = self.io.message_len().unwrap_or(size);
-                            if self.input_errors.drops(&mut self.rng, len) {
-                                debug!(
-                                    "injected: dropped a {}-byte message",
-                                    len
-                                );
-                                continue;
-                            }
-                        } else {
-                            self.input_errors
-                                .flip(&mut self.rng, &mut space[..size]);
-                        }
-                    }
-                    if self.log_user {
-                        log_received(&space[..size]);
-                    }
-                    // The log has what log_user shows, or all of it
-                    if let (Some((file, _)), true) =
-                        (&mut self.log_file, self.log_user || self.log_all)
-                    {
-                        use std::io::Write;
-                        let _ = file.write_all(&space[..size]);
-                    }
-                    self.buffer.filled(size);
-                }
+                Read::Dropped | Read::Data => {}
             }
         }
+    }
+
+    /// Read from the I/O object into the input buffer, which must have no
+    /// unused bytes: inject errors as config input_ber asks, show what came
+    /// if asked, and log it.
+    ///
+    /// # Arguments
+    ///
+    /// * `timeout` - The longest to wait, or None to wait as long as it
+    ///               takes
+    /// * `show`    - True to copy what came to standard output, as
+    ///               log_user does
+    ///
+    /// # Returns
+    ///
+    /// What the read gave.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the read fails.
+    pub(crate) fn read_input(
+        &mut self,
+        timeout: Option<Duration>,
+        show: bool,
+    ) -> Result<Read, ExpectbExecutorError> {
+        let space = self.buffer.space();
+        let size = match self.io.read(space, timeout)? {
+            None => return Ok(Read::Timeout),
+            Some(0) => return Ok(Read::Eof),
+            Some(size) => size,
+        };
+        if self.input_errors.active() {
+            if self.io.messages() {
+                // A message that would hold an error is dropped, judged
+                // by its whole length
+                let len = self.io.message_len().unwrap_or(size);
+                if self.input_errors.drops(&mut self.rng, len) {
+                    debug!("injected: dropped a {}-byte message", len);
+                    return Ok(Read::Dropped);
+                }
+            } else {
+                self.input_errors.flip(&mut self.rng, &mut space[..size]);
+            }
+        }
+        if show {
+            log_received(&space[..size]);
+        }
+        // The log has what log_user shows, or all of it
+        if let (Some((file, _)), true) =
+            (&mut self.log_file, self.log_user || self.log_all)
+        {
+            use std::io::Write;
+            let _ = file.write_all(&space[..size]);
+        }
+        self.buffer.filled(size);
+        Ok(Read::Data)
     }
 
     /// Decide a command: find the winner and consume the input up to the

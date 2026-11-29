@@ -33,6 +33,8 @@ pub enum Tok<'input> {
     Break(&'input str),
     /// fn, which declares a procedure
     Fn(&'input str),
+    /// interact, which hands the I/O object to the person
+    Interact(&'input str),
     /// return, which ends a procedure
     Return(&'input str),
     /// ->, before the type a procedure returns
@@ -358,6 +360,7 @@ impl<'input> fmt::Display for Tok<'input> {
             Tok::Bar(token)
             | Tok::Break(token)
             | Tok::Fn(token)
+            | Tok::Interact(token)
             | Tok::Return(token)
             | Tok::Arrow(token)
             | Tok::Colon(token)
@@ -1209,6 +1212,7 @@ impl<'input> Lexer<'input> {
             "expect_tty_secret" => Tok::ExpectTtySecret(self.token()),
             "break" => Tok::Break(self.token()),
             "fn" => Tok::Fn(self.token()),
+            "interact" => Tok::Interact(self.token()),
             "return" => Tok::Return(self.token()),
             "as" => Tok::As(self.token()),
             "pack" => Tok::Pack(self.token()),

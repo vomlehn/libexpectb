@@ -855,6 +855,10 @@ impl Input for FdIo {
         self.child.is_some()
     }
 
+    fn is_stdio(&self) -> bool {
+        matches!((&self.source, &self.sink), (Source::Stdin, Sink::Stdout))
+    }
+
     /// A socket whose type is a datagram, raw or sequenced-packet one
     /// reads messages
     fn messages(&self) -> bool {

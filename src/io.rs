@@ -43,6 +43,17 @@ pub trait Input {
         false
     }
 
+    /// Say whether the I/O object is the process's own standard input and
+    /// output, so that an interactive session talks to the person at
+    /// /dev/tty instead.
+    ///
+    /// # Returns
+    ///
+    /// True if it is.
+    fn is_stdio(&self) -> bool {
+        false
+    }
+
     /// Say whether the object reads and writes messages, such as
     /// datagrams, each read giving one and each write sending one, rather
     /// than a stream of bytes.

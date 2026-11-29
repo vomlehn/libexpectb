@@ -18,6 +18,7 @@ use crate::cmd::{Assign, Break, Call, CallArg, CallExpr, Cmd, Cmds, Cond,
     Source, XtceSet, Pack, Unpack, UnpackCmd, SpaceSystem};
 use crate::xtce::XtceRef;
 use crate::procs::{FnDecl, Return as ReturnCmd};
+use crate::interact::{End as InteractEnd, Interact as InteractCommand, Watch};
 use crate::functions::CrcParams;
 use crate::value::{NameRef, Piece, PrintExpr, Value};
 use crate::expr::{BinOp, Num, Type};
@@ -184,6 +185,7 @@ Command: Result<Box<dyn Cmd>, ParsingError> = {
     <BreakCmd>,
     <FnCmd>,
     <ReturnStmt>,
+    <InteractCmd>,
     <CallCmd>,
     <ConfigCmd>,
     <CrcCmd>,
@@ -303,6 +305,70 @@ BreakCmd: Result<Box<dyn Cmd>, ParsingError> = {
         };
         Ok(Ok(Box::new(Break::with_value(value, loc.lineno()))))
     }
+}
+
+// interact; or interact { ... }: hand the I/O object to the person, with
+// clauses on what they type, input, and what it sends them, output
+InteractCmd: Result<Box<dyn Cmd>, ParsingError> = {
+    <i:InteractExpr>=>Ok(Box::new(i?)),
+    <loc:@L> Interact <options:MatchOpts> Semicolon=>{
+        let options = MatchOptions { line: loc.lineno(), ..options };
+        Ok(Box::new(InteractCommand::new(options, Vec::new(), Vec::new(),
+                                         None, None)))
+    },
+}
+
+InteractExpr: Result<InteractCommand, ParsingError> = {
+    <loc:@L> Interact <options:MatchOpts> LBrace <clauses:InteractClause*>
+        <ends:InteractEndClause*> RBrace=>? {
+        let options = MatchOptions { line: loc.lineno(), ..options };
+        let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
+        for (cloc, side, name, pattern, cmds) in clauses {
+            let cmds = match cmds {
+                Ok(cmds) => cmds,
+                Err(e) => return Ok(Err(e)),
+            };
+            match side {
+                "input" => inputs.push(Watch::new(name, pattern, cmds)),
+                "output" => outputs.push(Watch::new(name, pattern, cmds)),
+                _ => return Err(invalid("an interact's clauses are input, \
+                    output, timeout and eof", cloc)),
+            }
+        }
+        let (mut timeout, mut eof) = (None, None);
+        for (eloc, word, name, cmds) in ends {
+            let cmds = match cmds {
+                Ok(cmds) => cmds,
+                Err(e) => return Ok(Err(e)),
+            };
+            let (slot, twice) = match word {
+                "timeout" => (&mut timeout,
+                              "an interact has more than one timeout clause"),
+                _ => (&mut eof, "an interact has more than one eof clause"),
+            };
+            if slot.is_some() {
+                return Err(invalid(twice, eloc));
+            }
+            *slot = Some(InteractEnd::new(name, cmds));
+        }
+        Ok(Ok(InteractCommand::new(options, inputs, outputs, timeout, eof)))
+    },
+}
+
+// input($name) pattern { ... } or output($name) pattern { ... }
+InteractClause: (TokLoc<'input>, &'input str, NameRef, Pattern,
+                 Result<Cmds, ParsingError>) = {
+    <loc:@L> <side:Id> <name:BoundName> <pattern:ExpectExpr>
+        LBrace <cmds:Commands> RBrace=>{
+        let side = match side { Tok::Id(s)=>s, _=>unreachable!() };
+        (loc, side, name, pattern, cmds)
+    },
+}
+
+InteractEndClause: (TokLoc<'input>, &'static str, Option<NameRef>,
+                    Result<Cmds, ParsingError>) = {
+    <loc:@L> Timeout <name:BoundName?> <cmds:Block>=>(loc, "timeout", name, cmds),
+    <loc:@L> Eof <name:BoundName?> <cmds:Block>=>(loc, "eof", name, cmds),
 }
 
 // fn name($a, $b: T) -> T { ... }: a procedure, which call runs; the
@@ -517,6 +583,7 @@ Source: Result<Source, ParsingError> = {
                              .with_options(options)))
     },
     Loop <cmds:Block>=>Ok(Source::Loop(Loop::new(cmds?))),
+    <i:InteractExpr>=>Ok(Source::Interact(Box::new(i?))),
     Env <loc:@L> <name:TextString> Semicolon=>? {
         let bytes = name.text_string_bytes(loc)
             .map_err(|error| ParseError::User { error })?;
@@ -1390,6 +1457,7 @@ extern {
         Bar=>Tok::Bar(_),
         Break=>Tok::Break(_),
         Fn=>Tok::Fn(_),
+        Interact=>Tok::Interact(_),
         Return=>Tok::Return(_),
         Arrow=>Tok::Arrow(_),
         Call=>Tok::Call(_),

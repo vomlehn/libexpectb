@@ -475,6 +475,23 @@ impl Matcher {
             .collect()
     }
 
+    /// Give where the earliest match any thread is still working on
+    /// starts, so that the bytes before it can no longer be part of a
+    /// match, as an interact sends on what is typed once nothing can
+    /// still match it.
+    ///
+    /// # Returns
+    ///
+    /// The number of bytes from the start of the command to where it
+    /// starts; the bytes consumed, if no thread is working on one.
+    pub fn earliest_start(&self) -> u64 {
+        self.clist.starts[..self.clist.len]
+            .iter()
+            .copied()
+            .min()
+            .unwrap_or(self.consumed)
+    }
+
     /// Give the number of bytes consumed so far.
     ///
     /// # Returns

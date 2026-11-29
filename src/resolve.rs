@@ -281,6 +281,9 @@ pub struct RunRoom {
     /// What makes the script as a whole allocate while it runs, as
     /// --mem-alloc=parsing-only reports it
     pub notes: Vec<String>,
+    /// If the script has an interact, the most it holds back of what the
+    /// person types, and the most it keeps of what the I/O object sends
+    pub interact: Option<(Size, Size)>,
 }
 
 impl RunRoom {
@@ -462,6 +465,8 @@ pub struct Resolver<'f> {
     proc_values: Vec<(usize, usize)>,
     /// What to do when a procedure calls itself
     recursion: Recursion,
+    /// True while an interact's clauses are resolved
+    in_interact: bool,
 }
 
 impl<'f> Resolver<'f> {
@@ -503,6 +508,7 @@ impl<'f> Resolver<'f> {
             proc_calls: Vec::new(),
             proc_values: Vec::new(),
             recursion: Recursion::default(),
+            in_interact: false,
         }
     }
 
@@ -1575,6 +1581,48 @@ impl<'f> Resolver<'f> {
     /// in, if it is assigned.
     pub fn innermost_loop(&self) -> Option<Option<usize>> {
         self.loops.last().copied()
+    }
+
+    /// Start resolving an interact's clauses: expect continue can't reach
+    /// out of them, and another interact can't be in them.
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The line of the interact
+    ///
+    /// # Returns
+    ///
+    /// What is set aside, for leave_interact() to put back.
+    pub fn enter_interact(&mut self, line: usize) -> usize {
+        if self.in_interact {
+            self.error(line, "interact is in another interact's clause");
+        }
+        self.in_interact = true;
+        std::mem::replace(&mut self.clauses, 0)
+    }
+
+    /// Finish resolving an interact's clauses.
+    ///
+    /// # Arguments
+    ///
+    /// * `clauses` - What enter_interact() set aside
+    pub fn leave_interact(&mut self, clauses: usize) {
+        self.in_interact = false;
+        self.clauses = clauses;
+    }
+
+    /// Record what an interact needs, so that its room is made before the
+    /// run.
+    ///
+    /// # Arguments
+    ///
+    /// * `held`   - The most it holds back of what the person types
+    /// * `window` - The most it keeps of what the I/O object sends
+    pub fn note_interact(&mut self, held: Size, window: Size) {
+        self.room.interact = Some(match self.room.interact {
+            Some((h, w)) => (h.most(held), w.most(window)),
+            None => (held, window),
+        });
     }
 
     /// Say what to do when a procedure calls itself.

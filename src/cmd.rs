@@ -3887,6 +3887,8 @@ pub enum Source {
     Match(Match),
     /// A loop: the value its break gives
     Loop(Loop),
+    /// An interact, whose break gives the value
+    Interact(Box<crate::interact::Interact>),
     /// A call: the function's result
     Call(CallExpr),
     /// An environment variable, read when the script was parsed
@@ -4246,6 +4248,7 @@ impl fmt::Display for Assign {
             Source::Expect(e) => write!(f, "{}", e),
             Source::Match(m) => write!(f, "{}", m),
             Source::Loop(l) => write!(f, "{}", l),
+            Source::Interact(i) => write!(f, "{}", i),
             Source::Call(c) => write!(f, "{};", c),
             Source::Env(name, _) => {
                 write!(f, "env {};", crate::value::quote_text(name))
@@ -4293,6 +4296,7 @@ impl Cmd for Assign {
             Source::Pack(_) | Source::Unpack(_) => self.max_len.is_some(),
             Source::Fields(_) => false,
             Source::Loop(_)
+            | Source::Interact(_)
             | Source::Env(..)
             | Source::ConfigGet(_)
             | Source::Pattern(_) => true,
@@ -4303,6 +4307,7 @@ impl Cmd for Assign {
         match &self.source {
             Source::Match(m) => m.blocks(),
             Source::Loop(l) => l.blocks(),
+            Source::Interact(i) => i.blocks(),
             _ => Vec::new(),
         }
     }
@@ -4455,6 +4460,19 @@ impl Cmd for Assign {
                 }
                 return;
             }
+            Source::Interact(i) => {
+                // As a loop: its breaks give the value
+                let slot = match existing {
+                    Some(slot) => slot,
+                    None => r.new_slot(NameType::Value, Some(Size::default())),
+                };
+                i.resolve_interact(r, Some(slot));
+                match existing {
+                    Some(slot) => self.target.slot = slot,
+                    None => r.bind(&mut self.target, slot, how),
+                }
+                return;
+            }
             Source::Call(c) => {
                 vty = Ty::Unknown;
                 (NameType::Value, c.resolve(r))
@@ -4533,6 +4551,7 @@ impl Cmd for Assign {
             Source::Expect(e) => e.match_sizing(),
             Source::Match(m) => m.match_sizing(),
             Source::Loop(l) => l.match_sizing(),
+            Source::Interact(i) => i.match_sizing(),
             _ => MatchSizing::default(),
         }
     }
@@ -4576,6 +4595,11 @@ impl Assign {
             Source::Loop(l) => {
                 l.execute(expectb)?;
                 // The loop's break has bound its value
+                return Ok(false);
+            }
+            Source::Interact(i) => {
+                // Its break has bound its value, or it is none
+                i.run(expectb)?;
                 return Ok(false);
             }
             Source::Call(c) => {
