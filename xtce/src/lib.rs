@@ -18,7 +18,7 @@
 //! The C, C++ and Python bindings read XTCE with it too.
 
 use libexpectb::expr::{Num, NumKind, NumType, Order, Prim, Raw};
-use libexpectb::xtce::{Xtce, XtceId, XtceType, XtceValue};
+use libexpectb::xtce::{Xtce, XtceError, XtceId, XtceType, XtceValue};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tcs_dynxtce::{
     Datum, Mission, NodeId, Scratch, SetError, SlotId, SpaceSystemId, Store,
@@ -485,6 +485,25 @@ fn script_type(vt: &model::VType) -> Result<XtceType, String> {
     }
 }
 
+/// Give expectb's error for one the codec gave when packing or unpacking:
+/// what went wrong, and the field it went wrong in, by name, so that a
+/// script's user sees which field a packet failed in. Making it allocates
+/// nothing: the name is borrowed from the mission.
+///
+/// # Arguments
+///
+/// * `error` - The codec's error
+///
+/// # Returns
+///
+/// The error.
+fn codec_error(error: &tcs_dynxtce::RunError) -> XtceError {
+    // tcs-dynxtce's message names the field itself for now; once its
+    // errors carry the field's id rather than a copy of its name, the
+    // name is looked up in the mission here
+    XtceError::new(error)
+}
+
 /// Give a number that looks random, the same each time for the same
 /// input: SplitMix64's mixing of it.
 ///
@@ -729,10 +748,10 @@ impl Xtce for Codec {
         ty: XtceId,
         count: usize,
         value: &mut dyn FnMut(usize) -> XtceValue<'v>,
-    ) -> Result<(), String> {
+    ) -> Result<(), XtceError> {
         let index = match locked(&self.handles).get(ty.0) {
             Some(Handle::Type(index)) => *index,
-            _ => return Err("not a parameter type".to_string()),
+            _ => return Err("not a parameter type".into()),
         };
         let mut types = locked(&self.types);
         let TypeRoom {
@@ -750,7 +769,7 @@ impl Xtce for Codec {
                 out,
             )
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(XtceError::new)
     }
 
     fn container(
@@ -803,22 +822,22 @@ impl Xtce for Codec {
         &mut self,
         parameter: XtceId,
         value: XtceValue<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<(), XtceError> {
         let (slot, _) = self
             .parameter_of(parameter)
-            .ok_or_else(|| "not a parameter".to_string())?;
+            .ok_or(XtceError::from("not a parameter"))?;
         // The kind is borrowed from the mission, as copying it would
         // allocate each time a parameter is set
         let ty = self.mission.slot_type(slot);
         let datum = to_datum(ty.kind(), value)?;
-        self.store.set(slot, datum).map_err(|e| e.to_string())
+        self.store.set(slot, datum).map_err(XtceError::new)
     }
 
     fn pack(
         &mut self,
         container: XtceId,
         out: &mut Vec<u8>,
-    ) -> Result<(), String> {
+    ) -> Result<(), XtceError> {
         let node = self.container_of(container)?;
         let packed = self
             .mission
@@ -827,7 +846,7 @@ impl Xtce for Codec {
                 &self.store,
                 self.out.get_mut().unwrap_or_else(|e| e.into_inner()),
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| codec_error(&e))?;
         out.clear();
         out.extend_from_slice(packed);
         Ok(())
@@ -1035,13 +1054,20 @@ impl Xtce for Codec {
     }
 
     /// Bytes that aren't the container are a normal outcome as a script
-    /// runs, so the message is left empty, which allocates nothing.
-    fn check(&mut self, container: XtceId, bytes: &[u8]) -> Result<(), String> {
+    /// runs, so the message is an XtceError, which allocates nothing. What
+    /// the codec allocates for its own error is counted as allocated
+    /// while handling an error, which --mem-alloc=parsing-only allows.
+    fn check(
+        &mut self,
+        container: XtceId,
+        bytes: &[u8],
+    ) -> Result<(), XtceError> {
         let node = self.container_of(container)?;
-        self.mission
-            .unpack(node, bytes, &mut self.scratch)
-            .map(|_| ())
-            .map_err(|_| String::new())
+        let (mission, scratch) = (&self.mission, &mut self.scratch);
+        libexpectb::alloc::handling_error(|| {
+            mission.unpack(node, bytes, scratch).map(|_| ())
+        })
+        .map_err(|e| codec_error(&e))
     }
 
     fn field(
@@ -1049,37 +1075,41 @@ impl Xtce for Codec {
         container: XtceId,
         bytes: &[u8],
         entry: XtceId,
-    ) -> Result<XtceValue<'_>, String> {
+    ) -> Result<XtceValue<'_>, XtceError> {
         let node = self.container_of(container)?;
         let (slot, ty) = self
             .parameter_of(entry)
-            .ok_or_else(|| "not a field".to_string())?;
-        self.mission
-            .unpack(node, bytes, &mut self.scratch)
-            .map_err(|e| e.to_string())?;
+            .ok_or(XtceError::from("not a field"))?;
+        let (mission, scratch) = (&self.mission, &mut self.scratch);
+        libexpectb::alloc::handling_error(|| {
+            mission
+                .unpack(node, bytes, scratch)
+                .map_err(|e| codec_error(&e))
+        })?;
         // Only this entry is read, so only it is cleared of the last
         // container's value
         self.decoded.clear(slot);
-        self.decoded
-            .commit(&self.scratch)
-            .map_err(|e| e.to_string())?;
+        self.decoded.commit(&self.scratch).map_err(XtceError::new)?;
         // A field the container fixes, such as one its restriction
         // criteria give, isn't decoded: its value is the fixed one
         value_of(&self.decoded, slot, ty)
             .or_else(|| self.fixed(node, slot, ty))
-            .ok_or_else(|| "it has no value".to_string())
+            .ok_or(XtceError::from("it has no value"))
     }
 
     fn unpack(
         &mut self,
         container: XtceId,
         bytes: &[u8],
-    ) -> Result<(), String> {
+    ) -> Result<(), XtceError> {
         let node = self.container_of(container)?;
-        self.mission
-            .unpack(node, bytes, &mut self.scratch)
-            .map_err(|e| e.to_string())?;
-        self.store.commit(&self.scratch).map_err(|e| e.to_string())
+        let (mission, scratch) = (&self.mission, &mut self.scratch);
+        libexpectb::alloc::handling_error(|| {
+            mission
+                .unpack(node, bytes, scratch)
+                .map_err(|e| codec_error(&e))
+        })?;
+        self.store.commit(&self.scratch).map_err(XtceError::new)
     }
 }
 
@@ -1362,6 +1392,61 @@ mod tests {
         let (event, _) = codec.container(None, "/S/Event").unwrap();
         let e = codec.pattern(event).unwrap_err();
         assert!(e.contains("/S/Note"), "{}", e);
+    }
+
+    #[test]
+    fn test_failed_decode_names_field() {
+        // A packet that isn't the container gives an error naming the
+        // field it failed in, as the codec reports it, both from the codec
+        // and when it ends a script
+        let packets =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("packets.xtce");
+        let mut codec = XtceDoc::read(&std::fs::read(&packets).unwrap())
+            .unwrap()
+            .codec();
+        let (checked, _) = codec.container(None, "/S/Checked").unwrap();
+        let bad = [0x00, 0x03, 0x00, 0x04, 0x12, 0x34, 0x00, 0x00];
+        let e = codec.check(checked, &bad).unwrap_err();
+        assert!(e.as_str().contains("Crc"), "{}", e);
+        let compiled = compile_with_xtce(
+            "unpack ${/S/Checked} 0x[00 03 00 04 12 34 00 00];",
+            &CompileOptions::default(),
+            &Functions::builtin(),
+            &[],
+            Some(&codec),
+        )
+        .unwrap_or_else(|e| panic!("{}", e));
+        let dir = TestDir::new(format!(
+            "libexpectb-xtce-names-{}",
+            std::process::id()
+        ));
+        let (i, o) = (dir.join("in"), dir.join("out"));
+        std::fs::write(&i, b"").unwrap();
+        let io = libexpectb::io::open(
+            "file",
+            &[i.to_str().unwrap(), o.to_str().unwrap()],
+        )
+        .unwrap();
+        let options = RunOptions {
+            check_allocation: false,
+            ..RunOptions::default()
+        };
+        let mut expectb = Expectb::new(io, compiled.cmds, &options).unwrap();
+        expectb.set_xtce(Box::new(codec));
+        let e = expectb.execute().unwrap_err().to_string();
+        assert!(e.contains("Crc"), "{}", e);
+    }
+
+    #[test]
+    fn test_xtce_error_holds_text() {
+        // Text that fits is kept whole; longer text is cut at a
+        // character's start, never inside one
+        assert_eq!(XtceError::new("Crc: bad").as_str(), "Crc: bad");
+        let long = "é".repeat(100);
+        let cut = XtceError::new(&long);
+        assert!(cut.as_str().len() <= libexpectb::xtce::XTCE_ERROR_MAX);
+        assert!(long.starts_with(cut.as_str()));
+        assert!(!cut.as_str().is_empty());
     }
 
     #[test]

@@ -185,6 +185,9 @@ pub struct Expectb {
     /// once it runs, if it can be found, to stop calls before they
     /// overflow it
     stack_low: Option<usize>,
+    /// True to check, at each call of a procedure, that the thread's stack
+    /// has room for it, as RunOptions::stack_check asks
+    stack_check: bool,
     /// The most an expect or match keeps of what came, unless it says
     /// otherwise, as expect(1)'s match_max, or None for no limit
     match_max: Option<usize>,
@@ -326,14 +329,20 @@ pub struct RunOptions {
     /// allocator; false for a program that doesn't install it, whose
     /// commands and I/O object are still checked before the run
     pub check_allocation: bool,
+    /// True to check, at each call of a procedure, that the stack of the
+    /// thread running the script has room for it, so that calls nested
+    /// too deep fail with an error rather than overflow the stack, which
+    /// aborts the process; false to leave it out, as --stack-check=false
+    pub stack_check: bool,
 }
 
 impl Default for RunOptions {
     /// Give expectb's defaults, which are expect(1)'s where it has them:
     /// the I/O object's read size, no limit on reads, a ten-second
     /// timeout, no trace, log_user on, 2000 bytes kept of what came, a
-    /// line typed of up to 2000 bytes, and memory allocated only until
-    /// the script runs, checked. The more restrictive choice is the
+    /// line typed of up to 2000 bytes, memory allocated only until the
+    /// script runs, checked, and each call's room on the stack checked.
+    /// The more restrictive choice is the
     /// default, as expectb is for places where memory is short.
     fn default() -> RunOptions {
         RunOptions {
@@ -346,6 +355,7 @@ impl Default for RunOptions {
             expect_tty_max: Some(DEFAULT_EXPECT_TTY_MAX),
             mem_alloc: alloc::MemAlloc::ParsingOnly,
             check_allocation: true,
+            stack_check: true,
         }
     }
 }
@@ -542,6 +552,7 @@ impl Expectb {
         expectb.match_max = options.match_max;
         expectb.max_match_memory = expectb.cmds.match_limit();
         expectb.checked = options.check_allocation;
+        expectb.stack_check = options.stack_check;
         expectb.make_interact_room();
         expectb.apply_mem_alloc(options.mem_alloc)?;
         Ok(expectb)
@@ -624,6 +635,7 @@ impl Expectb {
             depth: 0,
             interact_room: None,
             stack_low: None,
+            stack_check: true,
             match_max: Some(DEFAULT_MATCH_MAX),
             capture_keep: Keep::default(),
             capture_matched: false,
@@ -1578,17 +1590,24 @@ impl Expectb {
     /// # Errors
     ///
     /// Returns TooDeep if calls would nest deeper than procs::MAX_DEPTH,
-    /// or leave less than stack::MARGIN of the thread's stack.
+    /// or StackShort if, with the stack checked, the call would leave less
+    /// than stack::MARGIN of the thread's stack.
     pub(crate) fn enter_call(
         &mut self,
         name: &str,
         line: usize,
     ) -> Result<(), ExpectbExecutorError> {
+        if self.depth >= procs::MAX_DEPTH {
+            return Err(ExpectbExecutorError::TooDeep(name.to_string(), line));
+        }
         let short = self
             .stack_low
             .is_some_and(|low| stack::left(low) < stack::MARGIN);
-        if self.depth >= procs::MAX_DEPTH || short {
-            return Err(ExpectbExecutorError::TooDeep(name.to_string(), line));
+        if short {
+            return Err(ExpectbExecutorError::StackShort(
+                name.to_string(),
+                line,
+            ));
         }
         self.depth += 1;
         Ok(())
@@ -2317,8 +2336,12 @@ impl Expectb {
             return Err(ExpectbExecutorError::NotCounting);
         }
         let cmds = self.cmds.clone();
-        // The thread running the script may not be the one that made it
-        self.stack_low = stack::low_bound();
+        // The thread running the script may not be the one that made it;
+        // with no bound, calls aren't checked against the stack
+        self.stack_low = match self.stack_check {
+            true => stack::low_bound(),
+            false => None,
+        };
         self.run_start = alloc::counts();
         self.on_exit = None;
         let result = cmds.execute(self);
@@ -2731,12 +2754,21 @@ pub enum ExpectbExecutorError {
     Return,
     /// A call of a procedure nested deeper than procs::MAX_DEPTH
     #[error(
-        "line {1}: the call of {0} nests calls deeper than {max}, or than \
-         the stack of the thread running the script allows, as a \
+        "line {1}: the call of {0} nests calls deeper than {max}, as a \
          procedure that recurses without end does",
         max = procs::MAX_DEPTH
     )]
     TooDeep(String, usize),
+    /// A call of a procedure would leave the thread running the script
+    /// too little stack, which would overflow it
+    #[error(
+        "line {1}: the call of {0} would leave less than {margin} bytes of \
+         the stack of the thread running the script, which calls nested \
+         this deep would overflow; give the thread a larger stack, or \
+         leave the check out with --stack-check=false",
+        margin = stack::MARGIN
+    )]
+    StackShort(String, usize),
     #[error("Unable to open {0}: {1}")]
     OpenFailed(String, #[source] std::io::Error),
     /// A control action the I/O object or terminal doesn't have, or that
@@ -3162,11 +3194,62 @@ mod tests {
     }
 
     #[test]
+    fn test_stack_check() {
+        // On a thread with a small stack, deep calls fail with an error
+        // saying the stack would run short, which names the option; with
+        // the check left out, shallow calls still run
+        use crate::parse::{compile_with, CompileOptions, Recursion};
+        let compile = |script: &str| {
+            let options = CompileOptions {
+                recursion: Recursion::Allow,
+                ..CompileOptions::default()
+            };
+            compile_with(
+                script,
+                &options,
+                &crate::functions::Functions::builtin(),
+                &[],
+            )
+            .unwrap()
+            .cmds
+        };
+        let run_with = |cmds: Cmds, stack_check: bool| {
+            let io = MockIo {
+                input: Default::default(),
+                output: Arc::new(Mutex::new(Vec::new())),
+            };
+            let options = crate::RunOptions {
+                stack_check,
+                ..test_options(None)
+            };
+            let mut expectb =
+                Expectb::new(Box::new(io), cmds, &options).unwrap();
+            expectb.execute().map_err(|e| e.to_string())
+        };
+        let deep = compile(
+            "fn f($n: u32be) { if $n > 0 { call f($n - 1); } } call f(900);",
+        );
+        let e = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || run_with(deep, true))
+            .unwrap()
+            .join()
+            .unwrap();
+        if crate::stack::low_bound().is_some() {
+            let e = e.unwrap_err();
+            assert!(e.contains("--stack-check=false"), "{}", e);
+        }
+        let shallow = compile(
+            "fn f($n: u32be) { if $n > 0 { call f($n - 1); } } call f(3);",
+        );
+        assert!(run_with(shallow, false).is_ok());
+    }
+
+    #[test]
     fn test_interact_match_memory() {
         use crate::parse::{compile_with_limit, CompileError};
-        let bytes = |script: &str| {
-            compile_with_limit(script, None).unwrap().1.bytes()
-        };
+        let bytes =
+            |script: &str| compile_with_limit(script, None).unwrap().1.bytes();
         let alone = bytes("expect \"ab\";");
         let empty = bytes("expect \"ab\"; interact;");
         let watching = bytes(
@@ -3352,14 +3435,14 @@ mod tests {
             &mut self,
             parameter: crate::xtce::XtceId,
             value: crate::xtce::XtceValue<'_>,
-        ) -> Result<(), String> {
+        ) -> Result<(), crate::xtce::XtceError> {
             use crate::xtce::XtceValue;
             match (parameter.0, value) {
                 (0, XtceValue::Num(n)) => self.seq = Some(n),
                 (1, XtceValue::Bytes(b)) if b.len() == 2 => {
                     self.data = Some(b.to_vec())
                 }
-                _ => return Err("doesn't fit".to_string()),
+                _ => return Err("doesn't fit".into()),
             }
             Ok(())
         }
@@ -3368,7 +3451,7 @@ mod tests {
             &mut self,
             _container: crate::xtce::XtceId,
             out: &mut Vec<u8>,
-        ) -> Result<(), String> {
+        ) -> Result<(), crate::xtce::XtceError> {
             let mut word = [0u8; 8];
             let seq = self.seq.ok_or("no Seq")?;
             seq.encode(&mut word)?;
@@ -3407,10 +3490,10 @@ mod tests {
             &mut self,
             _container: crate::xtce::XtceId,
             bytes: &[u8],
-        ) -> Result<(), String> {
+        ) -> Result<(), crate::xtce::XtceError> {
             match bytes.len() == 4 && bytes[0] != 0xff {
                 true => Ok(()),
-                false => Err("not a Msg".to_string()),
+                false => Err("not a Msg".into()),
             }
         }
 
@@ -3419,7 +3502,8 @@ mod tests {
             container: crate::xtce::XtceId,
             bytes: &[u8],
             entry: crate::xtce::XtceId,
-        ) -> Result<crate::xtce::XtceValue<'_>, String> {
+        ) -> Result<crate::xtce::XtceValue<'_>, crate::xtce::XtceError>
+        {
             use crate::xtce::XtceValue;
             self.check(container, bytes)?;
             if entry.0 == 0 {
@@ -3437,9 +3521,9 @@ mod tests {
             &mut self,
             _container: crate::xtce::XtceId,
             bytes: &[u8],
-        ) -> Result<(), String> {
+        ) -> Result<(), crate::xtce::XtceError> {
             if bytes.len() != 4 || bytes[0] == 0xff {
-                return Err("not a Msg".to_string());
+                return Err("not a Msg".into());
             }
             let t = crate::expr::NumType::parse("u16be").unwrap();
             self.seq = Some(crate::expr::Num::decode(&bytes[..2], t)?);

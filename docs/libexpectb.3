@@ -51,7 +51,7 @@ function = expectb.Function(body, args=None, min_args=None,
 ok = script.run(io, args, read_size=None, timeout=10.0, max_retries=None,
                 log_user=True, verbose=False, interact=False,
                 mem_alloc="parsing-only", match_max=2000,
-                expect_tty_max=2000)
+                expect_tty_max=2000, stack_check=True)
 .Ed
 .Ss Rust
 .Bd -literal
@@ -192,7 +192,9 @@ and
 .Va expect_tty_max
 (the longest line
 .Ic expect_tty
-takes, 2000 unless set, negative for no limit).
+takes, 2000 unless set, negative for no limit), and
+.Va stack_check ,
+true unless set false.
 .Fn eb_options_init
 sets
 .Va mem_alloc
@@ -551,6 +553,18 @@ With
 .Va check_allocation
 false, the run isn't checked, for a program that doesn't install the
 allocator; its commands and I/O object still are.
+Handling an error may allocate, preferably not, and what it allocates is
+counted apart and allowed; see
+.Fn alloc::handling_error
+under XTCE below.
+.Va stack_check ,
+true by default, has each call of a procedure first check that the
+stack of the thread running the script has room for it, failing with
+.Dv StackShort
+when it hasn't, as
+.Fl Fl stack-check
+says; false leaves the check out, and a call nested too deep then
+overflows the stack, which aborts the process.
 .Fn Expectb::write_memory_report
 writes the counts, as the
 .Ic memory
@@ -621,6 +635,29 @@ Those two have defaults, which say that there are no parameter types and
 accept every value, so an
 .Vt Xtce
 without them still runs scripts that don't use them.
+The methods a run calls, to set, pack, unpack, check and decode, fail
+with an
+.Vt XtceError ,
+whose text, naming the field that failed where there is one, is held in
+place, up to
+.Dv XTCE_ERROR_MAX
+bytes, so that making one allocates nothing: bytes that aren't a
+container, as a packet whose CRC is wrong, are a normal outcome, which
+the script sees as
+.Cm nomatch .
+An
+.Vt Xtce
+whose codec allocates when a decode fails wraps the call in
+.Fn libexpectb::alloc::handling_error ,
+which counts what a call that fails allocated apart, in
+.Vt Counts Ns 's
+.Va error_allocations
+and
+.Va error_bytes ,
+as allocated while handling an error, which
+.Dv MemAlloc::ParsingOnly
+allows; what a call that succeeds allocates is counted as any other
+allocation is, and refused.
 .Pa test/ping-xtce
 in expectb's source uses it.
 The C, C++ and Python bindings use the same crate, so an XTCE document

@@ -153,6 +153,7 @@ int main(void)
 	check(script != NULL, "good script parses");
 	check(eb_script_match_memory(script) > 0, "match memory");
 	eb_options_init(&options);
+	check(options.stack_check, "the stack is checked by default");
 	options.log_user = false;
 	check(eb_run(script, "file", args, 2, &options) == EB_OK, "run");
 	check(strcmp(read_file(out, got, sizeof(got)), "ok") == 0, "reply");

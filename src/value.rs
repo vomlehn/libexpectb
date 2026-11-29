@@ -3116,30 +3116,32 @@ fn is_bytes(v: &ValueExpr, expectb: &Expectb) -> bool {
     }
 }
 
-/// Write a string as a text string, quoted, as print takes it.
-///
-/// # Arguments
-///
-/// * `string` - The string
-///
-/// # Returns
-///
-/// The text string.
-pub fn quote_text(string: &str) -> String {
-    let mut quoted = String::from("\"");
-    for c in string.chars() {
-        match c {
-            '\r' => quoted.push_str("\\r"),
-            '\n' => quoted.push_str("\\n"),
-            '\\' => quoted.push_str("\\\\"),
-            '{' => quoted.push_str("{{"),
-            '}' => quoted.push_str("}}"),
-            '%' => quoted.push_str("\\%"),
-            c => quoted.push(c),
+/// A string shown as a text string, quoted, as print takes it. Showing
+/// it writes straight to where it goes, allocating nothing, so that -v's
+/// trace of a command that prints text runs under
+/// --mem-alloc=parsing-only.
+pub struct Quoted<'a>(
+    /// The string
+    pub &'a str,
+);
+
+impl fmt::Display for Quoted<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use fmt::Write;
+        f.write_char('"')?;
+        for c in self.0.chars() {
+            match c {
+                '\r' => f.write_str("\\r")?,
+                '\n' => f.write_str("\\n")?,
+                '\\' => f.write_str("\\\\")?,
+                '{' => f.write_str("{{")?,
+                '}' => f.write_str("}}")?,
+                '%' => f.write_str("\\%")?,
+                c => f.write_char(c)?,
+            }
         }
+        f.write_char('"')
     }
-    quoted.push('"');
-    quoted
 }
 
 impl fmt::Display for PrintExpr {
@@ -3149,7 +3151,7 @@ impl fmt::Display for PrintExpr {
                 write!(f, " ")?;
             }
             match piece {
-                PrintPiece::Text(text) => write!(f, "{}", quote_text(text))?,
+                PrintPiece::Text(text) => write!(f, "{}", Quoted(text))?,
                 PrintPiece::Value(v) => match v.pieces.first() {
                     Some(p) if i > 0 && p.starts_ambiguously() => {
                         write!(f, "({})", v)?

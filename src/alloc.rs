@@ -12,6 +12,12 @@
 //! does on the thread that makes it. The counts are thread-local, with a
 //! constant initialiser and no destructor, so keeping them allocates
 //! nothing.
+//!
+//! Handling an error may allocate, as a message for it, though it is
+//! better not to: what a failed call allocated is moved, with
+//! handling_error(), into a count of its own, which
+//! --mem-alloc=parsing-only allows, while every other allocation is
+//! still refused, a call that succeeds included.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -41,6 +47,11 @@ pub struct Counts {
     pub in_use: u64,
     /// The most bytes ever in use at once
     pub peak: u64,
+    /// The allocations made by calls that failed, while handling the
+    /// error, which handling_error() moved out of `allocations`
+    pub error_allocations: u64,
+    /// The bytes they asked for, moved out of `bytes`
+    pub error_bytes: u64,
 }
 
 impl Counts {
@@ -51,6 +62,8 @@ impl Counts {
         frees: 0,
         in_use: 0,
         peak: 0,
+        error_allocations: 0,
+        error_bytes: 0,
     };
 
     /// Record an allocation.
@@ -158,6 +171,36 @@ pub fn counts() -> Option<Counts> {
     }
 }
 
+/// Run a call whose failure may allocate, as for a message saying why it
+/// failed, and if it fails, count what it allocated as allocated while
+/// handling an error, which --mem-alloc=parsing-only allows. If it
+/// succeeds, what it allocated is counted as any other allocation is.
+///
+/// # Arguments
+///
+/// * `call` - The call
+///
+/// # Returns
+///
+/// What the call returned.
+pub fn handling_error<T, E>(
+    call: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    let before = counts();
+    let result = call();
+    if let (Err(_), Some(before)) = (&result, before) {
+        count(|c| {
+            let n = c.allocations.saturating_sub(before.allocations);
+            let bytes = c.bytes.saturating_sub(before.bytes);
+            c.allocations -= n;
+            c.bytes -= bytes;
+            c.error_allocations += n;
+            c.error_bytes += bytes;
+        });
+    }
+    result
+}
+
 /// Write a count of allocations as a report gives it: "none", or "48
 /// bytes in 2 allocations".
 ///
@@ -184,7 +227,9 @@ pub fn write_amount(
 
 /// Write a report of the memory allocated, before a run and since it
 /// started: "70412 bytes in 214 allocations before the run, none since;
-/// 69800 bytes in use, at most 71020".
+/// 69800 bytes in use, at most 71020", with ", and 3 bytes in 1
+/// allocation handling errors" after "since" if handling an error
+/// allocated.
 ///
 /// # Arguments
 ///
@@ -210,9 +255,12 @@ pub fn write_report(
         now.bytes - start.bytes,
         now.allocations - start.allocations,
     )?;
-    write!(
-        f,
-        " {}; {} bytes in use, at most {}",
-        since, now.in_use, now.peak
-    )
+    write!(f, " {}", since)?;
+    let errors = now.error_allocations - start.error_allocations;
+    if errors > 0 {
+        write!(f, ", and ")?;
+        write_amount(f, now.error_bytes - start.error_bytes, errors)?;
+        write!(f, " handling errors")?;
+    }
+    write!(f, "; {} bytes in use, at most {}", now.in_use, now.peak)
 }

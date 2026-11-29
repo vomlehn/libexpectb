@@ -139,6 +139,11 @@ pub struct eb_options {
     /// they give their own max, 2000 by default, or a negative number for
     /// no limit, as --expect-tty-max
     pub expect_tty_max: i64,
+    /// True, the default, to check at each call of a procedure that the
+    /// stack of the thread running the script has room for it, so that
+    /// calls nested too deep fail rather than overflow the stack; false to
+    /// leave the check out, as --stack-check=false
+    pub stack_check: bool,
 }
 
 /// Memory may be allocated at any time
@@ -522,7 +527,8 @@ unsafe fn value(value: &eb_value) -> Option<Value> {
 /// Set options to their defaults, which are expectb's, and expect(1)'s:
 /// the I/O object's read size, a ten-second timeout, no limit on reads,
 /// log_user on, no trace or interactive session, 2000 bytes kept of what
-/// came and no limit on a line typed.
+/// came and of a line typed, memory allocated only until the script runs,
+/// and each call's room on the stack checked.
 ///
 /// # Safety
 ///
@@ -540,6 +546,7 @@ pub unsafe extern "C" fn eb_options_init(options: *mut eb_options) {
             mem_alloc: EB_MEM_ALLOC_PARSING_ONLY,
             match_max: DEFAULT_MATCH_MAX as i64,
             expect_tty_max: DEFAULT_EXPECT_TTY_MAX as i64,
+            stack_check: true,
         };
     }
 }
@@ -955,6 +962,7 @@ fn run(
         // A C program doesn't install the counting allocator, so the run
         // isn't checked
         check_allocation: false,
+        stack_check: options.stack_check,
     };
     let mut expectb =
         Expectb::new(io_object, script.cmds.clone(), &run_options)

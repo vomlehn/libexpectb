@@ -3100,11 +3100,9 @@ impl fmt::Display for Config {
                 write!(f, "config match_max = {};", n)
             }
             Setting::LogFile(None) => write!(f, "config log_file = none;"),
-            Setting::LogFile(Some(path)) => write!(
-                f,
-                "config log_file = {};",
-                crate::value::quote_text(path)
-            ),
+            Setting::LogFile(Some(path)) => {
+                write!(f, "config log_file = {};", crate::value::Quoted(path))
+            }
         }
     }
 }
@@ -4287,7 +4285,7 @@ impl fmt::Display for Assign {
             Source::Interact(i) => write!(f, "{}", i),
             Source::Call(c) => write!(f, "{};", c),
             Source::Env(name, _) => {
-                write!(f, "env {};", crate::value::quote_text(name))
+                write!(f, "env {};", crate::value::Quoted(name))
             }
             Source::Ask(secret, max, prompt) => {
                 let keyword = match secret {
@@ -5206,7 +5204,8 @@ fn set_xtce(
             let mut xtce = expectb.take_xtce(target.line)?;
             let result = xtce.set(target.id, XtceValue::Num(n));
             expectb.put_xtce(xtce);
-            result.map_err(failed)
+            // The message ends the run, so making it may allocate
+            result.map_err(|e| failed(e.to_string()))
         }
         XtceType::Bytes(_) => {
             let mut scratch = expectb.take_scratch();
@@ -5215,7 +5214,7 @@ fn set_xtce(
                 let mut xtce = expectb.take_xtce(target.line)?;
                 let set = xtce.set(target.id, XtceValue::Bytes(&scratch));
                 expectb.put_xtce(xtce);
-                set.map_err(failed)
+                set.map_err(|e| failed(e.to_string()))
             });
             expectb.put_scratch(scratch);
             result
@@ -5226,6 +5225,7 @@ fn set_xtce(
             let result = value.each_element(expectb, n, |i, num| {
                 let num = num.fit(t)?;
                 xtce.set(target.elements[i], XtceValue::Num(num))
+                    .map_err(|e| e.to_string())
             });
             expectb.put_xtce(xtce);
             result.map_err(|e| match e {

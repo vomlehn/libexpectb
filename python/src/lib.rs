@@ -511,6 +511,10 @@ impl Script {
     /// * `expect_tty_max` - The longest line expect_tty takes, unless it
     ///                      gives its own max, 2000 by default, or None
     ///                      for no limit
+    /// * `stack_check`    - True, the default, to check at each call of a
+    ///                      procedure that the thread's stack has room for
+    ///                      it, so that calls nested too deep fail rather
+    ///                      than overflow the stack; False to leave it out
     ///
     /// # Returns
     ///
@@ -526,7 +530,8 @@ impl Script {
                         mem_alloc = "parsing-only",
                         match_max = Some(libexpectb::DEFAULT_MATCH_MAX),
                         expect_tty_max =
-                            Some(libexpectb::DEFAULT_EXPECT_TTY_MAX)))]
+                            Some(libexpectb::DEFAULT_EXPECT_TTY_MAX),
+                        stack_check = true))]
     #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
@@ -542,6 +547,7 @@ impl Script {
         mem_alloc: &str,
         match_max: Option<usize>,
         expect_tty_max: Option<usize>,
+        stack_check: bool,
     ) -> PyResult<bool> {
         let timeout = match timeout {
             None => None,
@@ -580,6 +586,7 @@ impl Script {
             // Python doesn't use the counting allocator, so the run isn't
             // checked
             check_allocation: false,
+            stack_check,
         };
         let mut expectb = Expectb::new(io_object, self.cmds.clone(), &options)
             .map_err(|e| Error::new_err(e.to_string()))?;

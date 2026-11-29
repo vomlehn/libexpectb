@@ -561,9 +561,7 @@ impl Interact {
     /// # Returns
     ///
     /// The sizing.
-    fn prog_sizing(
-        prog: &crate::nfa::Program,
-    ) -> crate::matcher::MatchSizing {
+    fn prog_sizing(prog: &crate::nfa::Program) -> crate::matcher::MatchSizing {
         crate::matcher::MatchSizing::for_program(
             prog.insts().len() as u64,
             prog.horns() as u64,

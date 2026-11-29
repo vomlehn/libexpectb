@@ -83,6 +83,16 @@ class TestExpectb(unittest.TestCase):
         with self.assertRaises(ValueError):
             expectb.Script("").run("file", [self.input], mem_alloc="never")
 
+    def test_stack_check(self):
+        """The stack check at each call can be left out."""
+        script = expectb.Script(
+            'fn f($n: u8) { if $n > 0 { call f($n - 1); } } call f(3);',
+            recursion="allow")
+        self.assertTrue(script.run("file", [self.input, self.output],
+                                   mem_alloc="any", stack_check=False))
+        self.assertTrue(script.run("file", [self.input, self.output],
+                                   mem_alloc="any"))
+
     def test_exit_failure(self):
         """exit failure is a result, not an exception."""
         script = expectb.Script("exit failure;")

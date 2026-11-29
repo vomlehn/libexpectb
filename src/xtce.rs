@@ -41,6 +41,105 @@ pub enum XtceValue<'a> {
     Bytes(&'a [u8]),
 }
 
+/// The most bytes of text an XtceError holds
+pub const XTCE_ERROR_MAX: usize = 120;
+
+/// Why XTCE refused something as a script runs: a value that isn't one of
+/// a type, or bytes that aren't a container, such as a packet whose CRC
+/// is wrong. Its text, which names the field when there is one, is held
+/// in place, so making one allocates nothing, and a failure that is a
+/// normal outcome, as a packet that is `nomatch`, runs under
+/// --mem-alloc=parsing-only; text longer than XTCE_ERROR_MAX bytes is cut
+/// short.
+#[derive(Clone, Copy)]
+pub struct XtceError {
+    /// The text's bytes, of which the first `len` are used
+    text: [u8; XTCE_ERROR_MAX],
+    /// How many bytes of `text` are used
+    len: usize,
+}
+
+impl XtceError {
+    /// Make an error whose text is what something displays as.
+    ///
+    /// # Arguments
+    ///
+    /// * `what` - What it displays
+    ///
+    /// # Returns
+    ///
+    /// The error.
+    pub fn new(what: impl std::fmt::Display) -> XtceError {
+        use std::fmt::Write;
+        let mut error = XtceError {
+            text: [0; XTCE_ERROR_MAX],
+            len: 0,
+        };
+        // A full buffer stops writing, which isn't an error here
+        let _ = write!(error, "{}", what);
+        error
+    }
+
+    /// Give the error's text.
+    ///
+    /// # Returns
+    ///
+    /// The text.
+    pub fn as_str(&self) -> &str {
+        // Only whole characters are ever written
+        std::str::from_utf8(&self.text[..self.len]).unwrap_or("")
+    }
+}
+
+impl std::fmt::Write for XtceError {
+    /// Add text, as much of it as fits, cut at a character's start.
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let room = XTCE_ERROR_MAX - self.len;
+        let mut n = s.len().min(room);
+        while !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        self.text[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        match n == s.len() {
+            true => Ok(()),
+            false => Err(std::fmt::Error),
+        }
+    }
+}
+
+impl std::fmt::Display for XtceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::fmt::Debug for XtceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "XtceError({:?})", self.as_str())
+    }
+}
+
+impl PartialEq for XtceError {
+    fn eq(&self, other: &XtceError) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl From<&str> for XtceError {
+    fn from(text: &str) -> XtceError {
+        XtceError::new(text)
+    }
+}
+
+impl From<String> for XtceError {
+    /// Take a message that was already made, as one from a function that
+    /// isn't on a path a run takes, such as a lookup.
+    fn from(text: String) -> XtceError {
+        XtceError::new(text)
+    }
+}
+
 /// What a script's XTCE comes from: names, current values, and packing
 /// and unpacking. A name is an absolute XTCE path, such as
 /// `/SC/Tlm/Temp`, or one relative to a SpaceSystem, the base, such as
@@ -157,7 +256,7 @@ pub trait Xtce {
         &mut self,
         parameter: XtceId,
         value: XtceValue<'_>,
-    ) -> Result<(), String>;
+    ) -> Result<(), XtceError>;
 
     /// Pack a container from its parameters' current values, the codec
     /// filling in what the XTCE fixes, such as restriction criteria.
@@ -174,7 +273,7 @@ pub trait Xtce {
         &mut self,
         container: XtceId,
         out: &mut Vec<u8>,
-    ) -> Result<(), String>;
+    ) -> Result<(), XtceError>;
 
     /// Unpack bytes as a container, or as one of those that restrict it,
     /// setting the current value of every parameter it holds if they
@@ -188,8 +287,11 @@ pub trait Xtce {
     /// # Errors
     ///
     /// Returns a message saying why they don't decode.
-    fn unpack(&mut self, container: XtceId, bytes: &[u8])
-        -> Result<(), String>;
+    fn unpack(
+        &mut self,
+        container: XtceId,
+        bytes: &[u8],
+    ) -> Result<(), XtceError>;
 
     /// Give the bytes a container's packets have, for matching it in a
     /// pattern: for each byte, its value and the bits of it the XTCE
@@ -257,7 +359,7 @@ pub trait Xtce {
         ty: XtceId,
         count: usize,
         value: &mut dyn FnMut(usize) -> XtceValue<'v>,
-    ) -> Result<(), String> {
+    ) -> Result<(), XtceError> {
         let _ = (ty, count, value);
         Ok(())
     }
@@ -313,7 +415,11 @@ pub trait Xtce {
     /// # Errors
     ///
     /// Returns a message saying why they aren't one.
-    fn check(&mut self, container: XtceId, bytes: &[u8]) -> Result<(), String>;
+    fn check(
+        &mut self,
+        container: XtceId,
+        bytes: &[u8],
+    ) -> Result<(), XtceError>;
 
     /// Decode one entry of bytes that are a container, without setting any
     /// parameter's current value, as `$v.Field` reads a field of a script
@@ -338,7 +444,7 @@ pub trait Xtce {
         container: XtceId,
         bytes: &[u8],
         entry: XtceId,
-    ) -> Result<XtceValue<'_>, String>;
+    ) -> Result<XtceValue<'_>, XtceError>;
 }
 
 /// A use of an XTCE name in a script, resolved to its handle when the

@@ -67,6 +67,11 @@ typedef struct eb_options {
 	 *  they give their own max, 2000 by default, or a negative number
 	 *  for no limit, as --expect-tty-max */
 	int64_t expect_tty_max;
+	/** True, the default, to check at each call of a procedure that
+	 *  the stack of the thread running the script has room for it, so
+	 *  that calls nested too deep fail rather than overflow the stack;
+	 *  false to leave the check out, as --stack-check=false */
+	bool stack_check;
 } eb_options;
 
 /** Memory may be allocated at any time. */
