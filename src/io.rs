@@ -128,7 +128,9 @@ pub struct IoInfo {
     pub local_port: Option<u16>,
 }
 
-pub trait Io: Input + Output {
+/// An I/O object a script runs on. It is Send, so that a run can be moved
+/// to another thread.
+pub trait Io: Input + Output + Send {
     /// Describe where the I/O object talks to.
     ///
     /// # Returns

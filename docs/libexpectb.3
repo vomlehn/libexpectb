@@ -606,6 +606,44 @@ without them still runs scripts that don't use them.
 in expectb's source uses it.
 The C, C++ and Python bindings use the same crate, so an XTCE document
 given to them is read and resolved exactly as for Rust.
+.Ss Threads
+A compiled script,
+.Vt Cmds ,
+is
+.Vt Send
+and
+.Vt Sync :
+it may be cloned and run on several threads at once, each run with an
+I/O object of its own.
+The
+.Vt Cmd
+and
+.Vt Io
+traits are
+.Vt Send ,
+and
+.Vt Cmd
+is
+.Vt Sync
+too, and a function a program adds must be
+.Vt Send .
+An
+.Vt Expectb ,
+a run, isn't yet
+.Vt Send ,
+as the
+.Vt Xtce
+it may hold isn't: tcs-dynxtce, which libexpectb-xtce reads XTCE with,
+can't yet be shared between threads.
+In C, a script may be run from any thread, by one thread at a time, and
+a function's body and data must be safe to call from whichever thread
+runs it; an XTCE document, and the scripts parsed with it, must be used
+by one thread at a time.
+In Python,
+.Vt Script
+and
+.Vt Xtce
+stay on the thread that made them, for the same reason.
 .Sh RETURN VALUES
 .Fn eb_script_parse ,
 .Fn eb_script_parse_with

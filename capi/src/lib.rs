@@ -28,6 +28,7 @@ use std::ffi::{CStr, CString};
 use std::os::raw::c_void;
 use std::os::raw::{c_char, c_double, c_int};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 /// The script succeeded
@@ -241,7 +242,46 @@ struct HostFunction {
         *mut eb_result,
     ) -> c_int,
     /// Its data
-    data: *mut c_void,
+    data: FunctionData,
+}
+
+/// A function's data, as the program gave it.
+#[derive(Clone, Copy)]
+struct FunctionData(
+    /// The pointer
+    *mut c_void,
+);
+
+// SAFETY: eb_function's documentation makes the program promise that a
+// function and its data may be called from whichever thread runs a script
+// parsed with it, one run at a time, as Rust's Send asks; the table of
+// functions goes with a run to its thread.
+unsafe impl Send for FunctionData {}
+
+impl FunctionData {
+    /// Give the pointer.
+    ///
+    /// # Returns
+    ///
+    /// The data, as the program gave it.
+    fn pointer(self) -> *mut c_void {
+        self.0
+    }
+}
+
+/// Lock a script's XTCE. A thread that panicked while holding the lock
+/// left it poisoned, but the XTCE is only ever taken out and put back
+/// whole, so what it holds is still sound and is used.
+///
+/// # Arguments
+///
+/// * `xtce` - The script's XTCE
+///
+/// # Returns
+///
+/// It, locked.
+fn locked<T>(xtce: &Mutex<T>) -> MutexGuard<'_, T> {
+    xtce.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Give a value as C sees it, for a function's argument.
@@ -299,6 +339,9 @@ fn functions(host: &[HostFunction]) -> Result<Functions, String> {
     for f in host {
         let (body, data) = (f.body, f.data);
         let call = move |_: &Context, args: &[Arg], out: &mut Vec<u8>| {
+            // A method call moves the whole wrapper in, where using its
+            // field would move only the pointer, so the closure is Send
+            let data = data.pointer();
             let values: Vec<eb_value> = args.iter().map(c_value).collect();
             let mut result = eb_result { out, error: None };
             // SAFETY: the program gave the body and its data, and
@@ -509,7 +552,7 @@ pub struct eb_script {
     functions: Vec<HostFunction>,
     /// The XTCE the script's names come from, if any, with the current
     /// values of its parameters, kept from run to run
-    xtce: RefCell<Option<Box<dyn Xtce>>>,
+    xtce: Mutex<Option<Box<dyn Xtce>>>,
     /// The memory the matcher needs for them, in bytes
     match_memory: u64,
     /// The warnings parsing it gave, one to a line
@@ -656,7 +699,7 @@ pub unsafe extern "C" fn eb_script_parse_with(
             Ok(compiled) => Box::into_raw(Box::new(eb_script {
                 cmds: compiled.cmds,
                 functions: host,
-                xtce: RefCell::new(codec.map(|c| Box::new(c) as Box<dyn Xtce>)),
+                xtce: Mutex::new(codec.map(|c| Box::new(c) as Box<dyn Xtce>)),
                 match_memory: compiled.budget.bytes(),
                 // Messages are made from the script's text, which has no NUL
                 warnings: CString::new(compiled.warnings.join("\n"))
@@ -730,7 +773,7 @@ unsafe fn host_functions(
             min_args: f.min_args,
             max_len: usize::try_from(f.max_len).ok(),
             body,
-            data: f.data,
+            data: FunctionData(f.data),
         });
     }
     Ok(host)
@@ -892,13 +935,13 @@ fn run(
         Expectb::new(io_object, script.cmds.clone(), &run_options)
             .map_err(|e| e.to_string())?;
     expectb.set_functions(functions(&script.functions)?);
-    if let Some(xtce) = script.xtce.borrow_mut().take() {
+    if let Some(xtce) = locked(&script.xtce).take() {
         expectb.set_xtce(xtce);
     }
     let ending = expectb.execute();
     // The XTCE, with its parameters' current values, is kept for the
     // next run
-    *script.xtce.borrow_mut() = expectb.release_xtce();
+    *locked(&script.xtce) = expectb.release_xtce();
     let ending = ending.map_err(|e| e.to_string())?;
     if options.interact && ending == Ending::Completed {
         expectb.interact().map_err(|e| e.to_string())?;

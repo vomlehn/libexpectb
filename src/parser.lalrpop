@@ -498,7 +498,7 @@ Source: Result<Source, ParsingError> = {
         Tok::Id(m)=>Ok(Source::ConfigGet(format!("{}.{}", name, m))),
         _=>unreachable!(),
     },
-    PatternKw <pattern:ExpectExpr> Semicolon=>Ok(Source::Pattern(std::rc::Rc::new(pattern))),
+    PatternKw <pattern:ExpectExpr> Semicolon=>Ok(Source::Pattern(std::sync::Arc::new(pattern))),
     Pack <x:XtceRef> <block:(LBrace <PackEntries> RBrace)?> Semicolon=>
         Ok(Source::Pack(Pack::new(x, block))),
     // A value of an XTCE container's type, from its fields

@@ -63,7 +63,7 @@ pub struct Expectb {
     /// The I/O object the script runs on
     io: Box<dyn Io>,
     /// The script, shared so that running it doesn't copy it
-    cmds: std::rc::Rc<Cmds>,
+    cmds: std::sync::Arc<Cmds>,
     /// When memory may be allocated
     mem_alloc: alloc::MemAlloc,
     /// True to check, under MemAlloc::ParsingOnly, that the run doesn't
@@ -133,7 +133,7 @@ pub struct Expectb {
     log_all: bool,
     /// The commands to run when the script ends, as expect(1)'s exit
     /// -onexit gives, from the last on_exit that ran
-    on_exit: Option<std::rc::Rc<Cmds>>,
+    on_exit: Option<std::sync::Arc<Cmds>>,
     /// How send slow paces what it sends, from config slow: bytes at a
     /// time and the pause between, or None until it is set
     slow: Option<(usize, Duration)>,
@@ -142,7 +142,7 @@ pub struct Expectb {
     human: Option<SendHuman>,
     /// The file the conversation is logged to, as expect(1)'s log_file
     /// does, and its path
-    log_file: Option<(File, std::rc::Rc<str>)>,
+    log_file: Option<(File, std::sync::Arc<str>)>,
     /// The longest line expect_tty and expect_tty_secret take, as the
     /// script was compiled with, or None for no limit
     expect_tty_max: Option<usize>,
@@ -162,9 +162,9 @@ pub struct Expectb {
     /// A random number, for the pauses of sending like a person typing
     random: u64,
     /// What expect_before adds to each expect and match, if anything
-    before: Option<std::rc::Rc<cmd::Extra>>,
+    before: Option<std::sync::Arc<cmd::Extra>>,
     /// What expect_after adds to each expect and match, if anything
-    after: Option<std::rc::Rc<cmd::Extra>>,
+    after: Option<std::sync::Arc<cmd::Extra>>,
     /// The deadline of the last command, which expect continue keeps
     /// when config continue_timer is on
     last_deadline: Option<Instant>,
@@ -395,6 +395,21 @@ impl BytesKind {
     }
 }
 
+/// Check, when libexpectb is compiled, that a compiled script can be
+/// shared between threads, and the functions a run calls moved to
+/// another. A run itself, an Expectb, isn't Send yet, as the Xtce it
+/// holds isn't: Xtce gains a Send bound, and this a check of Expectb,
+/// once tcs-dynxtce's Mission and Store are Send.
+const _: () = {
+    /// Accept a type that is Send and Sync.
+    fn send_sync<T: Send + Sync>() {}
+    /// Accept a type that is Send.
+    fn send<T: Send>() {}
+    let _ = send_sync::<cmd::Cmds>;
+    let _ = send::<functions::Functions>;
+    let _ = send::<Box<dyn io::Io>>;
+};
+
 /// The most an expect or match keeps of what came, by default, as
 /// expect(1)'s match_max
 pub const DEFAULT_MATCH_MAX: usize = 2000;
@@ -538,7 +553,7 @@ impl Expectb {
             timeout,
             verbose,
             io,
-            cmds: std::rc::Rc::new(cmds),
+            cmds: std::sync::Arc::new(cmds),
             mem_alloc: alloc::MemAlloc::Any,
             checked: true,
             checking: false,
@@ -779,7 +794,7 @@ impl Expectb {
     pub(crate) fn set_extra(
         &mut self,
         after: bool,
-        extra: Option<std::rc::Rc<cmd::Extra>>,
+        extra: Option<std::sync::Arc<cmd::Extra>>,
     ) {
         match after {
             false => self.before = extra,
@@ -795,8 +810,8 @@ impl Expectb {
     pub(crate) fn extras(
         &self,
     ) -> (
-        Option<std::rc::Rc<cmd::Extra>>,
-        Option<std::rc::Rc<cmd::Extra>>,
+        Option<std::sync::Arc<cmd::Extra>>,
+        Option<std::sync::Arc<cmd::Extra>>,
     ) {
         (self.before.clone(), self.after.clone())
     }
@@ -1310,7 +1325,7 @@ impl Expectb {
         &mut self,
         path: Option<&str>,
     ) -> Result<(), ExpectbExecutorError> {
-        self.open_log_file(path.map(std::rc::Rc::from))
+        self.open_log_file(path.map(std::sync::Arc::from))
     }
 
     /// Start or stop logging the conversation to a file, as config
@@ -1326,7 +1341,7 @@ impl Expectb {
     /// Returns an error if the file can't be opened.
     pub(crate) fn open_log_file(
         &mut self,
-        path: Option<std::rc::Rc<str>>,
+        path: Option<std::sync::Arc<str>>,
     ) -> Result<(), ExpectbExecutorError> {
         self.log_file = match path {
             None => None,
@@ -1393,7 +1408,7 @@ impl Expectb {
     /// # Arguments
     ///
     /// * `cmds` - The commands
-    pub(crate) fn set_on_exit(&mut self, cmds: std::rc::Rc<Cmds>) {
+    pub(crate) fn set_on_exit(&mut self, cmds: std::sync::Arc<Cmds>) {
         self.on_exit = Some(cmds);
     }
 
@@ -2124,7 +2139,7 @@ impl Expectb {
     ///
     /// * `cmd` - The command
     pub fn push(&mut self, cmd: Box<dyn Cmd>) {
-        std::rc::Rc::make_mut(&mut self.cmds).push(cmd);
+        std::sync::Arc::make_mut(&mut self.cmds).push(cmd);
     }
 
     /// Run a command's matcher, as its options say: with its own timeout,
@@ -2514,9 +2529,9 @@ mod tests {
     use crate::pattern::{ByteAtom, Pattern};
     use crate::send::{SendByte, SendExpr, SendLiteral};
     use crate::{Expectb, ExpectbExecutorError};
-    use std::cell::RefCell;
     use std::collections::VecDeque;
-    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::Mutex;
     use std::time::Duration;
 
     /// An I/O object that returns scripted input and records output. Each
@@ -2526,7 +2541,7 @@ mod tests {
         /// The chunks still to be read
         input: VecDeque<Option<Vec<u8>>>,
         /// Everything written
-        output: Rc<RefCell<Vec<u8>>>,
+        output: Arc<Mutex<Vec<u8>>>,
     }
 
     impl Input for MockIo {
@@ -2554,7 +2569,7 @@ mod tests {
 
     impl Output for MockIo {
         fn write(&mut self, buf: &[u8]) -> Result<usize, ExpectbExecutorError> {
-            self.output.borrow_mut().extend_from_slice(buf);
+            self.output.lock().unwrap().extend_from_slice(buf);
             Ok(buf.len())
         }
     }
@@ -2617,7 +2632,7 @@ mod tests {
         input: Vec<Option<&[u8]>>,
         read_size: Option<usize>,
     ) -> (Result<crate::Ending, ExpectbExecutorError>, Vec<u8>) {
-        let output = Rc::new(RefCell::new(Vec::<u8>::new()));
+        let output = Arc::new(Mutex::new(Vec::<u8>::new()));
         let io = MockIo {
             input: input.into_iter().map(|c| c.map(|c| c.to_vec())).collect(),
             output: output.clone(),
@@ -2625,7 +2640,7 @@ mod tests {
         let mut expectb =
             Expectb::new(Box::new(io), cmds, &test_options(read_size)).unwrap();
         let result = expectb.execute();
-        let output = output.borrow().clone();
+        let output = output.lock().unwrap().clone();
         (result, output)
     }
 
@@ -2839,7 +2854,7 @@ mod tests {
         let variables = [
             ("host", Value::Bytes(b"h1".to_vec())),
             ("$n", Value::Number(2.0)),
-            ("p", Value::Pattern(std::rc::Rc::new(pattern))),
+            ("p", Value::Pattern(std::sync::Arc::new(pattern))),
         ];
         let script = "expect $p; send $host; \
                       if $n == 2 { send hex [21]; } \
@@ -2860,6 +2875,25 @@ mod tests {
                 Err(e) => panic!("{:?}: {}", bad, e),
                 Ok(_) => panic!("{:?} compiled", bad),
             }
+        }
+    }
+
+    #[test]
+    fn test_scripts_run_on_threads() {
+        // A compiled script is Send and Sync, so one compiled script runs
+        // on several threads at once, each with its own I/O object
+        let cmds = crate::parse::compile("expect \"ok\"; send \"yes\";")
+            .unwrap();
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let cmds = cmds.clone();
+                std::thread::spawn(move || run(cmds, vec![Some(b"ok")]))
+            })
+            .collect();
+        for thread in threads {
+            let (result, output) = thread.join().unwrap();
+            assert!(result.is_ok(), "{:?}", result);
+            assert_eq!(output, b"yes");
         }
     }
 
@@ -3149,7 +3183,7 @@ mod tests {
         script: &str,
         input: Vec<&[u8]>,
     ) -> (Result<crate::Ending, ExpectbExecutorError>, Vec<u8>) {
-        let output = Rc::new(RefCell::new(Vec::new()));
+        let output = Arc::new(Mutex::new(Vec::new()));
         let io = MockIo {
             input: input.into_iter().map(|c| Some(c.to_vec())).collect(),
             output: output.clone(),
@@ -3159,7 +3193,7 @@ mod tests {
             Expectb::new(Box::new(io), cmds, &test_options(None)).unwrap();
         expectb.set_xtce(Box::new(MockXtce::default()));
         let result = expectb.execute();
-        let output = output.borrow().clone();
+        let output = output.lock().unwrap().clone();
         (result, output)
     }
 
@@ -3320,7 +3354,7 @@ mod tests {
     fn quiet_io() -> Box<dyn Io> {
         Box::new(MockIo {
             input: VecDeque::new(),
-            output: Rc::new(RefCell::new(Vec::with_capacity(64))),
+            output: Arc::new(Mutex::new(Vec::with_capacity(64))),
         })
     }
 

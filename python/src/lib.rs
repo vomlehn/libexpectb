@@ -20,7 +20,7 @@ use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyString, PyTuple};
-use std::cell::RefCell;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 create_exception!(
@@ -31,10 +31,25 @@ create_exception!(
      that can't be opened, or a command that fails."
 );
 
-/// A parsed script, ready to run any number of times.
+/// Lock a script's XTCE. A thread that panicked while holding the lock
+/// left it poisoned, but the XTCE is only ever taken out and put back
+/// whole, so what it holds is still sound and is used.
+///
+/// # Arguments
+///
+/// * `xtce` - The script's XTCE
+///
+/// # Returns
+///
+/// It, locked.
+fn locked<T>(xtce: &Mutex<T>) -> MutexGuard<'_, T> {
+    xtce.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// An XTCE document, read and resolved, which any number of scripts can
 /// be parsed with, each keeping the current values of its parameters
-/// apart.
+/// apart. It is unsendable, kept to the thread that made it, until
+/// tcs-dynxtce's Mission, which it holds, is Send and Sync.
 #[pyclass(unsendable, module = "expectb")]
 struct Xtce {
     /// The document
@@ -298,13 +313,16 @@ fn functions(py: Python<'_>, host: &[HostFunction]) -> PyResult<Functions> {
     Ok(table)
 }
 
+/// A parsed script, ready to run any number of times. It is unsendable,
+/// kept to the thread that made it, until the XTCE it may hold is Send;
+/// everything else in it already is.
 #[pyclass(unsendable, module = "expectb")]
 struct Script {
     /// The functions the program gave, for each run
     functions: Vec<HostFunction>,
     /// The XTCE the script's names come from, if any, with the current
     /// values of its parameters, kept from run to run
-    xtce: RefCell<Option<Box<dyn XtceTrait>>>,
+    xtce: Mutex<Option<Box<dyn XtceTrait>>>,
     /// The commands
     cmds: Cmds,
     /// The memory the matcher needs for them, in bytes
@@ -424,9 +442,7 @@ impl Script {
         .map_err(|e| Error::new_err(e.to_string()))?;
         Ok(Script {
             functions: host,
-            xtce: RefCell::new(
-                codec.map(|c| Box::new(c) as Box<dyn XtceTrait>),
-            ),
+            xtce: Mutex::new(codec.map(|c| Box::new(c) as Box<dyn XtceTrait>)),
             cmds: compiled.cmds,
             match_memory: compiled.budget.bytes(),
             warnings: compiled.warnings,
@@ -547,13 +563,13 @@ impl Script {
         let mut expectb = Expectb::new(io_object, self.cmds.clone(), &options)
             .map_err(|e| Error::new_err(e.to_string()))?;
         expectb.set_functions(functions(py, &self.functions)?);
-        if let Some(xtce) = self.xtce.borrow_mut().take() {
+        if let Some(xtce) = locked(&self.xtce).take() {
             expectb.set_xtce(xtce);
         }
         let ending = expectb.execute();
         // The XTCE, with its parameters' current values, is kept for the
         // next run
-        *self.xtce.borrow_mut() = expectb.release_xtce();
+        *locked(&self.xtce) = expectb.release_xtce();
         let ending = ending.map_err(|e| Error::new_err(e.to_string()))?;
         if interact && ending == Ending::Completed {
             expectb

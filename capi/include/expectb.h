@@ -119,12 +119,16 @@ typedef struct eb_variable {
 	eb_value value;
 } eb_variable;
 
-/** A parsed script, ready to run any number of times. */
+/** A parsed script, ready to run any number of times, from any thread,
+ *  but by one thread at a time: it keeps its XTCE parameters' values
+ *  from run to run. */
 typedef struct eb_script eb_script;
 
 /** An XTCE document, read and resolved by eb_xtce_parse(), which any
  *  number of scripts can be parsed with, each keeping the current values
- *  of its parameters apart. */
+ *  of its parameters apart. Until the XTCE library it is read with is
+ *  thread-safe, a document, and the scripts parsed with it, must all be
+ *  used by one thread at a time. */
 typedef struct eb_xtce eb_xtce;
 
 /** Where a function puts its result: eb_result_write() gives it bytes,
@@ -171,7 +175,9 @@ typedef struct eb_function {
 	/** Its body */
 	eb_function_body body;
 	/** What its body is given as its data; it and the body must stay
-	 *  valid while a script parsed with the function does */
+	 *  valid while a script parsed with the function does, and be safe
+	 *  to call from whichever thread runs the script, one run at a
+	 *  time */
 	void *data;
 } eb_function;
 

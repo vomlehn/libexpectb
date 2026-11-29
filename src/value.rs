@@ -21,7 +21,7 @@ use crate::pattern::Pattern;
 use crate::resolve::{self, Resolver, Size};
 use crate::{BytesKind, Expectb, ExpectbExecutorError};
 use std::fmt;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// A value a name can hold.
 #[derive(Clone, Debug, PartialEq)]
@@ -47,7 +47,7 @@ pub enum Value {
     NoneValue,
     /// A pattern, bound with `pattern`, shared so that binding it again
     /// copies nothing
-    Pattern(Rc<Pattern>),
+    Pattern(Arc<Pattern>),
 }
 
 /// An array of numbers of one type.

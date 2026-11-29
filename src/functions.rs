@@ -81,9 +81,10 @@ pub struct Context {
 
 /// The type of a function's body: given the context and the arguments,
 /// it writes its result into `out`, which is empty, or gives an error
-/// message.
+/// message. It is Send, so that the table can go with a run to another
+/// thread.
 pub type FunctionBody =
-    Box<dyn FnMut(&Context, &[Arg], &mut Vec<u8>) -> Result<(), String>>;
+    Box<dyn FnMut(&Context, &[Arg], &mut Vec<u8>) -> Result<(), String> + Send>;
 
 /// A function in the table.
 pub struct Function {

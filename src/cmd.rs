@@ -18,14 +18,14 @@ use crate::xtce::{XtceRef, XtceType, XtceValue};
 use crate::{BytesKind, Expectb, ExpectbExecutorError, Keep, Pace};
 use std::fmt;
 use std::io::{stderr, Write};
-use std::rc::Rc;
+use std::sync::Arc;
 use std::thread::sleep;
 use std::time::Duration;
 
 /// A block of commands, executed in order.
 pub struct Cmds {
     /// The commands
-    cmds: Vec<Rc<Box<dyn Cmd>>>,
+    cmds: Vec<Arc<Box<dyn Cmd>>>,
     /// The number of slots the script's names need, set on the script's
     /// outermost block when its names are resolved
     slots: usize,
@@ -93,7 +93,7 @@ impl Cmds {
     /// * `line` - Its line, or 0 if it has none
     pub fn push_at(&mut self, cmd: Box<dyn Cmd>, line: usize) {
         self.places.push((line, keyword(cmd.as_ref())));
-        self.cmds.push(Rc::new(cmd));
+        self.cmds.push(Arc::new(cmd));
     }
 
     /// Name each command, here and in the blocks inside, that would
@@ -185,7 +185,7 @@ impl Cmds {
     /// # Returns
     ///
     /// The commands.
-    pub fn as_slice(&self) -> &[Rc<Box<dyn Cmd>>] {
+    pub fn as_slice(&self) -> &[Arc<Box<dyn Cmd>>] {
         self.cmds.as_slice()
     }
 
@@ -289,7 +289,7 @@ impl Cmds {
     /// * `r` - The resolver
     pub fn resolve(&mut self, r: &mut Resolver) {
         for cmd in &mut self.cmds {
-            Rc::get_mut(cmd)
+            Arc::get_mut(cmd)
                 .expect("internal error: a command is shared while parsing")
                 .resolve(r);
         }
@@ -319,7 +319,7 @@ impl Cmds {
             let (ty, max_len) = match &mut value {
                 Value::Pattern(p) => {
                     // It can use the variables given before it
-                    let p = Rc::make_mut(p);
+                    let p = Arc::make_mut(p);
                     p.resolve(r);
                     insts = pattern_insts(r, p);
                     (NameType::Pattern, p.max_len(r))
@@ -537,8 +537,9 @@ fn resolve_block(r: &mut Resolver, cmds: &mut Cmds) {
     r.pop();
 }
 
-/// A command of a script.
-pub trait Cmd: std::fmt::Display {
+/// A command of a script. A compiled script is shared between the threads
+/// that run it, so a command is Send and Sync.
+pub trait Cmd: std::fmt::Display + std::marker::Send + Sync {
     /// Execute the command.
     ///
     /// # Arguments
@@ -1611,7 +1612,7 @@ impl Expect {
 #[derive(Clone)]
 pub struct OnExit {
     /// The commands
-    cmds: Rc<Cmds>,
+    cmds: Arc<Cmds>,
 }
 
 impl OnExit {
@@ -1626,7 +1627,7 @@ impl OnExit {
     /// The command.
     pub fn new(cmds: Cmds) -> OnExit {
         OnExit {
-            cmds: Rc::new(cmds),
+            cmds: Arc::new(cmds),
         }
     }
 }
@@ -1657,7 +1658,7 @@ impl Cmd for OnExit {
     }
 
     fn resolve(&mut self, r: &mut Resolver) {
-        let cmds = Rc::get_mut(&mut self.cmds)
+        let cmds = Arc::get_mut(&mut self.cmds)
             .expect("internal error: on_exit is shared while parsing");
         resolve_block(r, cmds);
     }
@@ -2754,7 +2755,7 @@ pub enum Setting {
     ContinueTimer(bool),
     /// Log the conversation to this file, as expect(1)'s log_file does,
     /// or None to stop
-    LogFile(Option<Rc<str>>),
+    LogFile(Option<Arc<str>>),
     /// True for log_file to append to the file it opens; false to empty
     /// it first, as expect(1)'s log_file -noappend does
     LogAppend(bool),
@@ -3743,7 +3744,7 @@ pub enum Source {
     /// A setting
     ConfigGet(String),
     /// A pattern, shared with the name it is bound to
-    Pattern(Rc<Pattern>),
+    Pattern(Arc<Pattern>),
     /// An XTCE container, packed
     Pack(Pack),
     /// A block of an XTCE container's fields, `{ Field = value; ... }`,
@@ -4345,7 +4346,7 @@ impl Cmd for Assign {
                 (NameType::Value, Some(Size::bytes(setting_max_len(name))))
             }
             Source::Pattern(p) => {
-                let p = Rc::make_mut(p);
+                let p = Arc::make_mut(p);
                 p.resolve(r);
                 let max = p.max_len(r);
                 let insts = pattern_insts(r, p);
@@ -4463,7 +4464,7 @@ impl Assign {
                 }
                 return Ok(false);
             }
-            Source::Pattern(p) => Value::Pattern(Rc::clone(p)),
+            Source::Pattern(p) => Value::Pattern(Arc::clone(p)),
             Source::Pack(p) => {
                 p.pack_into(expectb, slot)?;
                 return Ok(false);
@@ -4728,7 +4729,7 @@ pub struct ExpectExtra {
     after: bool,
     /// What it adds, shared with the running script, which holds it while
     /// it applies, or None if it adds nothing
-    extra: Option<Rc<Extra>>,
+    extra: Option<Arc<Extra>>,
     /// The line it is on
     line: usize,
     /// True once resolved if its tries compile into a program of known
@@ -4756,7 +4757,7 @@ impl ExpectExtra {
             && extra.overrun.is_none();
         ExpectExtra {
             after,
-            extra: (!empty).then(|| Rc::new(extra)),
+            extra: (!empty).then(|| Arc::new(extra)),
             line,
             bounded: false,
         }
@@ -4829,7 +4830,7 @@ impl Cmd for ExpectExtra {
         let Some(extra) = &mut self.extra else {
             return;
         };
-        let extra = Rc::get_mut(extra)
+        let extra = Arc::get_mut(extra)
             .expect("internal error: expect_before is shared while parsing");
         for one_try in &mut extra.tries {
             one_try.pattern.resolve(r);

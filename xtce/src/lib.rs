@@ -19,8 +19,7 @@
 
 use libexpectb::expr::{Num, NumKind, NumType, Order, Prim, Raw};
 use libexpectb::xtce::{Xtce, XtceId, XtceType, XtceValue};
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use tcs_dynxtce::{
     Datum, Mission, NodeId, Scratch, SetError, SlotId, SpaceSystemId, Store,
     Type, ValueSpace,
@@ -34,7 +33,7 @@ use tcs_xtce_model::model::{self, Encoding};
 #[derive(Clone)]
 pub struct XtceDoc {
     /// The mission
-    mission: Rc<Mission>,
+    mission: Arc<Mission>,
 }
 
 impl XtceDoc {
@@ -75,7 +74,7 @@ impl XtceDoc {
         let mission = Mission::read_from(texts.iter().copied())
             .map_err(|e| e.to_string())?;
         Ok(XtceDoc {
-            mission: Rc::new(mission),
+            mission: Arc::new(mission),
         })
     }
 
@@ -86,7 +85,7 @@ impl XtceDoc {
     ///
     /// The codec.
     pub fn codec(&self) -> Codec {
-        let mission = Rc::clone(&self.mission);
+        let mission = Arc::clone(&self.mission);
         let store = mission.store();
         let decoded = mission.store();
         let scratch = mission.scratch();
@@ -95,9 +94,9 @@ impl XtceDoc {
             store,
             scratch,
             decoded,
-            out: RefCell::new(Buffer::with_capacity(0)),
-            handles: RefCell::new(Vec::new()),
-            types: RefCell::new(Vec::new()),
+            out: Mutex::new(Buffer::with_capacity(0)),
+            handles: Mutex::new(Vec::new()),
+            types: Mutex::new(Vec::new()),
         }
     }
 }
@@ -108,7 +107,7 @@ impl XtceDoc {
 /// borrowed, then run with it, given to Expectb::set_xtce().
 pub struct Codec {
     /// The mission
-    mission: Rc<Mission>,
+    mission: Arc<Mission>,
     /// Each parameter's current value
     store: Store,
     /// Where unpacking puts the values it decodes, until they are
@@ -119,14 +118,14 @@ pub struct Codec {
     decoded: Store,
     /// Where pack() packs a container, with room made for the longest of
     /// those looked up, as they are, so that packing allocates nothing
-    out: RefCell<Buffer>,
+    out: Mutex<Buffer>,
     /// The parameters and containers looked up, by the handle given for
     /// each: the handle is the index
-    handles: RefCell<Vec<Handle>>,
+    handles: Mutex<Vec<Handle>>,
     /// The parameter types looked up, each with the room checking a value
     /// of it needs, made when it is looked up; a Handle::Type holds the
     /// index
-    types: RefCell<Vec<TypeRoom>>,
+    types: Mutex<Vec<TypeRoom>>,
 }
 
 /// A parameter type a script's name is declared with, and what checking a
@@ -218,7 +217,7 @@ impl Codec {
     ///
     /// The handle.
     fn handle(&self, handle: Handle) -> XtceId {
-        let mut handles = self.handles.borrow_mut();
+        let mut handles = locked(&self.handles);
         handles.push(handle);
         XtceId(handles.len() - 1)
     }
@@ -233,7 +232,7 @@ impl Codec {
     ///
     /// The slot and type, or None if it isn't a parameter's.
     fn parameter_of(&self, id: XtceId) -> Option<(SlotId, XtceType)> {
-        match self.handles.borrow().get(id.0)? {
+        match locked(&self.handles).get(id.0)? {
             Handle::Parameter(slot, ty) => Some((*slot, *ty)),
             _ => None,
         }
@@ -255,7 +254,7 @@ impl Codec {
     fn base_of(&self, base: Option<XtceId>) -> Result<SpaceSystemId, String> {
         match base {
             None => Ok(self.mission.top()),
-            Some(id) => match self.handles.borrow().get(id.0) {
+            Some(id) => match locked(&self.handles).get(id.0) {
                 Some(Handle::SpaceSystem(space)) => Ok(*space),
                 _ => Err("not a SpaceSystem".to_string()),
             },
@@ -276,7 +275,7 @@ impl Codec {
     ///
     /// Returns a message if it isn't a container's.
     fn container_of(&self, id: XtceId) -> Result<NodeId, String> {
-        match self.handles.borrow().get(id.0) {
+        match locked(&self.handles).get(id.0) {
             Some(Handle::Container(node)) => Ok(*node),
             _ => Err("not a container".to_string()),
         }
@@ -579,6 +578,21 @@ fn value_of(
     }
 }
 
+/// Lock one of a codec's tables. A thread that panicked while holding the
+/// lock left it poisoned, but each table is only ever added to, whole
+/// entries at a time, so what it holds is still sound and is used.
+///
+/// # Arguments
+///
+/// * `table` - The table
+///
+/// # Returns
+///
+/// The table, locked.
+fn locked<T>(table: &Mutex<T>) -> MutexGuard<'_, T> {
+    table.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl Xtce for Codec {
     fn space_system(
         &self,
@@ -664,11 +678,11 @@ impl Xtce for Codec {
                 ))
             }
         };
-        let bytes = self.mission.encoded_bytes(&ty).ok_or_else(|| {
+        let bytes = self.mission.max_encoded_bytes(&ty).ok_or_else(|| {
             format!("{}: a value of the type has no longest encoding", path)
         })?;
         let space = self.mission.value_space(&ty);
-        let mut types = self.types.borrow_mut();
+        let mut types = locked(&self.types);
         types.push(TypeRoom {
             ty,
             kind,
@@ -686,11 +700,11 @@ impl Xtce for Codec {
         count: usize,
         value: &mut dyn FnMut(usize) -> XtceValue<'v>,
     ) -> Result<(), String> {
-        let index = match self.handles.borrow().get(ty.0) {
+        let index = match locked(&self.handles).get(ty.0) {
             Some(Handle::Type(index)) => *index,
             _ => return Err("not a parameter type".to_string()),
         };
-        let mut types = self.types.borrow_mut();
+        let mut types = locked(&self.types);
         let TypeRoom {
             ty,
             kind,
@@ -721,7 +735,7 @@ impl Xtce for Codec {
         let max = self.mission.max_bytes(node);
         // Room to pack it, made while the script is parsed
         if let Some(max) = max {
-            let mut out = self.out.borrow_mut();
+            let mut out = locked(&self.out);
             if out.capacity() < max {
                 let len = out.len();
                 out.reserve(max - len);
@@ -778,7 +792,11 @@ impl Xtce for Codec {
         let node = self.container_of(container)?;
         let packed = self
             .mission
-            .pack(node, &self.store, self.out.get_mut())
+            .pack(
+                node,
+                &self.store,
+                self.out.get_mut().unwrap_or_else(|e| e.into_inner()),
+            )
             .map_err(|e| e.to_string())?;
         out.clear();
         out.extend_from_slice(packed);
@@ -891,7 +909,7 @@ impl Xtce for Codec {
         &self,
         aggregate: XtceId,
     ) -> Result<Vec<(String, XtceType)>, String> {
-        match self.handles.borrow().get(aggregate.0) {
+        match locked(&self.handles).get(aggregate.0) {
             Some(Handle::Aggregate(members)) => Ok(members.clone()),
             _ => Err("not an aggregate".to_string()),
         }

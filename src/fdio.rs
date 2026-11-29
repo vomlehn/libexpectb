@@ -73,7 +73,7 @@ pub struct FdIo {
     child: Option<Child>,
     /// Whether input is a socket that reads messages, such as datagrams,
     /// once it is known
-    messages: std::cell::Cell<Option<bool>>,
+    messages: std::sync::OnceLock<bool>,
     /// The real length of the message the last read gave
     message_len: Option<usize>,
 }
@@ -106,7 +106,7 @@ impl FdIo {
             sink: Sink::Stdout,
             interactive: false,
             child: None,
-            messages: std::cell::Cell::new(None),
+            messages: std::sync::OnceLock::new(),
             message_len: None,
         }))
     }
@@ -156,7 +156,7 @@ impl FdIo {
             sink,
             interactive: true,
             child: None,
-            messages: std::cell::Cell::new(None),
+            messages: std::sync::OnceLock::new(),
             message_len: None,
         }))
     }
@@ -221,7 +221,7 @@ impl FdIo {
             sink: Sink::File(sink),
             interactive: true,
             child: None,
-            messages: std::cell::Cell::new(None),
+            messages: std::sync::OnceLock::new(),
             message_len: None,
         }))
     }
@@ -269,7 +269,7 @@ impl FdIo {
             sink: Sink::File(sink),
             interactive: true,
             child: None,
-            messages: std::cell::Cell::new(None),
+            messages: std::sync::OnceLock::new(),
             message_len: None,
         }))
     }
@@ -355,7 +355,7 @@ impl FdIo {
             sink: Sink::File(input),
             interactive: true,
             child: Some(child),
-            messages: std::cell::Cell::new(None),
+            messages: std::sync::OnceLock::new(),
             message_len: None,
         }))
     }
@@ -411,7 +411,7 @@ impl FdIo {
             sink,
             interactive: true,
             child: None,
-            messages: std::cell::Cell::new(None),
+            messages: std::sync::OnceLock::new(),
             message_len: None,
         }))
     }
@@ -858,15 +858,10 @@ impl Input for FdIo {
     /// A socket whose type is a datagram, raw or sequenced-packet one
     /// reads messages
     fn messages(&self) -> bool {
-        if let Some(known) = self.messages.get() {
-            return known;
-        }
-        let known = match &self.source {
+        *self.messages.get_or_init(|| match &self.source {
             Source::File(file) => message_socket(file.as_raw_fd()),
             Source::Stdin => false,
-        };
-        self.messages.set(Some(known));
-        known
+        })
     }
 
     fn message_len(&self) -> Option<usize> {
