@@ -73,7 +73,7 @@ impl XtceDoc {
     /// resolved together.
     pub fn read_all(texts: &[&[u8]]) -> Result<XtceDoc, String> {
         let mission = Mission::read_from(texts.iter().copied())
-            .map_err(|e| format!("{:?}", e))?;
+            .map_err(|e| e.to_string())?;
         Ok(XtceDoc {
             mission: Rc::new(mission),
         })
@@ -584,7 +584,7 @@ impl Xtce for Codec {
         let space = self
             .mission
             .space_system(self.base_of(base)?, path)
-            .map_err(|e| format!("{:?}", e))?;
+            .map_err(|e| e.to_string())?;
         Ok(self.handle(Handle::SpaceSystem(space)))
     }
 
@@ -603,7 +603,7 @@ impl Xtce for Codec {
                         (0..slots.len()).filter_map(|i| slots.get(i)).collect();
                     self.whole(path, &slots)
                 }
-                _ => Err(format!("{:?}", e)),
+                _ => Err(e.to_string()),
             },
         }
     }
@@ -617,7 +617,7 @@ impl Xtce for Codec {
         let ty = self
             .mission
             .parameter_type(base, path)
-            .map_err(|e| format!("{:?}", e))?;
+            .map_err(|e| e.to_string())?;
         // Calibrators aren't needed: expectb works below physical values
         if ty.calibrated() {
             return Err(format!(
@@ -702,7 +702,7 @@ impl Xtce for Codec {
                 out,
             )
             .map(|_| ())
-            .map_err(|e| format!("{:?}", e))
+            .map_err(|e| e.to_string())
     }
 
     fn container(
@@ -713,7 +713,7 @@ impl Xtce for Codec {
         let node = self
             .mission
             .container(self.base_of(base)?, path)
-            .map_err(|e| format!("{:?}", e))?;
+            .map_err(|e| e.to_string())?;
         let max = self.mission.max_bytes(node);
         Ok((self.handle(Handle::Container(node)), max))
     }
@@ -733,7 +733,7 @@ impl Xtce for Codec {
                         (0..slots.len()).filter_map(|i| slots.get(i)).collect();
                     self.whole(name, &slots)
                 }
-                _ => Err(format!("{:?}", e)),
+                _ => Err(e.to_string()),
             },
         }
     }
@@ -753,7 +753,7 @@ impl Xtce for Codec {
             .ok_or("not a parameter".to_string())?;
         let kind = self.mission.slot_type(slot).kind().to_string();
         let datum = to_datum(&kind, value)?;
-        self.store.set(slot, datum).map_err(|e| format!("{:?}", e))
+        self.store.set(slot, datum).map_err(|e| e.to_string())
     }
 
     fn pack(
@@ -765,7 +765,7 @@ impl Xtce for Codec {
         let packed = self
             .mission
             .pack(node, &self.store, &mut self.out)
-            .map_err(|e| format!("{:?}", e))?;
+            .map_err(|e| e.to_string())?;
         out.clear();
         out.extend_from_slice(packed);
         Ok(())
@@ -794,7 +794,7 @@ impl Xtce for Codec {
             let found = self
                 .mission
                 .entry_slots(node, name)
-                .map_err(|e| format!("{:?}", e))?;
+                .map_err(|e| e.to_string())?;
             slots.extend(found.iter());
         }
         let labels: Vec<Vec<i64>> = slots
@@ -847,7 +847,7 @@ impl Xtce for Codec {
                         ))
                     }
                 };
-                store.set(*slot, datum).map_err(|e| format!("{:?}", e))?;
+                store.set(*slot, datum).map_err(|e| e.to_string())?;
             }
             let mut out = Buffer::with_capacity(
                 self.mission.max_bytes(node).unwrap_or(0),
@@ -855,7 +855,7 @@ impl Xtce for Codec {
             let bytes = self
                 .mission
                 .pack(node, &store, &mut out)
-                .map_err(|e| format!("{:?}", e))?;
+                .map_err(|e| e.to_string())?;
             packed.push(bytes.to_vec());
         }
         let first = &packed[0];
@@ -918,7 +918,7 @@ impl Xtce for Codec {
         self.mission
             .unpack(node, bytes, &mut self.scratch)
             .map(|_| ())
-            .map_err(|e| format!("{:?}", e))
+            .map_err(|e| e.to_string())
     }
 
     fn field(
@@ -932,13 +932,13 @@ impl Xtce for Codec {
             self.parameter_of(entry).ok_or("not a field".to_string())?;
         self.mission
             .unpack(node, bytes, &mut self.scratch)
-            .map_err(|e| format!("{:?}", e))?;
+            .map_err(|e| e.to_string())?;
         // Only this entry is read, so only it is cleared of the last
         // container's value
         self.decoded.clear(slot);
         self.decoded
             .commit(&self.scratch)
-            .map_err(|e| format!("{:?}", e))?;
+            .map_err(|e| e.to_string())?;
         // A field the container fixes, such as one its restriction
         // criteria give, isn't decoded: its value is the fixed one
         value_of(&self.decoded, slot, ty)
@@ -954,10 +954,8 @@ impl Xtce for Codec {
         let node = self.container_of(container)?;
         self.mission
             .unpack(node, bytes, &mut self.scratch)
-            .map_err(|e| format!("{:?}", e))?;
-        self.store
-            .commit(&self.scratch)
-            .map_err(|e| format!("{:?}", e))
+            .map_err(|e| e.to_string())?;
+        self.store.commit(&self.scratch).map_err(|e| e.to_string())
     }
 }
 
