@@ -1019,57 +1019,27 @@ impl Output for FdIo {
 mod tests {
     use super::{FdIo, LineSettings};
     use crate::io::Io;
+    use crate::test_util::TestDir;
     use std::fs;
     use std::fs::File;
     use std::io::{Read, Write};
     use std::os::unix::io::FromRawFd;
-    use std::path::PathBuf;
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    /// A directory of a test's own, removed, with everything in it, when
-    /// the test ends.
-    struct TestDir {
-        /// The directory
-        path: PathBuf,
-    }
-
-    impl TestDir {
-        /// Make an empty directory that no other test uses.
-        ///
-        /// # Returns
-        ///
-        /// The directory.
-        fn new() -> TestDir {
-            static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "libexpectb-fdio-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::SeqCst)
-            ));
-            fs::create_dir(&path).unwrap();
-            TestDir { path }
-        }
-
-        /// Give the path of a file in the directory.
-        ///
-        /// # Arguments
-        ///
-        /// * `name` - The file's name
-        ///
-        /// # Returns
-        ///
-        /// The path, as a string.
-        fn file(&self, name: &str) -> String {
-            self.path.join(name).to_str().unwrap().to_string()
-        }
-    }
-
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
+    /// Make a test's own directory, numbered, so that the tests run at
+    /// once in this process each have one.
+    ///
+    /// # Returns
+    ///
+    /// The directory.
+    fn test_dir() -> TestDir {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        TestDir::new(format!(
+            "libexpectb-fdio-{}",
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ))
     }
 
     /// Read from an I/O object until a given number of bytes has come.
@@ -1096,7 +1066,7 @@ mod tests {
 
     #[test]
     fn test_file() {
-        let dir = TestDir::new();
+        let dir = test_dir();
         fs::write(dir.file("in"), b"hello").unwrap();
         let input = dir.file("in");
         let output = dir.file("out");
@@ -1118,7 +1088,7 @@ mod tests {
 
     #[test]
     fn test_fifo() {
-        let dir = TestDir::new();
+        let dir = test_dir();
         let ours_in = dir.file("in");
         let ours_out = dir.file("out");
         assert!(FdIo::fifo("", &[&ours_in, &ours_out]).is_err());

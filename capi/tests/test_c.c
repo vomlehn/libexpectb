@@ -157,6 +157,17 @@ int main(void)
 	options.log_user = false;
 	check(eb_run(script, "file", args, 2, &options) == EB_OK, "run");
 	check(strcmp(read_file(out, got, sizeof(got)), "ok") == 0, "reply");
+
+	eb_script_free(script);
+
+	/* Checked without running: what an expect keeps allocates nothing,
+	 * unless it has no limit */
+	script = eb_script_parse("$l = expect \"hello\";", 0);
+	check(eb_script_check(script, NULL) == EB_OK, "check");
+	options.match_max = -1;
+	check(eb_script_check(script, &options) == EB_ERROR &&
+	      strstr(eb_error(), "line 1") != NULL, "check unbounded");
+	options.match_max = 2000;
 	eb_script_free(script);
 
 	/* The script starts with the variables it is given */

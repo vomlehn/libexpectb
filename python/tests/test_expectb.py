@@ -83,6 +83,17 @@ class TestExpectb(unittest.TestCase):
         with self.assertRaises(ValueError):
             expectb.Script("").run("file", [self.input], mem_alloc="never")
 
+    def test_check(self):
+        """A script is checked without running: a value kept with no
+        limit would allocate under parsing-only."""
+        kept = expectb.Script('$l = expect "hello";')
+        kept.check()
+        with self.assertRaisesRegex(expectb.Error, "line 1"):
+            kept.check(match_max=None)
+        kept.check(match_max=None, mem_alloc="any")
+        with self.assertRaises(ValueError):
+            kept.check(mem_alloc="never")
+
     def test_stack_check(self):
         """The stack check at each call can be left out."""
         script = expectb.Script(

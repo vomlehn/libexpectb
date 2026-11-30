@@ -39,6 +39,8 @@ install.
 .Fn eb_script_warnings "const eb_script *script"
 .Ft uint64_t
 .Fn eb_script_match_memory "const eb_script *script"
+.Ft int
+.Fn eb_script_check "const eb_script *script" "const eb_options *options"
 .Ft void
 .Fn eb_script_free "eb_script *script"
 .Ft int
@@ -61,6 +63,8 @@ script = expectb.Script(text, max_match_memory=65536, variables=None,
 xtce = expectb.Xtce(text)
 function = expectb.Function(body, args=None, min_args=None,
                             max_len=None)
+script.check(mem_alloc="parsing-only", match_max=2000,
+             expect_tty_max=2000)
 ok = script.run(io, args, read_size=None, timeout=10.0, max_retries=None,
                 log_user=True, verbose=False, interact=False,
                 mem_alloc="parsing-only", match_max=2000,
@@ -341,6 +345,19 @@ gives the warnings parsing gave, one to a line, or an empty string.
 gives the memory the script's matching needs, and
 .Fn eb_script_free
 frees it.
+.Fn eb_script_check
+checks, without running the script, that under
+.Fa options Ns 's
+.Va mem_alloc
+its commands would allocate nothing while it runs, as
+.Ic expectb -n
+does, returning
+.Dv EB_OK ,
+or
+.Dv EB_ERROR
+with
+.Fn eb_error
+naming each command, with its line, that would.
 .Pp
 .Fn eb_run
 runs a script on the I/O object
@@ -372,7 +389,12 @@ which parses a script when it is made, optionally with a vector of
 and an
 .Vt eb_parse_options ,
 frees it when it is destroyed, and has
-.Fn run
+.Fn run ,
+.Fn check ,
+as
+.Fn eb_script_check ,
+throwing
+.Vt Error ,
 and
 .Fn warnings ;
 .Vt Variable ,
@@ -476,7 +498,16 @@ Its
 .Va match_memory
 attribute is the memory its matching needs,
 .Va warnings
-the warnings parsing gave, and its
+the warnings parsing gave, its
+.Fn check
+method checks it as
+.Fn eb_script_check
+does, with the keyword arguments
+.Fa mem_alloc ,
+.Fa match_max
+and
+.Fa expect_tty_max ,
+and its
 .Fn run
 method runs it, returning
 .Dv True
@@ -488,6 +519,34 @@ for any other error.
 .Fn run
 holds the global interpreter lock while the script runs.
 .Ss Rust
+.Fn libexpectb::script::Script::compile
+compiles a script, with a
+.Vt CompileOptions ,
+the functions it may call, its variables and an optional
+.Vt XtceDoc ,
+into a
+.Vt Script ,
+which holds its commands, its warnings, the memory its matching needs
+and its own XTCE codec;
+.Fn Script::run
+runs it on an I/O object with a
+.Vt RunOptions ,
+taking the codec for the run and keeping it, with its parameters'
+current values, for the next, and
+.Fn Script::check_parsing_only
+checks it without running it.
+The expectb command and the C, C++ and Python libraries all compile and
+run scripts this way.
+.Fn libexpectb::settings::parse_size
+reads a size with an optional K or M,
+.Fn libexpectb::settings::timeout_from_secs
+a timeout, and
+.Vt Recursion
+and
+.Vt MemAlloc
+parse from their names with
+.Fn str::parse .
+Underneath,
 .Fn libexpectb::parse::compile_with_limit
 parses a script into its commands, and
 .Fn libexpectb::parse::compile_with_options

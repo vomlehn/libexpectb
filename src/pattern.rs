@@ -489,9 +489,10 @@ impl fmt::Display for Pattern {
     }
 }
 
+/// Helpers the tests of the pattern, the NFA and the matcher share.
 #[cfg(test)]
-mod tests {
-    use super::{ByteAtom, Pattern};
+pub(crate) mod test_util {
+    use super::Pattern;
 
     /// Make a repetition of a pattern.
     ///
@@ -505,7 +506,12 @@ mod tests {
     /// # Returns
     ///
     /// The repetition.
-    fn repeat(sub: Pattern, min: u32, max: Option<u32>, lazy: bool) -> Pattern {
+    pub(crate) fn repeat(
+        sub: Pattern,
+        min: u32,
+        max: Option<u32>,
+        lazy: bool,
+    ) -> Pattern {
         Pattern::Repeat {
             sub: Box::new(sub),
             min,
@@ -513,6 +519,12 @@ mod tests {
             lazy,
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_util::repeat;
+    use super::{ByteAtom, Pattern};
 
     #[test]
     fn test_atoms() {

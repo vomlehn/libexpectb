@@ -9,19 +9,16 @@
 
 use libexpectb::alloc::MemAlloc;
 use libexpectb::functions::{Arg, ArgKind, Context, Functions};
-use libexpectb::parse::{
-    compile_with_xtce, CompileOptions, Recursion, DEFAULT_MAX_MATCH_MEMORY,
-};
+use libexpectb::parse::{CompileOptions, Recursion, DEFAULT_MAX_MATCH_MEMORY};
+use libexpectb::script::Script as Compiled;
+use libexpectb::settings::timeout_from_secs;
 use libexpectb::value::Value;
-use libexpectb::xtce::Xtce as XtceTrait;
 use libexpectb::xtce::XtceDoc;
-use libexpectb::{cmd::Cmds, Ending, Expectb, RunOptions};
+use libexpectb::RunOptions;
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyString, PyTuple};
-use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
 
 create_exception!(
     expectb_native,
@@ -30,21 +27,6 @@ create_exception!(
     "An error from libexpectb: a script that doesn't parse, an I/O object \
      that can't be opened, or a command that fails."
 );
-
-/// Lock a script's XTCE. A thread that panicked while holding the lock
-/// left it poisoned, but the XTCE is only ever taken out and put back
-/// whole, so what it holds is still sound and is used.
-///
-/// # Arguments
-///
-/// * `xtce` - The script's XTCE
-///
-/// # Returns
-///
-/// It, locked.
-fn locked<T>(xtce: &Mutex<T>) -> MutexGuard<'_, T> {
-    xtce.lock().unwrap_or_else(|e| e.into_inner())
-}
 
 /// An XTCE document, read and resolved, which any number of scripts can
 /// be parsed with, each keeping the current values of its parameters
@@ -320,15 +302,8 @@ fn functions(py: Python<'_>, host: &[HostFunction]) -> PyResult<Functions> {
 struct Script {
     /// The functions the program gave, for each run
     functions: Vec<HostFunction>,
-    /// The XTCE the script's names come from, if any, with the current
-    /// values of its parameters, kept from run to run
-    xtce: Mutex<Option<Box<dyn XtceTrait>>>,
-    /// The commands
-    cmds: Cmds,
-    /// The memory the matcher needs for them, in bytes
-    match_memory: u64,
-    /// The warnings parsing it gave
-    warnings: Vec<String>,
+    /// The script, with its XTCE, if any, kept from run to run
+    script: Compiled,
 }
 
 /// Turn a Python value into one a script's variable holds: bytes or a
@@ -416,18 +391,9 @@ impl Script {
         }
         let list: Vec<(&str, Value)> =
             names.iter().map(String::as_str).zip(values).collect();
-        let recursion = match recursion {
-            "error" => Recursion::Error,
-            "warn" => Recursion::Warn,
-            "allow" => Recursion::Allow,
-            other => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "recursion must be \"error\", \"warn\" or \"allow\", \
-                     not \"{}\"",
-                    other
-                )))
-            }
-        };
+        let recursion: Recursion = recursion
+            .parse()
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
         let options = CompileOptions {
             max_match_memory,
             recursion,
@@ -452,34 +418,65 @@ impl Script {
             });
         }
         let table = self::functions(py, &host)?;
-        let codec = xtce.map(|x| x.doc.codec());
-        let compiled = compile_with_xtce(
-            text,
-            &options,
-            &table,
-            &list,
-            codec.as_ref().map(|c| c as &dyn XtceTrait),
-        )
-        .map_err(|e| Error::new_err(e.to_string()))?;
+        let doc = xtce.as_ref().map(|x| &x.doc);
+        let script = Compiled::compile(text, &options, &table, &list, doc)
+            .map_err(|e| Error::new_err(e.to_string()))?;
         Ok(Script {
             functions: host,
-            xtce: Mutex::new(codec.map(|c| Box::new(c) as Box<dyn XtceTrait>)),
-            cmds: compiled.cmds,
-            match_memory: compiled.budget.bytes(),
-            warnings: compiled.warnings,
+            script,
         })
     }
 
     /// The warnings parsing the script gave, each with its line.
     #[getter]
     fn warnings(&self) -> Vec<String> {
-        self.warnings.clone()
+        self.script.warnings().to_vec()
     }
 
     /// The memory the script's expect and match commands need, in bytes.
     #[getter]
     fn match_memory(&self) -> u64 {
-        self.match_memory
+        self.script.match_memory()
+    }
+
+    /// Check, without running the script, that under mem_alloc its
+    /// commands would allocate nothing while it runs, as expectb -n does.
+    /// The I/O object isn't checked, as none is opened.
+    ///
+    /// # Arguments
+    ///
+    /// * `mem_alloc`      - When memory may be allocated: "parsing-only",
+    ///                      the default, or "any", under which nothing is
+    ///                      refused
+    /// * `match_max`      - The most an expect or match keeps of what came,
+    ///                      unless it gives its own max, or None for no
+    ///                      limit
+    /// * `expect_tty_max` - The longest line expect_tty takes, unless it
+    ///                      gives its own max, or None for no limit
+    ///
+    /// # Errors
+    ///
+    /// Raises expectb.Error naming each command, with its line, that
+    /// would allocate, or ValueError for a mem_alloc that isn't one.
+    #[pyo3(signature = (*, mem_alloc = "parsing-only",
+                        match_max = Some(libexpectb::DEFAULT_MATCH_MAX),
+                        expect_tty_max =
+                            Some(libexpectb::DEFAULT_EXPECT_TTY_MAX)))]
+    fn check(
+        &self,
+        mem_alloc: &str,
+        match_max: Option<usize>,
+        expect_tty_max: Option<usize>,
+    ) -> PyResult<()> {
+        let options = RunOptions {
+            mem_alloc: read_mem_alloc(mem_alloc)?,
+            match_max,
+            expect_tty_max,
+            ..RunOptions::default()
+        };
+        self.script
+            .check_parsing_only(&options)
+            .map_err(|e| Error::new_err(e.to_string()))
     }
 
     /// Run the script on an I/O object, written as on expectb's command
@@ -551,29 +548,13 @@ impl Script {
     ) -> PyResult<bool> {
         let timeout = match timeout {
             None => None,
-            Some(t) => Some(
-                Duration::try_from_secs_f64(t)
-                    .ok()
-                    .filter(|d| !d.is_zero())
-                    .ok_or_else(|| {
-                        Error::new_err(format!("invalid timeout {}", t))
-                    })?,
-            ),
+            Some(t) => Some(timeout_from_secs(t).ok_or_else(|| {
+                Error::new_err(format!("invalid timeout {}", t))
+            })?),
         };
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let io_object = libexpectb::io::open(io, &args)
             .map_err(|e| Error::new_err(e.to_string()))?;
-        let mem_alloc = match mem_alloc {
-            "any" => MemAlloc::Any,
-            "parsing-only" => MemAlloc::ParsingOnly,
-            other => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "mem_alloc must be \"any\" or \"parsing-only\", not \
-                     \"{}\"",
-                    other
-                )))
-            }
-        };
         let options = RunOptions {
             read_size,
             max_retries,
@@ -582,30 +563,41 @@ impl Script {
             log_user,
             match_max,
             expect_tty_max,
-            mem_alloc,
+            mem_alloc: read_mem_alloc(mem_alloc)?,
             // Python doesn't use the counting allocator, so the run isn't
             // checked
             check_allocation: false,
             stack_check,
         };
-        let mut expectb = Expectb::new(io_object, self.cmds.clone(), &options)
+        let ending = self
+            .script
+            .run(
+                io_object,
+                &options,
+                Some(functions(py, &self.functions)?),
+                interact,
+            )
             .map_err(|e| Error::new_err(e.to_string()))?;
-        expectb.set_functions(functions(py, &self.functions)?);
-        if let Some(xtce) = locked(&self.xtce).take() {
-            expectb.set_xtce(xtce);
-        }
-        let ending = expectb.execute();
-        // The XTCE, with its parameters' current values, is kept for the
-        // next run
-        *locked(&self.xtce) = expectb.release_xtce();
-        let ending = ending.map_err(|e| Error::new_err(e.to_string()))?;
-        if interact && ending == Ending::Completed {
-            expectb
-                .interact()
-                .map_err(|e| Error::new_err(e.to_string()))?;
-        }
         Ok(ending.success())
     }
+}
+
+/// Read when memory may be allocated, as Python gives it.
+///
+/// # Arguments
+///
+/// * `text` - "parsing-only" or "any"
+///
+/// # Returns
+///
+/// The setting.
+///
+/// # Errors
+///
+/// Raises ValueError for anything else.
+fn read_mem_alloc(text: &str) -> PyResult<MemAlloc> {
+    text.parse()
+        .map_err(pyo3::exceptions::PyValueError::new_err)
 }
 
 /// The extension module.

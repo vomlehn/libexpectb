@@ -1289,50 +1289,10 @@ mod tests {
     use super::*;
     use crate::functions::Functions;
     use crate::parse::{compile_with_xtce, CompileOptions};
+    use crate::script::Script;
+    use crate::test_util::TestDir;
     use crate::{Expectb, RunOptions};
     use std::path::PathBuf;
-
-    /// A directory of a test's own, under the system's temporary
-    /// directory, removed when it is dropped, so that a test that fails
-    /// leaves nothing behind.
-    struct TestDir {
-        /// The directory
-        path: std::path::PathBuf,
-    }
-
-    impl TestDir {
-        /// Make an empty directory for a test, removing any a test that
-        /// ran before with the same name left.
-        ///
-        /// # Arguments
-        ///
-        /// * `name` - The directory's name, unique to the test
-        ///
-        /// # Returns
-        ///
-        /// The directory.
-        fn new(name: String) -> TestDir {
-            let path = std::env::temp_dir().join(name);
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).unwrap();
-            TestDir { path }
-        }
-    }
-
-    // A test's directory is used as the path it is
-    impl std::ops::Deref for TestDir {
-        type Target = std::path::Path;
-
-        fn deref(&self) -> &std::path::Path {
-            &self.path
-        }
-    }
-
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
 
     /// Give the directory expectb's examples are in.
     fn examples() -> PathBuf {
@@ -1419,39 +1379,84 @@ mod tests {
         for d in datagrams {
             b.send(d).unwrap();
         }
-        let codec = XtceDoc::read(&std::fs::read(xtce).unwrap())
-            .unwrap()
-            .codec();
-        let dir = TestDir::new(format!(
-            "libexpectb-xtce-dgram-{}-{}",
-            std::process::id(),
-            script.len()
-        ));
+        let dir =
+            TestDir::new(format!("libexpectb-xtce-dgram-{}", script.len()));
         let l = dir.join("log");
-        let script = format!(
-            "config log_user = false; config log_file = \"{}\"; {}",
-            l.display(),
-            script
-        );
-        let compiled = compile_with_xtce(
-            &script,
+        let io = crate::io::open("fd", &[&a.as_raw_fd().to_string()]).unwrap();
+        run_with_xtce(xtce, &logging(script, &l), io, RunOptions::default())
+            .unwrap_or_else(|e| panic!("{}", e));
+        read_log(&l)
+    }
+
+    /// Compile a script with an XTCE document and run it on an I/O
+    /// object, as these tests do. The test binary has no counting
+    /// allocator, so the run can't be checked.
+    ///
+    /// # Arguments
+    ///
+    /// * `xtce`    - The document's file
+    /// * `script`  - The script
+    /// * `io`      - The I/O object
+    /// * `options` - The settings
+    ///
+    /// # Errors
+    ///
+    /// Returns the message of a script that doesn't compile or fails.
+    fn run_with_xtce(
+        xtce: &std::path::Path,
+        script: &str,
+        io: Box<dyn crate::io::Io>,
+        options: RunOptions,
+    ) -> Result<(), String> {
+        let doc = XtceDoc::read(&std::fs::read(xtce).unwrap()).unwrap();
+        let script = Script::compile(
+            script,
             &CompileOptions::default(),
             &Functions::builtin(),
             &[],
-            Some(&codec),
+            Some(&doc),
         )
-        .unwrap_or_else(|e| panic!("{}", e));
-        let io = crate::io::open("fd", &[&a.as_raw_fd().to_string()]).unwrap();
+        .map_err(|e| e.to_string())?;
         let options = RunOptions {
             check_allocation: false,
-            ..RunOptions::default()
+            ..options
         };
-        let mut expectb = Expectb::new(io, compiled.cmds, &options).unwrap();
-        expectb.set_xtce(Box::new(codec));
-        let ending = expectb.execute();
-        drop(expectb);
-        assert!(ending.is_ok(), "{:?}", ending);
-        String::from_utf8_lossy(&std::fs::read(&l).unwrap_or_default())
+        script
+            .run(io, &options, None, false)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Put before a script what makes it print to a log file and not to
+    /// standard output.
+    ///
+    /// # Arguments
+    ///
+    /// * `script` - The script
+    /// * `log`    - The log file
+    ///
+    /// # Returns
+    ///
+    /// The script that logs.
+    fn logging(script: &str, log: &std::path::Path) -> String {
+        format!(
+            "config log_user = false; config log_file = \"{}\"; {}",
+            log.display(),
+            script
+        )
+    }
+
+    /// Read what a script logged.
+    ///
+    /// # Arguments
+    ///
+    /// * `log` - The log file
+    ///
+    /// # Returns
+    ///
+    /// What it holds, or nothing if there is none.
+    fn read_log(log: &std::path::Path) -> String {
+        String::from_utf8_lossy(&std::fs::read(log).unwrap_or_default())
             .into_owned()
     }
 
@@ -1474,51 +1479,17 @@ mod tests {
         input: &[u8],
         read_size: Option<usize>,
     ) -> (Vec<u8>, String) {
-        let codec = XtceDoc::read(&std::fs::read(xtce).unwrap())
-            .unwrap()
-            .codec();
-        let dir = TestDir::new(format!(
-            "libexpectb-xtce-{}-{}",
-            std::process::id(),
-            script.len()
-        ));
-        let (i, o, l) = (dir.join("in"), dir.join("out"), dir.join("log"));
+        let dir = TestDir::new(format!("libexpectb-xtce-{}", script.len()));
+        let (i, o, l) = (dir.file("in"), dir.file("out"), dir.join("log"));
         std::fs::write(&i, input).unwrap();
-        let script = format!(
-            "config log_user = false; config log_file = \"{}\"; {}",
-            l.display(),
-            script
-        );
-        let compiled = compile_with_xtce(
-            &script,
-            &CompileOptions::default(),
-            &Functions::builtin(),
-            &[],
-            Some(&codec),
-        )
-        .unwrap_or_else(|e| panic!("{}", e));
-        let io = crate::io::open(
-            "file",
-            &[i.to_str().unwrap(), o.to_str().unwrap()],
-        )
-        .unwrap();
-        // The test binary has no counting allocator, so the run can't be
-        // checked
+        let io = crate::io::open("file", &[&i, &o]).unwrap();
         let options = RunOptions {
-            check_allocation: false,
             read_size,
             ..RunOptions::default()
         };
-        let mut expectb = Expectb::new(io, compiled.cmds, &options).unwrap();
-        expectb.set_xtce(Box::new(codec));
-        let ending = expectb.execute();
-        drop(expectb);
-        assert!(ending.is_ok(), "{:?}", ending);
-        let sent = std::fs::read(&o).unwrap();
-        let logged =
-            String::from_utf8_lossy(&std::fs::read(&l).unwrap_or_default())
-                .into_owned();
-        (sent, logged)
+        run_with_xtce(xtce, &logging(script, &l), io, options)
+            .unwrap_or_else(|e| panic!("{}", e));
+        (std::fs::read(&o).unwrap(), read_log(&l))
     }
 
     #[test]
@@ -1944,39 +1915,16 @@ mod tests {
     fn run_typed(script: &str) -> Result<Vec<u8>, String> {
         let typed =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("xtce/typed.xtce");
-        let codec = XtceDoc::read(&std::fs::read(&typed).unwrap())
-            .unwrap()
-            .codec();
-        let compiled = compile_with_xtce(
-            script,
-            &CompileOptions::default(),
-            &Functions::builtin(),
-            &[],
-            Some(&codec),
-        )
-        .map_err(|e| e.to_string())?;
-        let dir = TestDir::new(format!(
-            "libexpectb-xtce-typed-{}-{}",
-            std::process::id(),
-            script.len()
-        ));
-        let (i, o) = (dir.join("in"), dir.join("out"));
+        let dir =
+            TestDir::new(format!("libexpectb-xtce-typed-{}", script.len()));
+        let (i, o) = (dir.file("in"), dir.file("out"));
         std::fs::write(&i, b"").unwrap();
-        let io = crate::io::open(
-            "file",
-            &[i.to_str().unwrap(), o.to_str().unwrap()],
-        )
-        .unwrap();
+        let io = crate::io::open("file", &[&i, &o]).unwrap();
         let options = RunOptions {
             log_user: false,
-            check_allocation: false,
             ..RunOptions::default()
         };
-        let mut expectb = Expectb::new(io, compiled.cmds, &options).unwrap();
-        expectb.set_xtce(Box::new(codec));
-        let ending = expectb.execute().map_err(|e| e.to_string());
-        drop(expectb);
-        ending?;
+        run_with_xtce(&typed, script, io, options)?;
         Ok(std::fs::read(&o).unwrap())
     }
 

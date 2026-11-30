@@ -13,23 +13,17 @@
 
 use libexpectb::alloc::MemAlloc;
 use libexpectb::functions::{Arg, ArgKind, Context, Functions};
-use libexpectb::parse::{
-    compile_with_xtce, CompileOptions, Recursion, DEFAULT_MAX_MATCH_MEMORY,
-};
+use libexpectb::parse::{CompileOptions, Recursion, DEFAULT_MAX_MATCH_MEMORY};
+use libexpectb::script::Script;
+use libexpectb::settings::timeout_from_secs;
 use libexpectb::value::Value;
-use libexpectb::xtce::Xtce;
 use libexpectb::xtce::XtceDoc;
-use libexpectb::{
-    cmd::Cmds, Ending, Expectb, RunOptions, DEFAULT_EXPECT_TTY_MAX,
-    DEFAULT_MATCH_MAX,
-};
+use libexpectb::{RunOptions, DEFAULT_EXPECT_TTY_MAX, DEFAULT_MATCH_MAX};
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_void;
 use std::os::raw::{c_char, c_double, c_int};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
 
 /// The script succeeded
 pub const EB_OK: c_int = 0;
@@ -272,21 +266,6 @@ impl FunctionData {
     fn pointer(self) -> *mut c_void {
         self.0
     }
-}
-
-/// Lock a script's XTCE. A thread that panicked while holding the lock
-/// left it poisoned, but the XTCE is only ever taken out and put back
-/// whole, so what it holds is still sound and is used.
-///
-/// # Arguments
-///
-/// * `xtce` - The script's XTCE
-///
-/// # Returns
-///
-/// It, locked.
-fn locked<T>(xtce: &Mutex<T>) -> MutexGuard<'_, T> {
-    xtce.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Give a value as C sees it, for a function's argument.
@@ -553,18 +532,23 @@ pub unsafe extern "C" fn eb_options_init(options: *mut eb_options) {
 
 /// A parsed script, ready to run any number of times.
 pub struct eb_script {
-    /// The commands
-    cmds: Cmds,
+    /// The script, with its XTCE, if any, kept from run to run
+    script: Script,
     /// The functions the program gave, for each run
     functions: Vec<HostFunction>,
-    /// The XTCE the script's names come from, if any, with the current
-    /// values of its parameters, kept from run to run
-    xtce: Mutex<Option<Box<dyn Xtce>>>,
-    /// The memory the matcher needs for them, in bytes
-    match_memory: u64,
-    /// The warnings parsing it gave, one to a line
+    /// The warnings parsing it gave, one to a line, as C reads them
     warnings: CString,
 }
+
+/// The parse options eb_parse_options_init() gives: expectb's limit on
+/// the matcher's memory, recursion an error, and no functions or XTCE.
+const DEFAULT_PARSE_OPTIONS: eb_parse_options = eb_parse_options {
+    max_match_memory: 0,
+    recursion: EB_RECURSION_ERROR,
+    functions: std::ptr::null(),
+    function_count: 0,
+    xtce: std::ptr::null(),
+};
 
 /// How to parse a script.
 #[repr(C)]
@@ -599,13 +583,7 @@ pub const EB_RECURSION_ALLOW: c_int = 2;
 #[no_mangle]
 pub unsafe extern "C" fn eb_parse_options_init(options: *mut eb_parse_options) {
     if let Some(options) = options.as_mut() {
-        *options = eb_parse_options {
-            max_match_memory: 0,
-            recursion: EB_RECURSION_ERROR,
-            functions: std::ptr::null(),
-            function_count: 0,
-            xtce: std::ptr::null(),
-        };
+        *options = DEFAULT_PARSE_OPTIONS;
     }
 }
 
@@ -650,10 +628,7 @@ pub unsafe extern "C" fn eb_script_parse(
 ) -> *mut eb_script {
     let options = eb_parse_options {
         max_match_memory,
-        recursion: EB_RECURSION_ERROR,
-        functions: std::ptr::null(),
-        function_count: 0,
-        xtce: std::ptr::null(),
+        ..DEFAULT_PARSE_OPTIONS
     };
     eb_script_parse_with(text, &options, std::ptr::null(), 0)
 }
@@ -677,14 +652,7 @@ pub unsafe extern "C" fn eb_script_parse_with(
             Some(text) => text,
             None => return std::ptr::null_mut(),
         };
-        let defaults = eb_parse_options {
-            max_match_memory: 0,
-            recursion: EB_RECURSION_ERROR,
-            functions: std::ptr::null(),
-            function_count: 0,
-            xtce: std::ptr::null(),
-        };
-        let given = options.as_ref().unwrap_or(&defaults);
+        let given = options.as_ref().unwrap_or(&DEFAULT_PARSE_OPTIONS);
         let options = match compile_options(given) {
             Some(options) => options,
             None => return std::ptr::null_mut(),
@@ -703,7 +671,7 @@ pub unsafe extern "C" fn eb_script_parse_with(
                 return std::ptr::null_mut();
             }
         };
-        let codec = given.xtce.as_ref().map(|x| x.doc.codec());
+        let doc = given.xtce.as_ref().map(|x| &x.doc);
         if variables.is_null() && count != 0 {
             set_error("the variables are NULL");
             return std::ptr::null_mut();
@@ -720,22 +688,13 @@ pub unsafe extern "C" fn eb_script_parse_with(
                 None => return std::ptr::null_mut(),
             }
         }
-        let compiled = compile_with_xtce(
-            text,
-            &options,
-            &table,
-            &list,
-            codec.as_ref().map(|c| c as &dyn Xtce),
-        );
-        match compiled {
-            Ok(compiled) => Box::into_raw(Box::new(eb_script {
-                cmds: compiled.cmds,
-                functions: host,
-                xtce: Mutex::new(codec.map(|c| Box::new(c) as Box<dyn Xtce>)),
-                match_memory: compiled.budget.bytes(),
+        match Script::compile(text, &options, &table, &list, doc) {
+            Ok(script) => Box::into_raw(Box::new(eb_script {
                 // Messages are made from the script's text, which has no NUL
-                warnings: CString::new(compiled.warnings.join("\n"))
+                warnings: CString::new(script.warnings().join("\n"))
                     .unwrap_or_default(),
+                script,
+                functions: host,
             })),
             Err(e) => {
                 set_error(&e.to_string());
@@ -820,7 +779,9 @@ unsafe fn host_functions(
 pub unsafe extern "C" fn eb_script_match_memory(
     script: *const eb_script,
 ) -> u64 {
-    script.as_ref().map_or(0, |script| script.match_memory)
+    script
+        .as_ref()
+        .map_or(0, |script| script.script.match_memory())
 }
 
 /// Give the warnings parsing a script gave.
@@ -904,6 +865,55 @@ pub unsafe extern "C" fn eb_run(
     })
 }
 
+/// Turn C run options into Rust ones.
+///
+/// # Arguments
+///
+/// * `options` - The settings
+///
+/// # Returns
+///
+/// The settings.
+///
+/// # Errors
+///
+/// Returns the message of a setting that isn't one.
+fn run_options(options: &eb_options) -> Result<RunOptions, String> {
+    let timeout = match options.timeout {
+        t if t < 0.0 => None,
+        t => Some(
+            timeout_from_secs(t)
+                .ok_or_else(|| format!("invalid timeout {}", t))?,
+        ),
+    };
+    let max_retries = match options.max_retries {
+        n if n < 0 => None,
+        n => Some(u32::try_from(n).map_err(|_| "max_retries is too big")?),
+    };
+    let mem_alloc = match options.mem_alloc {
+        EB_MEM_ALLOC_ANY => MemAlloc::Any,
+        EB_MEM_ALLOC_PARSING_ONLY => MemAlloc::ParsingOnly,
+        n => return Err(format!("{} isn't a mem_alloc setting", n)),
+    };
+    Ok(RunOptions {
+        read_size: match options.read_size {
+            0 => None,
+            n => Some(n),
+        },
+        max_retries,
+        timeout,
+        verbose: options.verbose as u8,
+        log_user: options.log_user,
+        match_max: usize::try_from(options.match_max).ok(),
+        expect_tty_max: usize::try_from(options.expect_tty_max).ok(),
+        mem_alloc,
+        // A C program doesn't install the counting allocator, so the run
+        // isn't checked
+        check_allocation: false,
+        stack_check: options.stack_check,
+    })
+}
+
 /// Run a script, once its arguments are Rust's.
 ///
 /// # Arguments
@@ -926,60 +936,64 @@ fn run(
     args: &[&str],
     options: &eb_options,
 ) -> Result<bool, String> {
-    let timeout = match options.timeout {
-        t if t < 0.0 => None,
-        t => Some(
-            Duration::try_from_secs_f64(t)
-                .ok()
-                .filter(|d| !d.is_zero())
-                .ok_or_else(|| format!("invalid timeout {}", t))?,
-        ),
-    };
-    let max_retries = match options.max_retries {
-        n if n < 0 => None,
-        n => Some(u32::try_from(n).map_err(|_| "max_retries is too big")?),
-    };
-    let read_size = match options.read_size {
-        0 => None,
-        n => Some(n),
-    };
+    let run_options = run_options(options)?;
     let io_object =
         libexpectb::io::open(io, args).map_err(|e| e.to_string())?;
-    let mem_alloc = match options.mem_alloc {
-        EB_MEM_ALLOC_ANY => MemAlloc::Any,
-        EB_MEM_ALLOC_PARSING_ONLY => MemAlloc::ParsingOnly,
-        n => return Err(format!("{} isn't a mem_alloc setting", n)),
-    };
-    let run_options = RunOptions {
-        read_size,
-        max_retries,
-        timeout,
-        verbose: options.verbose as u8,
-        log_user: options.log_user,
-        match_max: usize::try_from(options.match_max).ok(),
-        expect_tty_max: usize::try_from(options.expect_tty_max).ok(),
-        mem_alloc,
-        // A C program doesn't install the counting allocator, so the run
-        // isn't checked
-        check_allocation: false,
-        stack_check: options.stack_check,
-    };
-    let mut expectb =
-        Expectb::new(io_object, script.cmds.clone(), &run_options)
-            .map_err(|e| e.to_string())?;
-    expectb.set_functions(functions(&script.functions)?);
-    if let Some(xtce) = locked(&script.xtce).take() {
-        expectb.set_xtce(xtce);
-    }
-    let ending = expectb.execute();
-    // The XTCE, with its parameters' current values, is kept for the
-    // next run
-    *locked(&script.xtce) = expectb.release_xtce();
-    let ending = ending.map_err(|e| e.to_string())?;
-    if options.interact && ending == Ending::Completed {
-        expectb.interact().map_err(|e| e.to_string())?;
-    }
+    let ending = script
+        .script
+        .run(
+            io_object,
+            &run_options,
+            Some(functions(&script.functions)?),
+            options.interact,
+        )
+        .map_err(|e| e.to_string())?;
     Ok(ending.success())
+}
+
+/// Check, without running a script, that under the options' mem_alloc
+/// its commands would allocate nothing while it runs, as expectb -n
+/// does. The I/O object isn't checked, as none is made.
+///
+/// # Safety
+///
+/// `script` must be from eb_script_parse(), and `options` NULL or an
+/// eb_options.
+#[no_mangle]
+pub unsafe extern "C" fn eb_script_check(
+    script: *const eb_script,
+    options: *const eb_options,
+) -> c_int {
+    guard(EB_ERROR, || {
+        let script = match script.as_ref() {
+            Some(script) => script,
+            None => {
+                set_error("the script is NULL");
+                return EB_ERROR;
+            }
+        };
+        let mut defaults = std::mem::MaybeUninit::<eb_options>::uninit();
+        let options = match options.as_ref() {
+            Some(options) => options,
+            None => {
+                eb_options_init(defaults.as_mut_ptr());
+                defaults.assume_init_ref()
+            }
+        };
+        let checked = run_options(options).and_then(|options| {
+            script
+                .script
+                .check_parsing_only(&options)
+                .map_err(|e| e.to_string())
+        });
+        match checked {
+            Ok(()) => EB_OK,
+            Err(message) => {
+                set_error(&message);
+                EB_ERROR
+            }
+        }
+    })
 }
 
 /// Give the message of the latest error on this thread.

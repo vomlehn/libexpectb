@@ -650,28 +650,8 @@ impl Matcher {
 mod tests {
     use super::{MatchSizing, Matcher, Outcome};
     use crate::nfa::Program;
+    use crate::pattern::test_util::repeat;
     use crate::pattern::{ByteAtom, Pattern};
-
-    /// Make a repetition of a pattern.
-    ///
-    /// # Arguments
-    ///
-    /// * `sub`  - The pattern repeated
-    /// * `min`  - The fewest repetitions
-    /// * `max`  - The most repetitions, or None for no limit
-    /// * `lazy` - True for a lazy repetition
-    ///
-    /// # Returns
-    ///
-    /// The repetition.
-    fn repeat(sub: Pattern, min: u32, max: Option<u32>, lazy: bool) -> Pattern {
-        Pattern::Repeat {
-            sub: Box::new(sub),
-            min,
-            max,
-            lazy,
-        }
-    }
 
     /// Run horns over input until decided or the input runs out, each
     /// anchored with `^`, as these tests of the matching machinery want.

@@ -41,9 +41,13 @@ pub mod parsing_error;
 pub mod pattern;
 pub mod procs;
 pub mod resolve;
+pub mod script;
 pub mod send;
+pub mod settings;
 pub mod socket;
 pub mod stack;
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_util;
 pub mod value;
 pub mod xtce;
 

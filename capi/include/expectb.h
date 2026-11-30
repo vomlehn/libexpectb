@@ -323,6 +323,20 @@ const char *eb_script_warnings(const eb_script *script);
 uint64_t eb_script_match_memory(const eb_script *script);
 
 /**
+ * Check, without running a script, that under the options' mem_alloc its
+ * commands would allocate nothing while it runs, as expectb -n does. The
+ * I/O object isn't checked, as none is opened.
+ *
+ * @param script	The script
+ * @param options	The settings it would run with, or NULL for the
+ *			defaults
+ * @return		EB_OK if it would allocate nothing, or EB_ERROR,
+ *			with eb_error() naming each command, with its line,
+ *			that would
+ */
+int eb_script_check(const eb_script *script, const eb_options *options);
+
+/**
  * Free a script.
  *
  * @param script	The script, or NULL
@@ -636,6 +650,19 @@ public:
 	std::string warnings() const
 	{
 		return eb_script_warnings(script_);
+	}
+
+	/**
+	 * Check, without running the script, that under the options'
+	 * mem_alloc its commands would allocate nothing while it runs.
+	 *
+	 * @param options	The settings it would run with
+	 * @throws Error	Naming each command that would allocate
+	 */
+	void check(const Options &options = Options()) const
+	{
+		if (eb_script_check(script_, &options) == EB_ERROR)
+			throw Error();
 	}
 
 	/**

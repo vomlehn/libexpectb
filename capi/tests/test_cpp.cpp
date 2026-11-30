@@ -60,6 +60,20 @@ int main()
 	got << std::ifstream(out).rdbuf();
 	check(got.str() == "ok", "reply");
 
+	// Checked without running: what an expect keeps allocates nothing,
+	// unless it has no limit
+	expectb::Script kept("$l = expect \"hello\";");
+	kept.check(options);
+	try {
+		expectb::Options unbounded = options;
+		unbounded.match_max = -1;
+		kept.check(unbounded);
+		check(false, "check unbounded");
+	} catch (const expectb::Error &e) {
+		check(std::string(e.what()).find("line 1") != std::string::npos,
+		      "check unbounded message");
+	}
+
 	check(!expectb::Script("exit failure;").run("file", {in}, options),
 	      "exit failure");
 

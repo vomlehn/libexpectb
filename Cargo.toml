@@ -14,6 +14,11 @@ publish = false
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[features]
+# TestDir and the other helpers the tests of the expectb command and the
+# ping test programs share with libexpectb's, as a dev-dependency
+test-util = []
+
 [build-dependencies]
 lalrpop = "0.19.7"
 

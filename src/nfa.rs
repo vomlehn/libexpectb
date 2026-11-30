@@ -631,28 +631,8 @@ impl Compiler<'_> {
 #[cfg(test)]
 mod tests {
     use super::{Inst, Program};
+    use crate::pattern::test_util::repeat;
     use crate::pattern::{ByteAtom, Pattern};
-
-    /// Make a repetition of a pattern.
-    ///
-    /// # Arguments
-    ///
-    /// * `sub`  - The pattern repeated
-    /// * `min`  - The fewest repetitions
-    /// * `max`  - The most repetitions, or None for no limit
-    /// * `lazy` - True for a lazy repetition
-    ///
-    /// # Returns
-    ///
-    /// The repetition.
-    fn repeat(sub: Pattern, min: u32, max: Option<u32>, lazy: bool) -> Pattern {
-        Pattern::Repeat {
-            sub: Box::new(sub),
-            min,
-            max,
-            lazy,
-        }
-    }
 
     #[test]
     fn test_compile_star() {

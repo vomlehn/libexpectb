@@ -72,8 +72,6 @@ pub struct Budget {
     /// for what the person types and what the I/O object sends: the most
     /// any interact needs, as one room serves them all
     interact: Option<(MatchSizing, MatchSizing)>,
-    /// Warnings about the patterns, one line each
-    warnings: Vec<String>,
     /// The variables given to the script whose values are numbers, which
     /// constants worked out as it is parsed may use: each name, without
     /// its `$`, and its value
@@ -97,7 +95,6 @@ impl Budget {
             sizing: MatchSizing::default(),
             largest: None,
             interact: None,
-            warnings: Vec::new(),
             constants: Vec::new(),
         }
     }
@@ -246,15 +243,6 @@ impl Budget {
     /// True if it fits.
     pub fn fits(&self) -> bool {
         self.limit.map_or(true, |limit| self.bytes() <= limit)
-    }
-
-    /// Give the warnings about the patterns.
-    ///
-    /// # Returns
-    ///
-    /// The warnings, one line each.
-    pub fn warnings(&self) -> &[String] {
-        &self.warnings
     }
 
     /// Describe the command with the largest program.
