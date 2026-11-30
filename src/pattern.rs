@@ -229,6 +229,77 @@ impl Pattern {
         }
     }
 
+    /// Give the XTCE container whose size varies a pattern is, if it is
+    /// just one, once resolved: its prefix is matched, then the rest of a
+    /// packet read.
+    ///
+    /// # Returns
+    ///
+    /// The container's handle and the most bytes a packet of it can have,
+    /// or None.
+    pub fn varying_container(
+        &self,
+    ) -> Option<(crate::xtce::XtceId, Option<usize>)> {
+        match self {
+            Pattern::Xtce(x, Some(_)) if x.varies => Some((x.id, x.most)),
+            Pattern::Group(sub) => sub.varying_container(),
+            Pattern::Concat(parts) => {
+                let mut rest = parts
+                    .iter()
+                    .filter(|p| !matches!(p, Pattern::Start | Pattern::End));
+                match (rest.next(), rest.next()) {
+                    (Some(only), None) => only.varying_container(),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Report a container whose size varies that isn't the whole of its
+    /// pattern: its packet's rest is read after its prefix matches, which
+    /// can't be done in the middle of a pattern.
+    ///
+    /// # Arguments
+    ///
+    /// * `r` - The resolver
+    pub fn check_varying(&self, r: &mut Resolver) {
+        if self.varying_container().is_some() {
+            return;
+        }
+        self.visit_xtce(&mut |x| {
+            if x.varies {
+                r.error(
+                    x.line,
+                    &format!(
+                        "{} varies in size, so it must be the whole \
+                         pattern, as ^ {}, with its own try",
+                        x, x
+                    ),
+                );
+            }
+        });
+    }
+
+    /// Call a function on each XTCE name the pattern holds.
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - The function
+    fn visit_xtce(&self, f: &mut dyn FnMut(&crate::xtce::XtceRef)) {
+        match self {
+            Pattern::Xtce(x, _) => f(x),
+            Pattern::Concat(parts) | Pattern::Alt(parts) => {
+                for part in parts {
+                    part.visit_xtce(f);
+                }
+            }
+            Pattern::Group(sub) => sub.visit_xtce(f),
+            Pattern::Repeat { sub, .. } => sub.visit_xtce(f),
+            _ => {}
+        }
+    }
+
     /// Give the XTCE container a pattern is, if it is just one, once
     /// resolved, so that what it matches has the container's type. `^`
     /// and `$` around it match no bytes, so `^ ${C}` is the container too.
@@ -291,6 +362,11 @@ impl Pattern {
             Pattern::Any => Some(Size::bytes(1)),
             Pattern::End | Pattern::Start => Some(Size::default()),
             Pattern::Name(name) if name.slot == usize::MAX => None,
+            // A container whose size varies matches its prefix, then has
+            // the rest of a packet read, so it keeps a whole packet
+            Pattern::Xtce(x, Some(_)) if x.varies => {
+                x.most.map(|most| Size::bytes(most as u64))
+            }
             Pattern::Xtce(_, Some(atoms)) => {
                 Some(Size::bytes(atoms.len() as u64))
             }

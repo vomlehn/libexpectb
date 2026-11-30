@@ -1475,6 +1475,7 @@ impl Expect {
     ) -> Option<Size> {
         let line = self.options.line;
         self.compiled.pattern.resolve(r);
+        self.compiled.pattern.check_varying(r);
         self.own[0].pattern = self.compiled.pattern.clone();
         self.insts = horns_insts(r, std::iter::once(&self.compiled.pattern));
         r.note_program(self.insts, 1, self.compiled.program.is_none(), line);
@@ -1570,39 +1571,19 @@ impl Expect {
         expectb.end_capture();
         let outcome = outcome?;
         let kind = match outcome.winner {
-            Some(_) if !self.decodes(expectb)? => BytesKind::NoMatch,
-            Some(_) => BytesKind::Bytes,
+            Some(_) => match settle(
+                expectb,
+                &self.compiled.pattern,
+                self.options.line,
+            )? {
+                Settled::Kept => BytesKind::Bytes,
+                Settled::Lost => BytesKind::NoMatch,
+                Settled::Cut => expectb.last_cut(),
+            },
             None => unmatched_kind(expectb, &outcome),
         };
         expectb.store_capture(slot, kind);
         Ok(())
-    }
-
-    /// Say whether what the expect matched, if its pattern is an XTCE
-    /// container, decodes as one: a packet whose CRC is wrong matches the
-    /// pattern without being the container.
-    ///
-    /// # Arguments
-    ///
-    /// * `expectb` - The running script, with what matched captured
-    ///
-    /// # Returns
-    ///
-    /// True if it decodes, or the pattern isn't a container.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the script has no XTCE to check with.
-    fn decodes(
-        &self,
-        expectb: &mut Expectb,
-    ) -> Result<bool, ExpectbExecutorError> {
-        match self.compiled.pattern.container() {
-            Some(container) => {
-                expectb.captured_decodes(container, self.options.line)
-            }
-            None => Ok(true),
-        }
     }
 }
 
@@ -1671,10 +1652,19 @@ impl Cmd for Expect {
             expectb.end_capture();
         }
         let outcome = outcome?;
-        match outcome.winner {
-            Some(_) if self.decodes(expectb)? => Ok(false),
-            Some(_) => Err(self.failure(expectb, &outcome)),
-            None => Err(self.failure(expectb, &outcome)),
+        if outcome.winner.is_none() {
+            return Err(self.failure(expectb, &outcome));
+        }
+        match settle(expectb, &self.compiled.pattern, self.options.line)? {
+            Settled::Kept => Ok(false),
+            Settled::Lost => Err(self.failure(expectb, &outcome)),
+            Settled::Cut => Err(self.failure(
+                expectb,
+                &Outcome {
+                    winner: None,
+                    cut_short: true,
+                },
+            )),
         }
     }
 
@@ -1985,6 +1975,57 @@ fn tries_max_len(r: &Resolver, tries: &[Try]) -> Option<Size> {
     })
 }
 
+/// What a winning pattern's match comes to once an XTCE container's
+/// packet, if it is one, has been read and checked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Settled {
+    /// It is what it matched
+    Kept,
+    /// It isn't the container, so it is as if nothing matched
+    Lost,
+    /// Reading the rest of a packet was cut short, as Expectb::last_cut
+    /// says
+    Cut,
+}
+
+/// Settle what a winning pattern matched: for an XTCE container whose
+/// size varies, read the rest of its packet after the prefix; then, for
+/// any container, check that the packet decodes as one. What it matched
+/// must have been captured.
+///
+/// # Arguments
+///
+/// * `expectb` - The running script
+/// * `pattern` - The pattern that won
+/// * `line`    - The line of the command, for an error
+///
+/// # Returns
+///
+/// What the match comes to.
+///
+/// # Errors
+///
+/// Returns an error if the script has no XTCE, or a read fails.
+fn settle(
+    expectb: &mut Expectb,
+    pattern: &Pattern,
+    line: usize,
+) -> Result<Settled, ExpectbExecutorError> {
+    if let Some((container, most)) = pattern.varying_container() {
+        match expectb.take_measured(container, most, line)? {
+            crate::Measured::Whole => {}
+            crate::Measured::Not => return Ok(Settled::Lost),
+            crate::Measured::Cut => return Ok(Settled::Cut),
+        }
+    }
+    match pattern.container() {
+        Some(container) if !expectb.captured_decodes(container, line)? => {
+            Ok(Settled::Lost)
+        }
+        _ => Ok(Settled::Kept),
+    }
+}
+
 /// Warn of a match with more than one try of an XTCE container, any of
 /// which searches, as a pattern does without `^`. When packets come one
 /// after another on a stream, the first try written that matches what
@@ -2226,6 +2267,7 @@ impl Match {
         let line = self.options.line;
         for one_try in &mut self.tries {
             one_try.pattern.resolve(r);
+            one_try.pattern.check_varying(r);
         }
         let max_len = tries_max_len(r, &self.tries);
         self.max_len = max_len;
@@ -4908,13 +4950,15 @@ fn run_clauses(
     // isn't one. Its bytes are taken, and it is as if nothing matched,
     // so otherwise runs with them
     let mut winner = outcome.winner;
+    let mut cut_short = outcome.cut_short;
     if let Some(horn) = winner {
-        if let Some(container) = horns.at(horn).pattern.container() {
-            if !expectb.captured_decodes(container, options.line)? {
-                winner = None;
-            }
+        match settle(expectb, &horns.at(horn).pattern, options.line)? {
+            Settled::Kept => {}
+            Settled::Lost => winner = None,
+            Settled::Cut => (winner, cut_short) = (None, true),
         }
     }
+    let outcome = Outcome { winner, cut_short };
     let kind = match winner {
         Some(_) => BytesKind::Bytes,
         None => unmatched_kind(expectb, &outcome),
@@ -4972,7 +5016,7 @@ fn run_clauses(
             let left = clause.execute(expectb, kind)?;
             Ok(Ran::Done(left))
         }
-        None => Ok(Ran::Unhandled(Outcome { winner, ..outcome })),
+        None => Ok(Ran::Unhandled(outcome)),
     }
 }
 
@@ -5090,6 +5134,7 @@ impl Cmd for ExpectExtra {
             .expect("internal error: expect_before is shared while parsing");
         for one_try in &mut extra.tries {
             one_try.pattern.resolve(r);
+            one_try.pattern.check_varying(r);
         }
         let insts = horns_insts(r, extra.tries.iter().map(|t| &t.pattern));
         let max_len = tries_max_len(r, &extra.tries);

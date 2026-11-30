@@ -950,26 +950,44 @@ impl<'f> Resolver<'f> {
         &mut self,
         x: &mut crate::xtce::XtceRef,
     ) -> Option<Vec<crate::pattern::ByteAtom>> {
-        self.xtce_container(x)?;
+        x.most = self.xtce_container(x)?;
         let xtce = self.xtce?;
-        match xtce.pattern(x.id) {
-            Ok(bytes) => Some(
-                bytes
-                    .into_iter()
-                    .map(|(value, mask)| crate::pattern::ByteAtom::Mask {
-                        value: value & mask,
-                        mask,
-                    })
-                    .collect(),
-            ),
-            Err(message) => {
+        // A container whose size varies is matched by its prefix, and the
+        // rest of a packet is measured
+        let bytes = match (xtce.pattern(x.id), xtce.prefix(x.id)) {
+            (Ok(bytes), _) => bytes,
+            (Err(_), Ok(prefix)) if prefix.is_empty() => {
+                self.error(
+                    x.line,
+                    &format!(
+                        "{} can't be matched: its size varies, and it has no \
+                         fixed bytes at its start to find it by",
+                        x
+                    ),
+                );
+                return None;
+            }
+            (Err(_), Ok(prefix)) => {
+                x.varies = true;
+                prefix
+            }
+            (Err(message), Err(_)) => {
                 self.error(
                     x.line,
                     &format!("{} can't be matched: {}", x, message),
                 );
-                None
+                return None;
             }
-        }
+        };
+        Some(
+            bytes
+                .into_iter()
+                .map(|(value, mask)| crate::pattern::ByteAtom::Mask {
+                    value: value & mask,
+                    mask,
+                })
+                .collect(),
+        )
     }
 
     /// Resolve the name of one of an XTCE container's entries, given the

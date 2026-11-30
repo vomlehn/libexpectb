@@ -290,7 +290,8 @@ pub fn size_bound(
     Some(match pattern {
         Pattern::Name(name) => name_size(name)?,
         // Replaced by its bytes when resolved, so unknown only if it
-        // couldn't be
+        // couldn't be; one whose size varies keeps a whole packet
+        Pattern::Xtce(x, Some(_)) if x.varies => Size::bytes(x.most? as u64),
         Pattern::Xtce(_, Some(atoms)) => Size::bytes(atoms.len() as u64),
         Pattern::Xtce(_, None) => return None,
         Pattern::Concat(parts) => sum(parts, 0)?,

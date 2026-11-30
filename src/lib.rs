@@ -374,6 +374,19 @@ pub(crate) enum Read {
     Data,
 }
 
+/// What reading the rest of a packet whose size varies came to, after its
+/// prefix matched.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Measured {
+    /// The whole packet came, and is captured
+    Whole,
+    /// The bytes aren't a packet of the container
+    Not,
+    /// A timeout, the end of the input or a packet longer than can be
+    /// kept cut it short, as last_cut says
+    Cut,
+}
+
 /// The kinds of value that hold bytes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BytesKind {
@@ -2190,6 +2203,117 @@ impl Expectb {
             }
         }
         self.capture.push(byte);
+    }
+
+    /// Read the rest of a packet of an XTCE container whose size varies,
+    /// once its prefix has matched and is what was captured: ask the XTCE
+    /// how long it is, take its bytes from the input, reading more as it
+    /// needs, by the deadline of the command, and add them to the
+    /// capture. A datagram is one packet, so what is left of it must be
+    /// exactly the rest.
+    ///
+    /// # Arguments
+    ///
+    /// * `container` - The container's handle
+    /// * `most`      - The most bytes a packet of it can have, if known
+    /// * `line`      - The line of the command, for an error
+    ///
+    /// # Returns
+    ///
+    /// What came of it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the script has no XTCE, or a read fails.
+    pub(crate) fn take_measured(
+        &mut self,
+        container: crate::xtce::XtceId,
+        most: Option<usize>,
+        line: usize,
+    ) -> Result<Measured, ExpectbExecutorError> {
+        use crate::xtce::Measure;
+        // The command's own limit on what it keeps applies too
+        let most = match (most, self.capture_keep.matched) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        loop {
+            let mut xtce = self.take_xtce(line)?;
+            let measure = xtce.measure(container, &self.capture);
+            self.put_xtce(xtce);
+            let have = self.capture.len();
+            let need = match measure {
+                Measure::Not => return Ok(Measured::Not),
+                Measure::Length(n) if n < have => return Ok(Measured::Not),
+                Measure::Length(n) => n - have,
+                Measure::Need(n) => n,
+            };
+            let left = self.buffer.unused().len();
+            if self.io.messages() {
+                // The rest of the datagram is all there is of it
+                return Ok(match measure {
+                    Measure::Length(_) if need == left => {
+                        self.take_unused(need);
+                        Measured::Whole
+                    }
+                    Measure::Need(_) if need <= left => {
+                        self.take_unused(need);
+                        continue;
+                    }
+                    _ => Measured::Not,
+                });
+            }
+            if most.is_some_and(|most| have + need > most) {
+                self.last_cut = BytesKind::Overrun;
+                self.last_most = most.unwrap_or(0);
+                return Ok(Measured::Cut);
+            }
+            if need == 0 {
+                return Ok(Measured::Whole);
+            }
+            // What has come is taken first, then reads bring more
+            if left > 0 {
+                self.take_unused(need.min(left));
+                continue;
+            }
+            let timeout = match self.last_deadline {
+                None => None,
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        self.last_cut = BytesKind::Timeout;
+                        return Ok(Measured::Cut);
+                    }
+                    Some(deadline - now)
+                }
+            };
+            match self.read_input(timeout, self.log_user)? {
+                Read::Timeout => {
+                    self.last_cut = BytesKind::Timeout;
+                    return Ok(Measured::Cut);
+                }
+                Read::Eof => {
+                    self.last_cut = BytesKind::Eof;
+                    return Ok(Measured::Cut);
+                }
+                Read::Dropped | Read::Data => {}
+            }
+        }
+    }
+
+    /// Take bytes from the input that has come and not been used, adding
+    /// them to the capture.
+    ///
+    /// # Arguments
+    ///
+    /// * `n` - How many, no more than there are
+    fn take_unused(&mut self, n: usize) {
+        for _ in 0..n {
+            if let Some(byte) = self.buffer.peek() {
+                self.buffer.advance();
+                self.capture.push(byte);
+            }
+        }
     }
 
     /// Say what cut the last command cut short short.

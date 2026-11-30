@@ -41,6 +41,17 @@ pub enum XtceValue<'a> {
     Bytes(&'a [u8]),
 }
 
+/// How much of a container some bytes are, as measure() says.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Measure {
+    /// Too few bytes to tell: at least this many more are needed
+    Need(usize),
+    /// The packet is this many bytes long, all of them counted
+    Length(usize),
+    /// The bytes can't start this container
+    Not,
+}
+
 /// The most bytes of text an XtceError holds
 pub const XTCE_ERROR_MAX: usize = 120;
 
@@ -311,6 +322,48 @@ pub trait Xtce {
     /// Returns a message for a container whose size isn't fixed.
     fn pattern(&self, container: XtceId) -> Result<Vec<(u8, u8)>, String>;
 
+    /// Give the bytes that start a container whose size varies, as
+    /// pattern() gives a fixed-size one's: its fixed prefix, the bytes
+    /// before the first whose size or place depends on a value, each with
+    /// the bits the XTCE fixes in it. A match of the prefix is then
+    /// measured, with measure(), to find how long the packet is.
+    ///
+    /// # Arguments
+    ///
+    /// * `container` - Its handle
+    ///
+    /// # Returns
+    ///
+    /// Each byte's value and its mask; empty if not even the first byte's
+    /// place is fixed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if it can't be found, as for an XTCE that can
+    /// match only containers of fixed size, which is the default.
+    fn prefix(&self, container: XtceId) -> Result<Vec<(u8, u8)>, String> {
+        let _ = container;
+        Err("its size isn't fixed".to_string())
+    }
+
+    /// Say how much of a container some bytes are, as a packet's first
+    /// bytes arrive: whether more are needed, how long the packet is, or
+    /// that the bytes can't start one. It allocates nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `container` - Its handle
+    /// * `bytes`     - The packet's first bytes
+    ///
+    /// # Returns
+    ///
+    /// The measure; Not, by default, for an XTCE that matches only
+    /// containers of fixed size.
+    fn measure(&mut self, container: XtceId, bytes: &[u8]) -> Measure {
+        let _ = (container, bytes);
+        Measure::Not
+    }
+
     /// Look a parameter type up by its own path, for a script's own name
     /// declared with it, as `$t: /SC/Tlm/TempType = 21.5;` is.
     ///
@@ -463,6 +516,12 @@ pub struct XtceRef {
     /// The handles of an array's elements, once resolved, first to last;
     /// empty for anything else
     pub elements: Vec<XtceId>,
+    /// True, once resolved, for a container whose size varies, whose
+    /// pattern is then its prefix, the rest of a packet being measured
+    pub varies: bool,
+    /// The most bytes a packet of a container can have, once resolved,
+    /// if the XTCE gives a most
+    pub most: Option<usize>,
 }
 
 impl XtceRef {
@@ -483,6 +542,8 @@ impl XtceRef {
             id: XtceId(usize::MAX),
             ty: None,
             elements: Vec::new(),
+            varies: false,
+            most: None,
         }
     }
 }

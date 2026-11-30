@@ -18,7 +18,7 @@
 //! The C, C++ and Python bindings read XTCE with it too.
 
 use libexpectb::expr::{Num, NumKind, NumType, Order, Prim, Raw};
-use libexpectb::xtce::{Xtce, XtceError, XtceId, XtceType, XtceValue};
+use libexpectb::xtce::{Measure, Xtce, XtceError, XtceId, XtceType, XtceValue};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tcs_dynxtce::{
     Datum, Mission, NodeId, Scratch, SetError, SlotId, SpaceSystemId, Store,
@@ -159,6 +159,237 @@ enum Handle {
 }
 
 impl Codec {
+    /// Find a container's node in the model, which holds its layout.
+    ///
+    /// # Arguments
+    ///
+    /// * `node` - The container's handle
+    ///
+    /// # Returns
+    ///
+    /// Its node in the model.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if the model has no such node.
+    fn model_node(
+        &self,
+        node: NodeId,
+    ) -> Result<tcs_xtce_model::dump::Shared<model::Node>, String> {
+        let key = self.mission.path_of_node(node);
+        self.mission
+            .model()
+            .nodes
+            .iter()
+            .find(|n| n.get().key == key)
+            .cloned()
+            .ok_or_else(|| format!("{} isn't in the model", key))
+    }
+
+    /// Give every scalar a container leaves free, which packing it
+    /// needs a value for.
+    ///
+    /// # Arguments
+    ///
+    /// * `node` - The container's handle
+    ///
+    /// # Returns
+    ///
+    /// The slots.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if the container's fields can't be found.
+    fn free_slots(&self, node: NodeId) -> Result<Vec<SlotId>, String> {
+        let model = self.model_node(node)?;
+        let mut slots = Vec::new();
+        for (_, local) in &model.get().fields {
+            let name = &local.get().name;
+            let found = self
+                .mission
+                .entry_slots(node, name)
+                .map_err(|e| e.to_string())?;
+            slots.extend(found.iter());
+        }
+        Ok(slots)
+    }
+
+    /// Pack a container many times, with different values of the fields
+    /// it leaves free, to find which of its bits the XTCE fixes: all
+    /// zeros, all ones, then values drawn at random, from a fixed seed,
+    /// so that a field the codec works out from the others, as a CRC,
+    /// checksum or parity bit, is seen to vary: a bit of it agrees
+    /// across them all only by a chance of one in 2^(PACKINGS - 1). A
+    /// field whose size varies is given contents of every length from
+    /// none to its longest, the longest among them, and the codec works
+    /// out the field that gives its size, so a bit of that field is
+    /// fixed only if no packet can set it.
+    ///
+    /// # Arguments
+    ///
+    /// * `node`  - The container's handle
+    /// * `slots` - The scalars it leaves free
+    ///
+    /// # Returns
+    ///
+    /// The bytes of each packing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for a field of a kind that can't be packed so,
+    /// or a packing that fails.
+    fn packings(
+        &self,
+        node: NodeId,
+        slots: &[SlotId],
+    ) -> Result<Vec<Vec<u8>>, String> {
+        use tcs_xtce_model::compile::layout::fixed_bits;
+        /// How many times the container is packed
+        const PACKINGS: usize = 64;
+        let labels: Vec<Vec<i64>> = slots
+            .iter()
+            .map(|s| {
+                let t = self.mission.slot_type(*s);
+                t.labels().iter().map(|(_, v)| *v).collect()
+            })
+            .collect();
+        let variants =
+            labels.iter().map(Vec::len).max().unwrap_or(0).max(PACKINGS);
+        // Pack the container the k-th time, with a field whose size varies
+        // at most `longest` bytes
+        let pack = |k: usize, longest: usize| -> Result<Vec<u8>, String> {
+            let mut store = self.mission.store();
+            for (i, (slot, labels)) in slots.iter().zip(&labels).enumerate() {
+                let vt = self.mission.slot_type(*slot);
+                let random = || mix(((k as u64) << 32) | i as u64);
+                // How long a field whose size varies is this time: none,
+                // its longest, or a length drawn at random
+                let longest = self
+                    .mission
+                    .max_encoded_bytes(&vt)
+                    .unwrap_or(0)
+                    .min(longest);
+                let varying = || match k {
+                    0 => 0,
+                    1 => longest,
+                    _ => random() as usize % (longest + 1),
+                };
+                let fixed = fixed_bits(vt.model()).is_some();
+                let text;
+                let bytes;
+                let datum = match (vt.kind(), &vt.model().enc) {
+                    ("enum", _) => {
+                        Datum::Enum(labels[k % labels.len()] as i128)
+                    }
+                    // Any value but 0 is true, so a boolean's bits are set
+                    // raw, as an integer's are
+                    ("bool", Encoding::Int(e)) => {
+                        let ones = (1i128 << e.bits) - 1;
+                        let n = match k {
+                            0 => 0,
+                            1 => ones,
+                            _ => random() as i128 & ones,
+                        };
+                        store
+                            .set_raw(*slot, Datum::Int(n))
+                            .map_err(|e| e.to_string())?;
+                        continue;
+                    }
+                    // 0.0 and the NaN whose bits are all ones differ in
+                    // every bit, as an integer's zeros and ones do
+                    ("float", Encoding::Float(e)) => {
+                        let bits = match k {
+                            0 => 0,
+                            1 => u64::MAX,
+                            _ => random(),
+                        };
+                        Datum::Float(match e.bits {
+                            32 => f32::from_bits(bits as u32) as f64,
+                            _ => f64::from_bits(bits),
+                        })
+                    }
+                    ("int", Encoding::Int(e)) => {
+                        let ones = (1i128 << e.bits) - 1;
+                        let n = match k {
+                            0 => 0,
+                            1 => ones,
+                            _ => random() as i128 & ones,
+                        };
+                        // A signed field's top bit is its sign
+                        let top = 1i128 << (e.bits - 1);
+                        Datum::Int(match e.signed() && n & top != 0 {
+                            true => n - (1i128 << e.bits),
+                            false => n,
+                        })
+                    }
+                    ("binary", Encoding::Binary(e)) => {
+                        let n = match fixed {
+                            true => (e.bits as usize).div_ceil(8),
+                            false => varying(),
+                        };
+                        bytes = (0..n)
+                            .map(|j| match k {
+                                0 => 0,
+                                1 => 0xff,
+                                _ => mix(random() ^ j as u64) as u8,
+                            })
+                            .collect::<Vec<u8>>();
+                        Datum::Binary(&bytes)
+                    }
+                    ("string", Encoding::String(e)) => {
+                        let n = match fixed {
+                            true => {
+                                (e.fixed_bits.unwrap_or(e.max_bits).max(0)
+                                    as usize)
+                                    / 8
+                            }
+                            false => varying(),
+                        };
+                        text = match k % 3 {
+                            0 => String::new(),
+                            1 => "\x7f".repeat(n),
+                            _ => "\u{ff}".repeat(n / 2),
+                        };
+                        Datum::Str(&text)
+                    }
+                    (kind, _) => {
+                        return Err(format!(
+                            "a {} field isn't supported in a pattern",
+                            kind
+                        ))
+                    }
+                };
+                store.set(*slot, datum).map_err(|e| e.to_string())?;
+            }
+            let mut out = Buffer::with_capacity(
+                self.mission.max_bytes(node).unwrap_or(0),
+            );
+            let bytes = self
+                .mission
+                .pack(node, &store, &mut out)
+                .map_err(|e| codec_error(&self.mission, &e).to_string())?;
+            Ok(bytes.to_vec())
+        };
+        // A field whose size varies has at most what the container holds
+        // beyond its other fields, shared among such fields; packed with
+        // all of them empty, the container is those other fields
+        let varying = slots
+            .iter()
+            .filter(|s| {
+                fixed_bits(self.mission.slot_type(**s).model()).is_none()
+            })
+            .count();
+        let longest = match varying {
+            0 => 0,
+            n => {
+                let base = pack(0, 0)?.len();
+                let most = self.mission.max_bytes(node).unwrap_or(base);
+                most.saturating_sub(base) / n
+            }
+        };
+        (0..variants).map(|k| pack(k, longest)).collect()
+    }
+
     /// Give the value a container, or one it restricts, fixes a field to,
     /// as its restriction criteria do.
     ///
@@ -509,6 +740,28 @@ fn codec_error(mission: &Mission, error: &tcs_dynxtce::RunError) -> XtceError {
         )),
         other => XtceError::new(other),
     }
+}
+
+/// Give the bits that are the same in every packing of a container, of
+/// its first bytes.
+///
+/// # Arguments
+///
+/// * `packed` - The packings, each at least `len` bytes long
+/// * `len`    - How many of their first bytes to look at
+///
+/// # Returns
+///
+/// Each byte's value in the first packing, and the mask of its bits that
+/// are the same in all of them.
+fn fixed_bits_of(packed: &[Vec<u8>], len: usize) -> Vec<(u8, u8)> {
+    let first = &packed[0];
+    (0..len)
+        .map(|i| {
+            let differ = packed.iter().fold(0u8, |d, p| d | (p[i] ^ first[i]));
+            (first[i], !differ)
+        })
+        .collect()
 }
 
 /// Give a number that looks random, the same each time for the same
@@ -867,31 +1120,7 @@ impl Xtce for Codec {
     /// values. The bits that are the same in every packing are fixed.
     fn pattern(&self, container: XtceId) -> Result<Vec<(u8, u8)>, String> {
         let node = self.container_of(container)?;
-        let key = self.mission.path_of_node(node);
-        let model = self
-            .mission
-            .model()
-            .nodes
-            .iter()
-            .find(|n| n.get().key == key)
-            .ok_or_else(|| format!("{} isn't in the model", key))?;
-        // Every scalar the container leaves free, with its type
-        let mut slots = Vec::new();
-        for (_, local) in &model.get().fields {
-            let name = &local.get().name;
-            let found = self
-                .mission
-                .entry_slots(node, name)
-                .map_err(|e| e.to_string())?;
-            slots.extend(found.iter());
-        }
-        let labels: Vec<Vec<i64>> = slots
-            .iter()
-            .map(|s| {
-                let t = self.mission.slot_type(*s);
-                t.labels().iter().map(|(_, v)| *v).collect()
-            })
-            .collect();
+        let slots = self.free_slots(node)?;
         // A field whose size another gives makes the container's vary,
         // and a pattern is of fixed size
         for slot in &slots {
@@ -904,118 +1133,54 @@ impl Xtce for Codec {
                 ));
             }
         }
-        // Beyond all zeros and all ones, packings with values drawn at
-        // random, from a fixed seed, so that a field the codec works out
-        // from the others, as a CRC, checksum or parity bit, is seen to
-        // vary: a bit of it agrees across them all only by a chance of
-        // one in 2^(PACKINGS - 1)
-        const PACKINGS: usize = 64;
-        let variants =
-            labels.iter().map(Vec::len).max().unwrap_or(0).max(PACKINGS);
-        let mut packed: Vec<Vec<u8>> = Vec::new();
-        for k in 0..variants {
-            let mut store = self.mission.store();
-            for (i, (slot, labels)) in slots.iter().zip(&labels).enumerate() {
-                let vt = self.mission.slot_type(*slot);
-                let random = || mix(((k as u64) << 32) | i as u64);
-                let text;
-                let bytes;
-                let datum = match (vt.kind(), &vt.model().enc) {
-                    ("enum", _) => {
-                        Datum::Enum(labels[k % labels.len()] as i128)
-                    }
-                    // Any value but 0 is true, so a boolean's bits are set
-                    // raw, as an integer's are
-                    ("bool", Encoding::Int(e)) => {
-                        let ones = (1i128 << e.bits) - 1;
-                        let n = match k {
-                            0 => 0,
-                            1 => ones,
-                            _ => random() as i128 & ones,
-                        };
-                        store
-                            .set_raw(*slot, Datum::Int(n))
-                            .map_err(|e| e.to_string())?;
-                        continue;
-                    }
-                    // 0.0 and the NaN whose bits are all ones differ in
-                    // every bit, as an integer's zeros and ones do
-                    ("float", Encoding::Float(e)) => {
-                        let bits = match k {
-                            0 => 0,
-                            1 => u64::MAX,
-                            _ => random(),
-                        };
-                        Datum::Float(match e.bits {
-                            32 => f32::from_bits(bits as u32) as f64,
-                            _ => f64::from_bits(bits),
-                        })
-                    }
-                    ("int", Encoding::Int(e)) => {
-                        let ones = (1i128 << e.bits) - 1;
-                        let n = match k {
-                            0 => 0,
-                            1 => ones,
-                            _ => random() as i128 & ones,
-                        };
-                        // A signed field's top bit is its sign
-                        let top = 1i128 << (e.bits - 1);
-                        Datum::Int(match e.signed() && n & top != 0 {
-                            true => n - (1i128 << e.bits),
-                            false => n,
-                        })
-                    }
-                    ("binary", Encoding::Binary(e)) => {
-                        let n = (e.bits as usize).div_ceil(8);
-                        bytes = (0..n)
-                            .map(|j| match k {
-                                0 => 0,
-                                1 => 0xff,
-                                _ => mix(random() ^ j as u64) as u8,
-                            })
-                            .collect::<Vec<u8>>();
-                        Datum::Binary(&bytes)
-                    }
-                    ("string", Encoding::String(e)) => {
-                        let n = (e.fixed_bits.unwrap_or(e.max_bits).max(0)
-                            as usize)
-                            / 8;
-                        text = match k % 3 {
-                            0 => String::new(),
-                            1 => "\x7f".repeat(n),
-                            _ => "\u{ff}".repeat(n / 2),
-                        };
-                        Datum::Str(&text)
-                    }
-                    (kind, _) => {
-                        return Err(format!(
-                            "a {} field isn't supported in a pattern",
-                            kind
-                        ))
-                    }
-                };
-                store.set(*slot, datum).map_err(|e| e.to_string())?;
-            }
-            let mut out = Buffer::with_capacity(
-                self.mission.max_bytes(node).unwrap_or(0),
-            );
-            let bytes = self
-                .mission
-                .pack(node, &store, &mut out)
-                .map_err(|e| e.to_string())?;
-            packed.push(bytes.to_vec());
-        }
+        let packed = self.packings(node, &slots)?;
         let first = &packed[0];
         if packed.iter().any(|p| p.len() != first.len()) {
             return Err("its size isn't fixed".to_string());
         }
-        Ok((0..first.len())
-            .map(|i| {
-                let differ =
-                    packed.iter().fold(0u8, |d, p| d | (p[i] ^ first[i]));
-                (first[i], !differ)
-            })
-            .collect())
+        Ok(fixed_bits_of(&packed, first.len()))
+    }
+
+    /// tcs-dynxtce decodes as far as the bytes go, allocating nothing;
+    /// bytes it can't decode, or a container it can't run, aren't one.
+    fn measure(&mut self, container: XtceId, bytes: &[u8]) -> Measure {
+        let Ok(node) = self.container_of(container) else {
+            return Measure::Not;
+        };
+        match self.mission.measure(node, bytes, &mut self.scratch) {
+            Ok(tcs_dynxtce::Measured::Need(n)) => Measure::Need(n),
+            Ok(tcs_dynxtce::Measured::Length(n)) => Measure::Length(n),
+            Ok(tcs_dynxtce::Measured::Not) | Err(_) => Measure::Not,
+        }
+    }
+
+    /// The prefix is the whole bytes before the first item whose size or
+    /// place depends on a value, found from the container's layout; its
+    /// fixed bits are found by packing it as pattern() does, with fields
+    /// whose size varies given contents of different lengths.
+    fn prefix(&self, container: XtceId) -> Result<Vec<(u8, u8)>, String> {
+        use tcs_xtce_model::compile::layout::static_end;
+        let node = self.container_of(container)?;
+        let model = self.model_node(node)?;
+        let items = model.all_items();
+        let start = match items.first() {
+            Some(model::Item::Mark(m)) => m.id,
+            _ => i64::MIN,
+        };
+        let mut bits = 0;
+        for k in 1..=items.len() {
+            match static_end(&items[..k], start) {
+                Some((pos, _)) => bits = pos,
+                None => break,
+            }
+        }
+        let len = (bits / 8) as usize;
+        let slots = self.free_slots(node)?;
+        let packed = self.packings(node, &slots)?;
+        if packed.iter().any(|p| p.len() < len) {
+            return Err("a packing is shorter than its fixed prefix".into());
+        }
+        Ok(fixed_bits_of(&packed, len))
     }
 
     /// The entries are those of the container's base, its base's base and
@@ -1227,6 +1392,90 @@ mod tests {
         script: &str,
         input: &[u8],
     ) -> (Vec<u8>, String) {
+        run_logged_with(xtce, script, input, None)
+    }
+
+    /// Run a script with an XTCE document on datagrams, which a peer sends
+    /// before it runs, over a pair of UDP sockets on the loopback.
+    ///
+    /// # Arguments
+    ///
+    /// * `xtce`      - The document's file, beside this crate's sources
+    /// * `script`    - The script
+    /// * `datagrams` - What the peer sends, each a datagram
+    ///
+    /// # Returns
+    ///
+    /// What it printed, logged to a file.
+    fn run_logged_datagrams(
+        xtce: &PathBuf,
+        script: &str,
+        datagrams: &[&[u8]],
+    ) -> String {
+        use std::os::unix::io::AsRawFd;
+        let a = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let b = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        a.connect(b.local_addr().unwrap()).unwrap();
+        b.connect(a.local_addr().unwrap()).unwrap();
+        for d in datagrams {
+            b.send(d).unwrap();
+        }
+        let codec = XtceDoc::read(&std::fs::read(xtce).unwrap())
+            .unwrap()
+            .codec();
+        let dir = TestDir::new(format!(
+            "libexpectb-xtce-dgram-{}-{}",
+            std::process::id(),
+            script.len()
+        ));
+        let l = dir.join("log");
+        let script = format!(
+            "config log_user = false; config log_file = \"{}\"; {}",
+            l.display(),
+            script
+        );
+        let compiled = compile_with_xtce(
+            &script,
+            &CompileOptions::default(),
+            &Functions::builtin(),
+            &[],
+            Some(&codec),
+        )
+        .unwrap_or_else(|e| panic!("{}", e));
+        let io =
+            libexpectb::io::open("fd", &[&a.as_raw_fd().to_string()]).unwrap();
+        let options = RunOptions {
+            check_allocation: false,
+            ..RunOptions::default()
+        };
+        let mut expectb = Expectb::new(io, compiled.cmds, &options).unwrap();
+        expectb.set_xtce(Box::new(codec));
+        let ending = expectb.execute();
+        drop(expectb);
+        assert!(ending.is_ok(), "{:?}", ending);
+        String::from_utf8_lossy(&std::fs::read(&l).unwrap_or_default())
+            .into_owned()
+    }
+
+    /// Run a script with an XTCE document on bytes read from a file, as
+    /// run_logged() does, reading at most so many bytes at a time.
+    ///
+    /// # Arguments
+    ///
+    /// * `xtce`      - The document's file
+    /// * `script`    - The script
+    /// * `input`     - What it reads
+    /// * `read_size` - The most a read gives, or None for the default
+    ///
+    /// # Returns
+    ///
+    /// What it sent, and what it printed, logged to a file.
+    fn run_logged_with(
+        xtce: &PathBuf,
+        script: &str,
+        input: &[u8],
+        read_size: Option<usize>,
+    ) -> (Vec<u8>, String) {
         let codec = XtceDoc::read(&std::fs::read(xtce).unwrap())
             .unwrap()
             .codec();
@@ -1259,6 +1508,7 @@ mod tests {
         // checked
         let options = RunOptions {
             check_allocation: false,
+            read_size,
             ..RunOptions::default()
         };
         let mut expectb = Expectb::new(io, compiled.cmds, &options).unwrap();
@@ -1452,6 +1702,74 @@ mod tests {
     }
 
     #[test]
+    fn test_varying_on_a_stream() {
+        // Packets whose size varies, back to back with one of fixed size,
+        // each matched by its prefix and then read whole, however the
+        // reads split them; then one the input ends inside
+        let packets =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("packets.xtce");
+        let hello =
+            [0x00, 0x02, 0x00, 0x06, 0x05, b'h', b'e', b'l', b'l', b'o'];
+        let empty = [0x00, 0x02, 0x00, 0x01, 0x00];
+        let hk = [
+            0x00, 0x01, 0x00, 0x0b, 0xff, 0xf4, 0x04, 0x03, 0x02, 0x01, 0x40,
+            0x50, 0x00, 0x00, 0x01,
+        ];
+        let mut input = hello.to_vec();
+        input.extend(hk);
+        input.extend(empty);
+        input.extend(&hello[..7]);
+        let script = "space_system ${/S} { \
+                 loop { \
+                     match within 1 { \
+                         try($e) ^ ${Event} { println \"Event [\" \
+                             text($e.Note) \"]\"; } \
+                         try($h) ^ ${Hk} { println \"Hk \" $h.Temp; } \
+                         eof($x) { println \"eof \" $x; break; } \
+                         timeout { println \"timeout\"; break; } \
+                     } \
+                 } \
+             }";
+        let want = "Event [hello]\nHk -12\nEvent []\n\
+                    eof eof 0x[00 02 00 06 05 68 65]\n";
+        for read_size in [None, Some(3)] {
+            let (_, logged) =
+                run_logged_with(&packets, script, &input, read_size);
+            assert_eq!(logged, want, "reads of {:?}", read_size);
+        }
+        // A packet longer than the command keeps is overrun
+        let (_, logged) = run_logged(
+            &packets,
+            "space_system ${/S} { $e: Event = expect within 1 max 6; \
+             println $e; }",
+            &hello,
+        );
+        assert!(logged.starts_with("overrun "), "{}", logged);
+    }
+
+    #[test]
+    fn test_varying_on_datagrams() {
+        // A datagram is one packet: its measured length must be its own
+        let packets =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("packets.xtce");
+        let hello: &[u8] =
+            &[0x00, 0x02, 0x00, 0x06, 0x05, b'h', b'e', b'l', b'l', b'o'];
+        let longer: &[u8] = &[0x00, 0x02, 0x00, 0x01, 0x00, 0x99];
+        let short: &[u8] = &[0x00, 0x02, 0x00, 0x06, 0x05, b'h'];
+        let logged = run_logged_datagrams(
+            &packets,
+            "space_system ${/S} { loop { \
+                 $e: Event = expect within 1; \
+                 if $e == timeout { break; } \
+                 if $e == nomatch { println \"nomatch\"; } \
+                 else { println \"Event [\" text($e.Note) \"]\"; } \
+             } }",
+            &[hello, longer, short],
+        );
+        assert_eq!(logged, "Event [hello]\nnomatch\nnomatch\n");
+    }
+
+    #[test]
     fn test_packet_patterns() {
         // The bits a container's pattern fixes are those the XTCE fixes:
         // a CRC, a float and a boolean, which any value but 0 makes true,
@@ -1474,6 +1792,20 @@ mod tests {
         let (event, _) = codec.container(None, "/S/Event").unwrap();
         let e = codec.pattern(event).unwrap_err();
         assert!(e.contains("/S/Note"), "{}", e);
+        // Its prefix is the five bytes before the note: the spare bits,
+        // the length and the note's size free, the APID fixed, and the
+        // length's top bits, which a note of at most 255 bytes never
+        // sets
+        assert_eq!(
+            codec
+                .prefix(event)
+                .unwrap()
+                .iter()
+                .map(|(_, mask)| *mask)
+                .collect::<Vec<u8>>(),
+            [0x07, 0xff, 0xfe, 0, 0]
+        );
+        assert_eq!(codec.prefix(event).unwrap()[1].0, 0x02);
     }
 
     #[test]
