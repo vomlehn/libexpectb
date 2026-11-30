@@ -2242,27 +2242,35 @@ impl Expectb {
             let measure = xtce.measure(container, &self.capture);
             self.put_xtce(xtce);
             let have = self.capture.len();
-            let need = match measure {
-                Measure::Not => return Ok(Measured::Not),
-                Measure::Length(n) if n < have => return Ok(Measured::Not),
-                Measure::Length(n) => n - have,
-                Measure::Need(n) => n,
-            };
             let left = self.buffer.unused().len();
+            let need = match measure {
+                Measure::Not => None,
+                Measure::Length(n) if n < have => None,
+                Measure::Length(n) => Some(n - have),
+                Measure::Need(n) => Some(n),
+            };
             if self.io.messages() {
-                // The rest of the datagram is all there is of it
-                return Ok(match measure {
-                    Measure::Length(_) if need == left => {
+                // The rest of the datagram is all there is of it; one
+                // that isn't the container is taken whole, as it is one
+                // packet
+                match (measure, need) {
+                    (Measure::Length(_), Some(need)) if need == left => {
                         self.take_unused(need);
-                        Measured::Whole
+                        return Ok(Measured::Whole);
                     }
-                    Measure::Need(_) if need <= left => {
+                    (Measure::Need(_), Some(need)) if need <= left => {
                         self.take_unused(need);
                         continue;
                     }
-                    _ => Measured::Not,
-                });
+                    _ => {
+                        self.take_unused(left);
+                        return Ok(Measured::Not);
+                    }
+                }
             }
+            let Some(need) = need else {
+                return Ok(Measured::Not);
+            };
             if most.is_some_and(|most| have + need > most) {
                 self.last_cut = BytesKind::Overrun;
                 self.last_most = most.unwrap_or(0);
