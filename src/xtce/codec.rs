@@ -1,10 +1,9 @@
-//! Reading XTCE documents for libexpectb's scripts, with tcs-xtce's
-//! run-time codec, tcs-dynxtce.
+//! Reading XTCE documents for scripts, with tcs-xtce's run-time codec,
+//! tcs-dynxtce: the [`Xtce`] libexpectb's scripts take.
 //!
-//! libexpectb doesn't read XTCE itself: it takes an Xtce, which this
-//! crate makes. A program reads a document once, as an [`XtceDoc`], and
-//! gives each script it compiles a [`Codec`] of its own, which the script
-//! is compiled with, borrowed, and run with, owned:
+//! A program reads a document once, as an [`XtceDoc`], and gives each
+//! script it compiles a [`Codec`] of its own, which the script is
+//! compiled with, borrowed, and run with, owned:
 //!
 //! ```ignore
 //! let doc = XtceDoc::read(&std::fs::read("mission.xtce")?)?;
@@ -17,8 +16,8 @@
 //!
 //! The C, C++ and Python bindings read XTCE with it too.
 
-use libexpectb::expr::{Num, NumKind, NumType, Order, Prim, Raw};
-use libexpectb::xtce::{Measure, Xtce, XtceError, XtceId, XtceType, XtceValue};
+use crate::expr::{Num, NumKind, NumType, Order, Prim, Raw};
+use crate::xtce::{Measure, Xtce, XtceError, XtceId, XtceType, XtceValue};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tcs_dynxtce::{
     Datum, Mission, NodeId, Scratch, SetError, SlotId, SpaceSystemId, Store,
@@ -103,7 +102,7 @@ impl XtceDoc {
 
 /// A mission's XTCE, as tcs-dynxtce reads it, with the current value
 /// of each of its parameters: what one script's `${...}` names come from.
-/// It implements libexpectb's Xtce, so a script is compiled with it,
+/// It implements the Xtce trait, so a script is compiled with it,
 /// borrowed, then run with it, given to Expectb::set_xtce().
 pub struct Codec {
     /// The mission
@@ -1236,7 +1235,7 @@ impl Xtce for Codec {
     ) -> Result<(), XtceError> {
         let node = self.container_of(container)?;
         let (mission, scratch) = (&self.mission, &mut self.scratch);
-        libexpectb::alloc::handling_error(|| {
+        crate::alloc::handling_error(|| {
             mission.unpack(node, bytes, scratch).map(|_| ())
         })
         .map_err(|e| codec_error(mission, &e))
@@ -1253,7 +1252,7 @@ impl Xtce for Codec {
             .parameter_of(entry)
             .ok_or(XtceError::from("not a field"))?;
         let (mission, scratch) = (&self.mission, &mut self.scratch);
-        libexpectb::alloc::handling_error(|| {
+        crate::alloc::handling_error(|| {
             mission
                 .unpack(node, bytes, scratch)
                 .map_err(|e| codec_error(mission, &e))
@@ -1276,7 +1275,7 @@ impl Xtce for Codec {
     ) -> Result<(), XtceError> {
         let node = self.container_of(container)?;
         let (mission, scratch) = (&self.mission, &mut self.scratch);
-        libexpectb::alloc::handling_error(|| {
+        crate::alloc::handling_error(|| {
             mission
                 .unpack(node, bytes, scratch)
                 .map_err(|e| codec_error(mission, &e))
@@ -1288,9 +1287,9 @@ impl Xtce for Codec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libexpectb::functions::Functions;
-    use libexpectb::parse::{compile_with_xtce, CompileOptions};
-    use libexpectb::{Expectb, RunOptions};
+    use crate::functions::Functions;
+    use crate::parse::{compile_with_xtce, CompileOptions};
+    use crate::{Expectb, RunOptions};
     use std::path::PathBuf;
 
     /// A directory of a test's own, under the system's temporary
@@ -1337,7 +1336,7 @@ mod tests {
 
     /// Give the directory expectb's examples are in.
     fn examples() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples")
     }
 
     #[test]
@@ -1442,8 +1441,7 @@ mod tests {
             Some(&codec),
         )
         .unwrap_or_else(|e| panic!("{}", e));
-        let io =
-            libexpectb::io::open("fd", &[&a.as_raw_fd().to_string()]).unwrap();
+        let io = crate::io::open("fd", &[&a.as_raw_fd().to_string()]).unwrap();
         let options = RunOptions {
             check_allocation: false,
             ..RunOptions::default()
@@ -1499,7 +1497,7 @@ mod tests {
             Some(&codec),
         )
         .unwrap_or_else(|e| panic!("{}", e));
-        let io = libexpectb::io::open(
+        let io = crate::io::open(
             "file",
             &[i.to_str().unwrap(), o.to_str().unwrap()],
         )
@@ -1552,7 +1550,7 @@ mod tests {
     fn test_whole_values() {
         // Arrays and aggregates set, read, built and printed whole
         let types =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("types.xtce");
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("xtce/types.xtce");
         let (sent, logged) = run_logged(
             &types,
             "${/T/Mode} = 2; ${/T/Name} = \"abcd\"; \
@@ -1588,7 +1586,7 @@ mod tests {
         // endian, float and boolean fields, and a CRC; then one whose CRC
         // is wrong, which isn't the container
         let packets =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("packets.xtce");
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("xtce/packets.xtce");
         let (sent, logged) = run_logged(
             &packets,
             "space_system ${/S} { \
@@ -1633,7 +1631,7 @@ mod tests {
         // taken and otherwise runs with them, and the packet after it is
         // matched; an assigned match is nomatch
         let packets =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("packets.xtce");
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("xtce/packets.xtce");
         let bad = [0x00, 0x03, 0x00, 0x04, 0x12, 0x34, 0x00, 0x00];
         let good = [0x00, 0x03, 0x00, 0x04, 0x12, 0x34, 0x2f, 0xc4];
         let mut input = bad.to_vec();
@@ -1685,7 +1683,7 @@ mod tests {
         ));
         let (i, o) = (dir.join("in"), dir.join("out"));
         std::fs::write(&i, bad).unwrap();
-        let io = libexpectb::io::open(
+        let io = crate::io::open(
             "file",
             &[i.to_str().unwrap(), o.to_str().unwrap()],
         )
@@ -1707,7 +1705,7 @@ mod tests {
         // each matched by its prefix and then read whole, however the
         // reads split them; then one the input ends inside
         let packets =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("packets.xtce");
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("xtce/packets.xtce");
         let hello =
             [0x00, 0x02, 0x00, 0x06, 0x05, b'h', b'e', b'l', b'l', b'o'];
         let empty = [0x00, 0x02, 0x00, 0x01, 0x00];
@@ -1751,7 +1749,7 @@ mod tests {
     fn test_varying_on_datagrams() {
         // A datagram is one packet: its measured length must be its own
         let packets =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("packets.xtce");
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("xtce/packets.xtce");
         let hello: &[u8] =
             &[0x00, 0x02, 0x00, 0x06, 0x05, b'h', b'e', b'l', b'l', b'o'];
         let longer: &[u8] = &[0x00, 0x02, 0x00, 0x01, 0x00, 0x99];
@@ -1775,7 +1773,7 @@ mod tests {
         // a CRC, a float and a boolean, which any value but 0 makes true,
         // are free, as the spare bits are
         let packets =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("packets.xtce");
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("xtce/packets.xtce");
         let codec = XtceDoc::read(&std::fs::read(&packets).unwrap())
             .unwrap()
             .codec();
@@ -1814,7 +1812,7 @@ mod tests {
         // field it failed in, as the codec reports it, both from the codec
         // and when it ends a script
         let packets =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("packets.xtce");
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("xtce/packets.xtce");
         let mut codec = XtceDoc::read(&std::fs::read(&packets).unwrap())
             .unwrap()
             .codec();
@@ -1836,7 +1834,7 @@ mod tests {
         ));
         let (i, o) = (dir.join("in"), dir.join("out"));
         std::fs::write(&i, b"").unwrap();
-        let io = libexpectb::io::open(
+        let io = crate::io::open(
             "file",
             &[i.to_str().unwrap(), o.to_str().unwrap()],
         )
@@ -1858,7 +1856,7 @@ mod tests {
         assert_eq!(XtceError::new("Crc: bad").as_str(), "Crc: bad");
         let long = "é".repeat(100);
         let cut = XtceError::new(&long);
-        assert!(cut.as_str().len() <= libexpectb::xtce::XTCE_ERROR_MAX);
+        assert!(cut.as_str().len() <= crate::xtce::XTCE_ERROR_MAX);
         assert!(long.starts_with(cut.as_str()));
         assert!(!cut.as_str().is_empty());
     }
@@ -1869,7 +1867,7 @@ mod tests {
         // is warned of; with each anchored by ^, or with one alone, it
         // isn't
         let packets =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("packets.xtce");
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("xtce/packets.xtce");
         let codec = XtceDoc::read(&std::fs::read(&packets).unwrap())
             .unwrap()
             .codec();
@@ -1906,7 +1904,7 @@ mod tests {
         // An aggregate isn't a value, and an array is set from an array
         // of as many
         let types =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("types.xtce");
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("xtce/types.xtce");
         let codec = XtceDoc::read(&std::fs::read(&types).unwrap())
             .unwrap()
             .codec();
@@ -1945,7 +1943,7 @@ mod tests {
     /// Returns the message of a script that doesn't compile or fails.
     fn run_typed(script: &str) -> Result<Vec<u8>, String> {
         let typed =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("typed.xtce");
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("xtce/typed.xtce");
         let codec = XtceDoc::read(&std::fs::read(&typed).unwrap())
             .unwrap()
             .codec();
@@ -1964,7 +1962,7 @@ mod tests {
         ));
         let (i, o) = (dir.join("in"), dir.join("out"));
         std::fs::write(&i, b"").unwrap();
-        let io = libexpectb::io::open(
+        let io = crate::io::open(
             "file",
             &[i.to_str().unwrap(), o.to_str().unwrap()],
         )
@@ -2058,13 +2056,13 @@ mod tests {
         // config slow and config human have the members of the aggregate
         // types expectb.xtce defines, in the same order
         let xtce = std::fs::read(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("expectb.xtce"),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("xtce/expectb.xtce"),
         )
         .unwrap();
         let codec = XtceDoc::read(&xtce).unwrap().codec();
         for (path, names) in [
-            ("/expectb/slow", libexpectb::cmd::SLOW_MEMBERS),
-            ("/expectb/human", libexpectb::cmd::HUMAN_MEMBERS),
+            ("/expectb/slow", crate::cmd::SLOW_MEMBERS),
+            ("/expectb/human", crate::cmd::HUMAN_MEMBERS),
         ] {
             let (_, ty) = codec.parameter(None, path).unwrap();
             let XtceType::Aggregate(id) = ty else {
@@ -2083,7 +2081,7 @@ mod tests {
         // Enumerations, strings, and the members and elements of
         // aggregates and arrays, set, packed, matched and read back
         let xtce = std::fs::read(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("types.xtce"),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("xtce/types.xtce"),
         )
         .unwrap();
         let codec = XtceDoc::read(&xtce).unwrap().codec();
@@ -2115,7 +2113,7 @@ mod tests {
         )
         .unwrap();
         let (i, o) = (input.to_str().unwrap(), output.to_str().unwrap());
-        let io = libexpectb::io::open("file", &[i, o]).unwrap();
+        let io = crate::io::open("file", &[i, o]).unwrap();
         // The test binary has no counting allocator, so the run can't be
         // checked
         let options = RunOptions {

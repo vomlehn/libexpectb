@@ -10,7 +10,7 @@ on, for a program that wants to run scripts as part of its own work.
 It suits protocol verification: a script can use an XTCE document,
 which specifies each piece of a protocol bit for bit, to build, match
 and read messages by name, checked against the document when the script
-is parsed, with [libexpectb-xtce](https://crates.io/crates/libexpectb-xtce).
+is parsed, read with tcs-xtce's run-time codec, tcs-dynxtce.
 It also injects bit errors, dropping datagrams and flipping stream bits
 at a bit error rate set for input and output. The memory a script needs
 is worked out when it is parsed and allocated before it runs, so a run
@@ -42,7 +42,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 A script is parsed once and run as often as wanted, each run on an I/O
-object written as on expectb's command line. The same library is used
+object written as on expectb's command line.
+
+With XTCE, a script is compiled with a `Codec`, which an `XtceDoc` gives
+each script, holding its parameters' current values:
+
+```rust
+use libexpectb::functions::Functions;
+use libexpectb::parse::{compile_with_xtce, CompileOptions};
+use libexpectb::xtce::XtceDoc;
+
+let doc = XtceDoc::read(&std::fs::read("mission.xtce")?)?;
+let codec = doc.codec();
+let script = "$p: /SC/Tlm/Hk = expect within 1; println $p;";
+let compiled = compile_with_xtce(
+    script,
+    &CompileOptions::default(),
+    &Functions::builtin(),
+    &[],
+    Some(&codec),
+)?;
+let mut run = Expectb::new(io, compiled.cmds, &options)?;
+run.set_xtce(Box::new(codec));
+run.execute()?;
+```
+
+`XtceDoc::read_all` reads a mission split across documents. The same library is used
 from C and C++, through one header, and from Python, as the `expectb`
 package.
 
@@ -50,8 +75,9 @@ package.
 
 - [expectb](https://crates.io/crates/expectb): the command built on
   this library, with the manual page for the script language.
-- [libexpectb-xtce](https://crates.io/crates/libexpectb-xtce): XTCE
-  documents for scripts, read with tcs-xtce's run-time codec.
+- [tcs-xtce](https://crates.io/crates/tcs-xtce): the XTCE compiler,
+  whose run-time codec, tcs-dynxtce, and model, tcs-xtce-model, this
+  library reads XTCE with.
 - [expectb on PyPI](https://pypi.org/project/expectb/): this library
   from Python.
 - [The API documentation](https://docs.rs/libexpectb).

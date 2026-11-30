@@ -57,8 +57,9 @@ A `Script` and an `Xtce` stay on the thread that made them.
   this package is, with the API documentation.
 - [expectb](https://crates.io/crates/expectb): the command, with the
   manual page for the script language.
-- [libexpectb-xtce](https://crates.io/crates/libexpectb-xtce): the XTCE
-  support `expectb.Xtce` uses.
+- [tcs-xtce](https://crates.io/crates/tcs-xtce): the XTCE compiler, whose
+  run-time codec libexpectb reads the documents `expectb.Xtce` holds
+  with.
 - [TCSpecial](https://vomlehn.github.io/tcspecial/): flight software that
   relays commands and telemetry between an operations center and a
   vehicle's devices; expectb is one of the TCS projects around it.

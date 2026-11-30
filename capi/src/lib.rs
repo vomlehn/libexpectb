@@ -18,11 +18,11 @@ use libexpectb::parse::{
 };
 use libexpectb::value::Value;
 use libexpectb::xtce::Xtce;
+use libexpectb::xtce::XtceDoc;
 use libexpectb::{
     cmd::Cmds, Ending, Expectb, RunOptions, DEFAULT_EXPECT_TTY_MAX,
     DEFAULT_MATCH_MAX,
 };
-use libexpectb_xtce::XtceDoc;
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_void;

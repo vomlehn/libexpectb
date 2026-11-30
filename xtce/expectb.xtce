@@ -8,7 +8,7 @@
                           Variability = 1; Min = 0.05; Max = 2; };
 
      libexpectb's SLOW_MEMBERS and HUMAN_MEMBERS name the same members in
-     the same order, which libexpectb-xtce's tests check.
+     the same order, which libexpectb's XTCE tests check.
 
      SlowType, for send slow, as expect(1)'s send_slow:
          Bytes        the number of bytes sent at a time

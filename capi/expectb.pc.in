@@ -1,0 +1,10 @@
+prefix=@PREFIX@
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: expectb
+Description: libexpectb's C and C++ interface: parse and run expectb scripts
+Version: @VERSION@
+Libs: -L${libdir} -lexpectb
+Libs.private: @PRIVATE@
+Cflags: -I${includedir}

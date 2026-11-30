@@ -14,8 +14,8 @@ use libexpectb::parse::{
 };
 use libexpectb::value::Value;
 use libexpectb::xtce::Xtce as XtceTrait;
+use libexpectb::xtce::XtceDoc;
 use libexpectb::{cmd::Cmds, Ending, Expectb, RunOptions};
-use libexpectb_xtce::XtceDoc;
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;

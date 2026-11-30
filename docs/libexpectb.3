@@ -12,7 +12,20 @@
 .In expectb.h
 .Pp
 Link with
-.Fl l Ns Ar expectb .
+.Fl l Ns Ar expectb ,
+or with what
+.Ql pkg-config --cflags --libs expectb
+gives.
+The development packages,
+.Ql libexpectb-dev
+on Debian and Ubuntu and
+.Ql libexpectb-devel
+on Fedora, install this header, the pkg-config file and the link to the
+library, which the runtime packages,
+.Ql libexpectb0.1
+and
+.Ql libexpectb ,
+install.
 .Pp
 .Ft void
 .Fn eb_options_init "eb_options *options"
@@ -597,18 +610,19 @@ that the names are looked up in, and run with the same XTCE given to
 .Fn Expectb::set_xtce
 before
 .Fn execute .
-libexpectb doesn't read XTCE itself, so as not to depend on an XTCE
-codec: a program implements the
-.Vt Xtce
-trait with one, such as the crate
-.Pa libexpectb/xtce ,
-whose
-.Fn XtceDoc::read
-reads a document with tcs-xtce and whose
+.Fn libexpectb::xtce::XtceDoc::read
+reads a document with tcs-xtce's run-time codec, and
+.Fn XtceDoc::read_all
+a mission split across documents;
 .Fn XtceDoc::codec
-gives each script an
+gives each script a
+.Vt Codec ,
+an
 .Vt Xtce
 of its own.
+A program may instead implement the
+.Vt Xtce
+trait with another codec.
 After a run,
 .Fn Expectb::release_xtce
 gives the XTCE back, with its parameters' current values, for the next.
@@ -689,7 +703,7 @@ a run, isn't yet
 .Vt Send ,
 as the
 .Vt Xtce
-it may hold isn't: tcs-dynxtce, which libexpectb-xtce reads XTCE with,
+it may hold isn't: tcs-dynxtce, which libexpectb reads XTCE with,
 can't yet be shared between threads.
 In C, a script may be run from any thread, by one thread at a time, and
 a function's body and data must be safe to call from whichever thread

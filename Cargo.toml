@@ -25,3 +25,11 @@ libc = "0.2.111"
 nix = "0.24.0"
 termios = "0.3.3"
 thiserror = "1"
+# XTCE, read and used with tcs-xtce's run-time codec; its crates come
+# from a checkout beside expectb's until tcs-xtce has all expectb needs
+# and is published, when these become versions from crates.io
+tcs-xtce = { path = "../../tcs-xtce/rust" }
+tcs-dynxtce = { path = "../../tcs-xtce/rust/tcs-dynxtce" }
+tcs-xtce-model = { path = "../../tcs-xtce/rust/tcs-xtce-model" }
+# The XTCE model's fixed values are big integers
+num-traits = "0.2"

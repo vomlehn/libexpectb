@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- Parameter types a script's own names are declared with, as
-     $c: /SC/CountType = 42;, for libexpectb-xtce's tests:
+     $c: /SC/CountType = 42;, for libexpectb's XTCE tests:
 
      CountType   16 bits   an unsigned integer from 0 to 100
      TempType    64 bits   a float

@@ -2,14 +2,16 @@
 //! XTCE parameters and containers, written `${/SC/Tlm/Temp}`, gives
 //! libexpectb an [`Xtce`], which reads the XTCE document, resolves the
 //! names, holds each parameter's current value, and packs and unpacks
-//! containers. libexpectb itself doesn't read XTCE, so that it doesn't
-//! depend on an XTCE codec; a program implements this trait with one,
-//! such as tcs-xtce's run-time codec.
+//! containers. [`Codec`], from an [`XtceDoc`], implements it with
+//! tcs-xtce's run-time codec; a program may implement it with another.
 //!
 //! A script is compiled with the Xtce borrowed, to look its names up,
 //! and run with it owned, to use them.
 
 use crate::expr::{Num, NumType};
+
+mod codec;
+pub use codec::{Codec, XtceDoc};
 
 /// A handle for a parameter, or a container, that an [`Xtce`] gives when
 /// a name is looked up, and takes back to use it.
