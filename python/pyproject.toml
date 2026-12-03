@@ -15,6 +15,10 @@ requires-python = ">=3.10"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
 authors = [{ name = "David VomLehn" }]
+# Not published until it is tested and stable: PyPI refuses any upload
+# that carries this classifier, so a wheel built here cannot be uploaded by
+# mistake. Take it out when the package is ready to publish.
+classifiers = ["Private :: Do Not Upload"]
 
 [tool.maturin]
 module-name = "expectb.expectb_native"
