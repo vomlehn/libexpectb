@@ -51,6 +51,29 @@ login = expectb.Script('expect "login: "; send $user "\r";',
 
 A `Script` and an `Xtce` stay on the thread that made them.
 
+## License
+
+Licensed under either of the Apache License, Version 2.0
+(<http://www.apache.org/licenses/LICENSE-2.0>) or the MIT license
+(<http://opensource.org/licenses/MIT>), at your option.
+
+## Deliverables
+
+- **PyPI:**
+  - `expectb`, Python's interface to libexpectb: the `expectb` package,
+    with the extension module `expectb.expectb_native`, and no executable
+    (not yet published). Needs:
+    - Python 3.10 or later: the system; not supplied.
+    - to build from source, a Rust toolchain: [rustup](https://rustup.rs)
+      or the system; not supplied.
+    - to build from source, maturin 1: PyPI; pip fetches it.
+    - to build from source, `libexpectb`: the checkout this package is
+      in; Cargo builds it.
+    - to build from source, a tcs-xtce checkout beside expectb's,
+      `../tcs-xtce`; not supplied.
+    - to build from source, `pyo3` and `nix`: crates.io; Cargo fetches
+      them.
+
 ## See also
 
 - [libexpectb](https://crates.io/crates/libexpectb): the Rust library
@@ -63,9 +86,3 @@ A `Script` and an `Xtce` stay on the thread that made them.
 - [TCSpecial](https://vomlehn.github.io/tcspecial/): flight software that
   relays commands and telemetry between an operations center and a
   vehicle's devices; expectb is one of the TCS projects around it.
-
-## License
-
-Licensed under either of the Apache License, Version 2.0
-(<http://www.apache.org/licenses/LICENSE-2.0>) or the MIT license
-(<http://opensource.org/licenses/MIT>), at your option.

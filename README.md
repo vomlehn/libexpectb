@@ -71,6 +71,35 @@ run.execute()?;
 from C and C++, through one header, and from Python, as the `expectb`
 package.
 
+## License
+
+Licensed under either of the Apache License, Version 2.0
+([LICENSE-APACHE][apache] or
+<http://www.apache.org/licenses/LICENSE-2.0>) or the MIT license
+([LICENSE-MIT][mit] or <http://opensource.org/licenses/MIT>), at your
+option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in the work by you, as defined in the Apache-2.0 license, shall be
+dual licensed as above, without any additional terms or conditions.
+
+[apache]: https://github.com/vomlehn/libexpectb/blob/main/LICENSE-APACHE
+[mit]: https://github.com/vomlehn/libexpectb/blob/main/LICENSE-MIT
+
+## Deliverables
+
+- **crates.io:**
+  - `libexpectb`, the Rust library that parses and runs expectb scripts,
+    XTCE included, with the C API that `expectb.h` declares (not yet
+    published: the crate is `publish = false`). Needs:
+    - a Rust toolchain: [rustup](https://rustup.rs) or the system; not
+      supplied.
+    - `tcs-xtce`, `tcs-dynxtce` and `tcs-xtce-model`: a tcs-xtce checkout
+      beside expectb's, `../tcs-xtce`; not supplied.
+    - `crc-catalog`, `dns-lookup`, `lalrpop-util`, `libc`, `nix`,
+      `num-traits`, `termios` and `thiserror`, and `lalrpop` to build:
+      crates.io; Cargo fetches them.
+
 ## See also
 
 - [expectb](https://crates.io/crates/expectb): the command built on
@@ -84,14 +113,6 @@ package.
 - [TCSpecial](https://vomlehn.github.io/tcspecial/): flight software that
   relays commands and telemetry between an operations center and a
   vehicle's devices; expectb is one of the TCS projects around it.
-
-## License
-
-Licensed under either of the Apache License, Version 2.0 ([LICENSE-APACHE](https://github.com/vomlehn/libexpectb/blob/main/LICENSE-APACHE)
-or <http://www.apache.org/licenses/LICENSE-2.0>) or the MIT license
-([LICENSE-MIT](https://github.com/vomlehn/libexpectb/blob/main/LICENSE-MIT) or <http://opensource.org/licenses/MIT>), at your
-option.
-
-Unless you explicitly state otherwise, any contribution intentionally submitted
-for inclusion in the work by you, as defined in the Apache-2.0 license, shall be
-dual licensed as above, without any additional terms or conditions.
+- [expectb](https://github.com/vomlehn/expectb): the repository holding
+  this library and the command, with the rpm and deb packages of the C
+  and C++ library.
