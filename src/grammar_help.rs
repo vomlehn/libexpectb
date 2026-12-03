@@ -31,6 +31,58 @@ pub enum CrcArg {
     Bool(bool),
 }
 
+/// A block of one command: an else that is another if.
+///
+/// # Arguments
+///
+/// * `cmd` - The command.
+/// * `loc` - Where it is, for its line.
+///
+/// # Returns
+///
+/// The block.
+pub fn one(cmd: Box<dyn Cmd>, loc: TokLoc) -> Cmds {
+    let mut cmds = Cmds::new();
+    cmds.push_at(cmd, loc.lineno());
+    cmds
+}
+
+/// A try of an if expect and what follows it: the tries of its
+/// else if expects, then the commands of its last else.
+pub type IfExpectTries = (Vec<(Option<NameRef>, Pattern, Cmds)>, Cmds);
+
+/// Put an if expect's first try before those of what follows it, as one
+/// match's tries.
+///
+/// # Arguments
+///
+/// * `first` - The first try: its pattern and its commands.
+/// * `rest`  - What follows it, if anything: more tries and the else's
+///             commands.
+///
+/// # Returns
+///
+/// Every try, in the order written, and the else's commands, which are
+/// none without an else.
+///
+/// # Errors
+///
+/// Returns the error of what follows, if it has one.
+pub fn if_expect_tries(
+    first: (Pattern, Cmds),
+    rest: Option<Result<IfExpectTries, ParsingError>>,
+) -> Result<IfExpectTries, ParsingError> {
+    let (pattern, cmds) = first;
+    let mut tries = vec![(None, pattern, cmds)];
+    let mut other = Cmds::new();
+    if let Some(rest) = rest {
+        let (more, last) = rest?;
+        tries.extend(more);
+        other = last;
+    }
+    Ok((tries, other))
+}
+
 /// Make the use of a name from its token.
 ///
 /// # Arguments

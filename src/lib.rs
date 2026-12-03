@@ -3276,6 +3276,75 @@ mod tests {
         (a, b)
     }
 
+    /// Runs a script on a UDP socket that has been sent `input`, and says
+    /// whether it ended with success.
+    ///
+    /// # Arguments
+    ///
+    /// * `script` - The script.
+    /// * `input`  - What its peer sends it first, if anything.
+    ///
+    /// # Returns
+    ///
+    /// Whether the script succeeded.
+    fn succeeds_on(script: &str, input: Option<&[u8]>) -> bool {
+        use std::os::unix::io::AsRawFd;
+        let (a, b) = udp_pair();
+        if let Some(input) = input {
+            b.send(input).unwrap();
+        }
+        let script = format!("config timeout = 0.2; {}", script);
+        let ending = run_on_fd(&script, a.as_raw_fd());
+        matches!(ending, Ok(e) if e.success())
+    }
+
+    /// The if expect chain the tests below are run with: PONG, else PING,
+    /// else anything, each ending the script its own way.
+    const IF_EXPECT_CHAIN: &str = "if expect \"PONG\" { exit success; } \
+         else if expect \"PING\" { exit 3; } \
+         else { exit failure; }";
+
+    #[test]
+    fn test_if_expect_runs_the_branch_that_matches() {
+        assert!(succeeds_on(IF_EXPECT_CHAIN, Some(b"PONG")));
+        // An else if expect is another try of the same match, so it sees
+        // the same input
+        let ping = "if expect \"PONG\" { exit failure; } \
+                    else if expect \"PING\" { exit success; } \
+                    else { exit failure; }";
+        assert!(succeeds_on(ping, Some(b"PING")));
+        assert!(!succeeds_on(IF_EXPECT_CHAIN, Some(b"zzz")));
+    }
+
+    #[test]
+    fn test_if_expect_takes_else_on_a_timeout() {
+        assert!(succeeds_on(
+            "if expect \"PONG\" { exit failure; } else { exit success; }",
+            None
+        ));
+    }
+
+    #[test]
+    fn test_if_expect_without_else_goes_on() {
+        assert!(succeeds_on(
+            "if expect \"PONG\" { exit failure; } exit success;",
+            None
+        ));
+        assert!(!succeeds_on(
+            "if expect \"PONG\" { exit failure; } exit success;",
+            Some(b"PONG")
+        ));
+    }
+
+    #[test]
+    fn test_an_if_may_else_if_expect() {
+        let script = "$n = 1; if $n > 2 { exit failure; } \
+                      else if expect \"PONG\" { exit success; } \
+                      else { exit failure; }";
+        assert!(succeeds_on(script, Some(b"PONG")));
+        assert!(!succeeds_on(script, None));
+    }
+
     #[test]
     fn test_datagram_errors() {
         use std::os::unix::io::AsRawFd;

@@ -23,10 +23,11 @@ use crate::functions::CrcParams;
 use crate::value::{NameRef, Piece, PrintExpr, Value};
 use crate::expr::{BinOp, Num, Type};
 use crate::pattern::{ByteAtom, Pattern};
-use crate::grammar_help::{constant, extra_cmd, invalid, invalid_owned, name_ref,
-    name_text, number, print_expr, print_items, repeat_count, single, value,
+use crate::grammar_help::{constant, extra_cmd, if_expect_tries, invalid,
+    invalid_owned, name_ref, name_text, number, one, print_expr, print_items,
+    repeat_count, single, value,
     Bracket,
-    AsType, ConfigValue, CrcArg, Decl, ExtraClause, Item};
+    AsType, ConfigValue, CrcArg, Decl, ExtraClause, IfExpectTries, Item};
 use std::cell::RefCell;
 use std::time::Duration;
 
@@ -194,6 +195,7 @@ Command: Result<Box<dyn Cmd>, ParsingError> = {
     <ExpectCmd>,
     <ExpectExtraCmd>,
     <IfCmd>,
+    <IfExpectCmd>,
     <LoopCmd>,
     <MatchCmd>,
     <OnExitCmd>,
@@ -708,6 +710,7 @@ IfCmd: Result<Box<dyn Cmd>, ParsingError> = {
 
 ElsePart: Result<(Vec<(Cond, Cmds)>, Option<Cmds>), ParsingError> = {
     Else <cmds:Block>=>Ok((Vec::new(), Some(cmds?))),
+    <loc:@L> Else <cmd:IfExpectCmd>=>Ok((Vec::new(), Some(one(cmd?, loc)))),
     Else If <cond:Cond> <cmds:Block> <rest:ElsePart?>=>{
         let mut branches = vec![(cond, cmds?)];
         let mut otherwise = None;
@@ -718,6 +721,34 @@ ElsePart: Result<(Vec<(Cond, Cmds)>, Option<Cmds>), ParsingError> = {
         }
         Ok((branches, otherwise))
     },
+}
+
+// if expect: the short form of a match. Its commands run when the input
+// matches the pattern; each else if expect is another try of the same
+// match, against the same input, as a match's tries are; and the else
+// runs on anything else -- no match, a timeout, end of file, a full
+// buffer -- so that without an else the script goes on whatever came. An
+// else if that tests a condition is an if of its own, in the else.
+IfExpectCmd: Result<Box<dyn Cmd>, ParsingError> = {
+    If <loc:@L> Expect <options:MatchOpts> <pattern:ExpectExpr> <cmds:Block>
+            <rest:IfExpectElse?>=>{
+        let options = MatchOptions { line: loc.lineno(), ..options };
+        let (tries, other) = if_expect_tries((pattern, cmds?), rest)?;
+        // The otherwise clause alone: a match runs it, too, for a timeout,
+        // end of file or a full buffer that has no clause of its own
+        let otherwise = Some(Clause::new(None, other));
+        Ok(Box::new(match_cmd(budget, loc, tries, otherwise)
+                        .with_options(options)))
+    }
+}
+
+// What an if expect does otherwise: more tries of the same match, then the
+// commands of its else, which may be an if that tests a condition
+IfExpectElse: Result<IfExpectTries, ParsingError> = {
+    Else <cmds:Block>=>Ok((Vec::new(), cmds?)),
+    <loc:@L> Else <cmd:IfCmd>=>Ok((Vec::new(), one(cmd?, loc))),
+    Else If Expect <pattern:ExpectExpr> <cmds:Block> <rest:IfExpectElse?>=>
+        if_expect_tries((pattern, cmds?), rest),
 }
 
 Cond: Cond = {
