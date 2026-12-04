@@ -411,7 +411,8 @@ impl Codec {
     }
 
     /// Give the value a container, or one it restricts, fixes a field to,
-    /// as its restriction criteria do.
+    /// as its restriction criteria do, or a MetaCommand, or one it is
+    /// based on, fixes an argument to, as its argument assignments do.
     ///
     /// # Arguments
     ///
@@ -429,7 +430,10 @@ impl Codec {
         ty: XtceType,
     ) -> Option<XtceValue<'static>> {
         use num_traits::ToPrimitive;
-        let field = self.mission.path_of_slot(slot).rsplit('/').next()?;
+        // A parameter's path ends in its name; an argument's in its
+        // MetaCommand's, `#` and its own
+        let path = self.mission.path_of_slot(slot);
+        let field = path.rsplit(['/', '#']).next()?;
         let key = self.mission.path_of_node(node);
         let mut node = self
             .mission
@@ -578,9 +582,11 @@ impl Codec {
             .first()
             .ok_or_else(|| format!("{} holds nothing", path))?;
         let first = self.mission.path_of_slot(*first);
-        // Where its own path ends in its scalars' paths
-        let tail = path.rsplit('/').next().unwrap_or(path);
-        let start = first.rfind('/').map_or(0, |i| i + 1);
+        // Where its own path ends in its scalars' paths: a parameter's
+        // start after the last `/`, an argument's after its MetaCommand's
+        // path and `#`
+        let tail = path.rsplit(['/', '#']).next().unwrap_or(path);
+        let start = first.rfind(['/', '#']).map_or(0, |i| i + 1);
         if !first[start..].starts_with(tail) {
             return Err(format!("{}: its slots are named {}", path, first));
         }
@@ -1079,9 +1085,13 @@ impl Xtce for Codec {
         base: Option<XtceId>,
         path: &str,
     ) -> Result<(XtceId, Option<usize>), String> {
+        let base = self.base_of(base)?;
+        // A MetaCommand is a container of the bytes of a command, its
+        // arguments its entries
         let node = self
             .mission
-            .container(self.base_of(base)?, path)
+            .container(base, path)
+            .or_else(|e| self.mission.meta_command(base, path).map_err(|_| e))
             .map_err(|e| e.to_string())?;
         let max = self.mission.max_bytes(node);
         // Room to pack it, made while the script is parsed
