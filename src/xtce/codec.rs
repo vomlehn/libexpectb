@@ -96,6 +96,7 @@ impl XtceDoc {
             out: Mutex::new(Buffer::with_capacity(0)),
             handles: Mutex::new(Vec::new()),
             types: Mutex::new(Vec::new()),
+            rooms: Mutex::new(Vec::new()),
         }
     }
 }
@@ -125,6 +126,10 @@ pub struct Codec {
     /// of it needs, made when it is looked up; a Handle::Type holds the
     /// index
     types: Mutex<Vec<TypeRoom>>,
+    /// The calibrated parameters a script sends alone, each with the
+    /// place in types of the room encoding its value needs, made when
+    /// the script is parsed
+    rooms: Mutex<Vec<(SlotId, usize)>>,
 }
 
 /// A parameter type a script's name is declared with, and what checking a
@@ -459,6 +464,82 @@ impl Codec {
             let base = node.get(&self.mission.model().recs).base?;
             node = base;
         }
+    }
+
+    /// Make the room a value of a type is encoded in, so that encoding
+    /// one allocates nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `ty`   - The type
+    /// * `kind` - The kind of each of its values, as tcsxtce-parse names
+    ///            it: an array's elements' kind
+    ///
+    /// # Returns
+    ///
+    /// Its place in the codec's types, or None if a value of the type has
+    /// no longest encoding.
+    fn room(&self, ty: Type, kind: String) -> Option<usize> {
+        let bytes = self.mission.max_encoded_bytes(&ty)?;
+        let space = self.mission.value_space(&ty);
+        let mut types = locked(&self.types);
+        types.push(TypeRoom {
+            ty,
+            kind,
+            space,
+            out: vec![0; bytes],
+        });
+        Some(types.len() - 1)
+    }
+
+    /// Encode a value of a type in its room.
+    ///
+    /// # Arguments
+    ///
+    /// * `index` - The type's place in the codec's types
+    /// * `count` - How many scalars are given
+    /// * `value` - Gives each scalar by its place
+    /// * `bytes` - Given the bytes encoded
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if the value isn't one of the type, as when its
+    /// calibrator has no inverse.
+    fn encode_in<'v>(
+        &self,
+        index: usize,
+        count: usize,
+        value: &mut dyn FnMut(usize) -> XtceValue<'v>,
+        bytes: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), XtceError> {
+        let mut types = locked(&self.types);
+        let TypeRoom {
+            ty,
+            kind,
+            space,
+            out,
+        } = &mut types[index];
+        let len = self
+            .mission
+            .encode_from(
+                ty,
+                count,
+                &mut |i| to_datum(kind, value(i)),
+                space,
+                out,
+            )
+            .map_err(|e| match e {
+                // Said without the field it is of, as a type has none
+                SetError::Encode(e) if e.kind() == "NotInvertible" => {
+                    XtceError::from(
+                        "its calibrator has no inverse, so a physical value \
+                         of it can't be encoded",
+                    )
+                }
+                e => XtceError::new(e),
+            })?;
+        bytes(&out[..len]);
+        Ok(())
     }
 
     /// Give a handle for something looked up.
@@ -1120,19 +1201,9 @@ impl Xtce for Codec {
                 ))
             }
         };
-        let bytes = self.mission.max_encoded_bytes(&ty).ok_or_else(|| {
+        let index = self.room(ty, kind).ok_or_else(|| {
             format!("{}: a value of the type has no longest encoding", path)
         })?;
-        let space = self.mission.value_space(&ty);
-        let mut types = locked(&self.types);
-        types.push(TypeRoom {
-            ty,
-            kind,
-            space,
-            out: vec![0; bytes],
-        });
-        let index = types.len() - 1;
-        drop(types);
         Ok((self.handle(Handle::Type(index)), script))
     }
 
@@ -1146,32 +1217,62 @@ impl Xtce for Codec {
             Some(Handle::Type(index)) => *index,
             _ => return Err("not a parameter type".into()),
         };
-        let mut types = locked(&self.types);
-        let TypeRoom {
-            ty,
-            kind,
-            space,
-            out,
-        } = &mut types[index];
-        self.mission
-            .encode_from(
-                ty,
-                count,
-                &mut |i| to_datum(kind, value(i)),
-                space,
-                out,
-            )
-            .map(|_| ())
-            .map_err(|e| match e {
-                // Said without the field it is of, as a type has none
-                SetError::Encode(e) if e.kind() == "NotInvertible" => {
-                    XtceError::from(
-                        "its calibrator has no inverse, so a physical value \
-                         of it can't be encoded",
-                    )
+        self.encode_in(index, count, value, &mut |_| ())
+    }
+
+    /// A calibrated value is sent as encoded: a type's, or a parameter's
+    /// physical value, whose room is made now, as the script is parsed.
+    fn encoded_size(&self, id: XtceId) -> Option<usize> {
+        let index = match locked(&self.handles).get(id.0)? {
+            Handle::Type(index) => *index,
+            Handle::Parameter(slot, _, false) => {
+                let slot = *slot;
+                let found = locked(&self.rooms)
+                    .iter()
+                    .find(|(s, _)| *s == slot)
+                    .map(|(_, i)| *i);
+                match found {
+                    Some(index) => index,
+                    None => {
+                        let ty = self.mission.slot_type(slot);
+                        let kind = ty.kind().to_string();
+                        let index = self.room(ty, kind)?;
+                        locked(&self.rooms).push((slot, index));
+                        index
+                    }
                 }
-                e => XtceError::new(e),
-            })
+            }
+            _ => return None,
+        };
+        let types = locked(&self.types);
+        let room = &types[index];
+        match room.ty.calibrated() {
+            true => Some(room.out.len()),
+            false => None,
+        }
+    }
+
+    fn encode(
+        &self,
+        id: XtceId,
+        value: XtceValue<'_>,
+        out: &mut [u8],
+    ) -> Result<usize, XtceError> {
+        let index = match locked(&self.handles).get(id.0) {
+            Some(Handle::Type(index)) => Some(*index),
+            Some(Handle::Parameter(slot, _, false)) => locked(&self.rooms)
+                .iter()
+                .find(|(s, _)| s == slot)
+                .map(|(_, i)| *i),
+            _ => None,
+        };
+        let index = index.ok_or(XtceError::from("it isn't sent as encoded"))?;
+        let mut len = 0;
+        self.encode_in(index, 1, &mut |_| value, &mut |bytes| {
+            len = bytes.len().min(out.len());
+            out[..len].copy_from_slice(&bytes[..len]);
+        })?;
+        Ok(len)
     }
 
     fn container(
@@ -2252,9 +2353,24 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("Cal.raw"), "{}", error);
-        // A name declared with a calibrated type holds a physical value
-        let sent = run_typed("$x: /SC/CalType = 1.5; println $x;").unwrap();
-        assert!(sent.is_empty());
+        // A name declared with a calibrated type holds a physical value,
+        // and a calibrated field is one; sent alone or joined, each is
+        // sent as encoded, and its .raw as it is
+        let sent = run_typed_on(
+            "$x: /SC/CalType = 1.5; send 0x[aa] $x 0x[bb]; \
+             $c: /SC/Cal = expect within 1; \
+             send $c.Fine $c.Fine.raw $c.Square.raw;",
+            &[16, 5],
+        )
+        .unwrap();
+        assert_eq!(sent, vec![0xaa, 12, 0xbb, 16, 16, 5]);
+        // But not one whose calibrator has no inverse
+        let error = run_typed_on(
+            "$c: /SC/Cal = expect within 1; send $c.Square;",
+            &[16, 5],
+        )
+        .unwrap_err();
+        assert!(error.contains("$c.Square can't be sent"), "{}", error);
     }
 
     #[test]

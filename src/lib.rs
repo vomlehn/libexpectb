@@ -1322,10 +1322,32 @@ impl Expectb {
         expr: &value::ValueExpr,
         pace: Option<Pace>,
     ) -> Result<(), ExpectbExecutorError> {
+        self.send_encoded(expr, &[], pace)
+    }
+
+    /// Send a value's pieces joined, those the XTCE encodes, as a
+    /// calibrated value, encoded, in the scratch buffer.
+    ///
+    /// # Arguments
+    ///
+    /// * `expr`    - The value
+    /// * `encoded` - Each piece sent as encoded, by its place, with the
+    ///               handle of its XTCE parameter, field or type
+    /// * `pace`    - How to pace it, if at all
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if working it out, encoding or sending fails.
+    pub(crate) fn send_encoded(
+        &mut self,
+        expr: &value::ValueExpr,
+        encoded: &[(usize, crate::xtce::XtceId)],
+        pace: Option<Pace>,
+    ) -> Result<(), ExpectbExecutorError> {
         let mut scratch = std::mem::take(&mut self.scratch);
         scratch.clear();
         let result = expr
-            .join_into(self, &mut scratch)
+            .join_encoded_into(self, &mut scratch, encoded)
             .and_then(|_| self.send_bytes(&scratch, pace));
         self.scratch = scratch;
         result

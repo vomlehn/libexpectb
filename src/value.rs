@@ -1007,7 +1007,53 @@ impl ValueExpr {
         expectb: &Expectb,
         out: &mut Vec<u8>,
     ) -> Result<(), ExpectbExecutorError> {
-        for piece in &self.pieces {
+        self.join_encoded_into(expectb, out, &[])
+    }
+
+    /// Join the value's pieces into bytes, as join_into() does, but for
+    /// those that are sent as the XTCE encodes them, as a calibrated value
+    /// is, through its calibrator's inverse.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    /// * `out`     - Where the bytes go, after any already there
+    /// * `encoded` - Each piece sent as encoded, by its place, with the
+    ///               handle of its XTCE parameter, field or type
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if working out a piece fails, or a value can't be
+    /// encoded.
+    pub(crate) fn join_encoded_into(
+        &self,
+        expectb: &Expectb,
+        out: &mut Vec<u8>,
+        encoded: &[(usize, crate::xtce::XtceId)],
+    ) -> Result<(), ExpectbExecutorError> {
+        for (i, piece) in self.pieces.iter().enumerate() {
+            if let Some((_, id)) = encoded.iter().find(|(at, _)| *at == i) {
+                let Ev::Num(n) = eval(piece, expectb, self.line)? else {
+                    return Err(at(
+                        self.line,
+                        format!("{} isn't a number to encode", piece),
+                    ));
+                };
+                // A number is encoded in at most as many bytes as the
+                // widest built-in type
+                let mut word = [0u8; 8];
+                let len = expectb
+                    .xtce_ref()
+                    .ok_or_else(|| {
+                        at(self.line, "no XTCE to encode with".into())
+                    })?
+                    .encode(*id, crate::xtce::XtceValue::Num(n), &mut word)
+                    .map_err(|e| {
+                        at(self.line, format!("{} can't be sent: {}", piece, e))
+                    })?;
+                out.extend_from_slice(&word[..len]);
+                continue;
+            }
             piece_bytes(piece, expectb, self.line)?.visit(
                 expectb,
                 &mut |chunk| {

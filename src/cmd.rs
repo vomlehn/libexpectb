@@ -2619,6 +2619,10 @@ pub struct Send {
     /// The longest it can be, once resolved, if that is known, so that
     /// its pieces can be joined in the scratch buffer
     max_len: Option<Size>,
+    /// The pieces sent as the XTCE encodes them, as a calibrated value
+    /// is, rather than as their built-in types: each by its place, with
+    /// the handle of its XTCE parameter, field or type
+    encoded: Vec<(usize, crate::xtce::XtceId)>,
 }
 
 impl Send {
@@ -2665,6 +2669,7 @@ impl Send {
             pace,
             literal,
             max_len: None,
+            encoded: Vec::new(),
         }
     }
 }
@@ -2926,6 +2931,10 @@ impl Cmd for Send {
             return Ok(false);
         }
         self.expr.run_calls(expectb)?;
+        if !self.encoded.is_empty() {
+            expectb.send_encoded(&self.expr, &self.encoded, pace)?;
+            return Ok(false);
+        }
         match self.expr.single_name() {
             // Bytes a name holds are sent from where they are
             Some(name)
@@ -2941,6 +2950,24 @@ impl Cmd for Send {
 
     fn resolve(&mut self, r: &mut Resolver) {
         self.max_len = self.expr.resolve_bytes(r);
+        // A name of a calibrated XTCE type, or a calibrated field, is sent
+        // as the XTCE encodes it: what is sent, not its physical value
+        for (i, piece) in self.expr.pieces.iter().enumerate() {
+            let x = match piece {
+                Piece::Name(n) => r.xtce_ty(n.slot).cloned(),
+                Piece::Member(_, x, ..) => Some(x.clone()),
+                _ => None,
+            };
+            let Some(x) = x else { continue };
+            if let Some(size) = r.xtce_encoded_size(&x) {
+                self.encoded.push((i, x.id));
+                // Room for its encoding as well as its built-in type's
+                self.max_len = self.max_len.map(|mut m| {
+                    m.fixed += size as u64;
+                    m
+                });
+            }
+        }
         if let Some(max_len) = self.max_len {
             r.note_scratch(max_len);
         }

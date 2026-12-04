@@ -651,6 +651,21 @@ impl<'f> Resolver<'f> {
         self.xtce
     }
 
+    /// Say how many bytes a value of an XTCE parameter, field or type is
+    /// sent as, when it is sent as the XTCE encodes it, as a calibrated
+    /// one is, rather than as the built-in type a script holds it as.
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - The parameter, field or type, resolved
+    ///
+    /// # Returns
+    ///
+    /// The most bytes, or None if it is sent as its built-in type.
+    pub fn xtce_encoded_size(&self, x: &crate::xtce::XtceRef) -> Option<usize> {
+        self.xtce?.encoded_size(x.id)
+    }
+
     /// Resolve an XTCE parameter's name.
     ///
     /// # Arguments
@@ -832,9 +847,10 @@ impl<'f> Resolver<'f> {
     ///
     /// # Returns
     ///
-    /// The type, or None if it was declared with none.
+    /// The type, or None if it was declared with none, or the name isn't
+    /// resolved to a slot, as one that is an error isn't.
     pub fn xtce_ty(&self, slot: usize) -> Option<&crate::xtce::XtceRef> {
-        self.slots[slot].xtce_ty.map(|i| &self.xtce_types[i])
+        self.slots.get(slot)?.xtce_ty.map(|i| &self.xtce_types[i])
     }
 
     /// Give an XTCE container's name and its entries' names, for printing
