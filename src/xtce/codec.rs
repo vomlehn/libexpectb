@@ -1,5 +1,5 @@
-//! Reading XTCE documents for scripts, with tcs-xtce's run-time codec,
-//! tcs-dynxtce: the [`Xtce`] libexpectb's scripts take.
+//! Reading XTCE documents for scripts, with tcsxtce-parse's run-time
+//! codec: the [`Xtce`] libexpectb's scripts take.
 //!
 //! A program reads a document once, as an [`XtceDoc`], and gives each
 //! script it compiles a [`Codec`] of its own, which the script is
@@ -19,12 +19,12 @@
 use crate::expr::{Num, NumKind, NumType, Order, Prim, Raw};
 use crate::xtce::{Measure, Xtce, XtceError, XtceId, XtceType, XtceValue};
 use std::sync::{Arc, Mutex, MutexGuard};
-use tcs_dynxtce::{
-    Datum, Mission, NodeId, Scratch, SetError, SlotId, SpaceSystemId, Store,
-    Type, ValueSpace,
+use tcsxtce_parse::dynxtce::{
+    Datum, Measured, Mission, NodeId, RunError, Scratch, SetError, SlotId,
+    SpaceSystemId, Store, Type, ValueSpace,
 };
-use tcs_xtce::buffer::Buffer;
-use tcs_xtce_model::model::{self, Encoding};
+use tcsxtce_parse::model::{self, Encoding};
+use tcsxtce_parse::Buffer;
 
 /// An XTCE document, read and resolved: the mission it describes, which
 /// any number of scripts can be compiled with, each with a Codec of its
@@ -100,7 +100,7 @@ impl XtceDoc {
     }
 }
 
-/// A mission's XTCE, as tcs-dynxtce reads it, with the current value
+/// A mission's XTCE, as tcsxtce-parse reads it, with the current value
 /// of each of its parameters: what one script's `${...}` names come from.
 /// It implements the Xtce trait, so a script is compiled with it,
 /// borrowed, then run with it, given to Expectb::set_xtce().
@@ -174,7 +174,7 @@ impl Codec {
     fn model_node(
         &self,
         node: NodeId,
-    ) -> Result<tcs_xtce_model::dump::Shared<model::Node>, String> {
+    ) -> Result<tcsxtce_parse::dump::Shared<model::Node>, String> {
         let key = self.mission.path_of_node(node);
         self.mission
             .model()
@@ -242,7 +242,7 @@ impl Codec {
         node: NodeId,
         slots: &[SlotId],
     ) -> Result<Vec<Vec<u8>>, String> {
-        use tcs_xtce_model::compile::layout::fixed_bits;
+        use tcsxtce_parse::compile::layout::fixed_bits;
         /// How many times the container is packed
         const PACKINGS: usize = 64;
         let labels: Vec<Vec<i64>> = slots
@@ -729,11 +729,11 @@ fn script_type(vt: &model::VType) -> Result<XtceType, String> {
 /// # Returns
 ///
 /// The error.
-fn codec_error(mission: &Mission, error: &tcs_dynxtce::RunError) -> XtceError {
+fn codec_error(mission: &Mission, error: &RunError) -> XtceError {
     match error {
         // The error holds the field's number, looked up in the mission,
         // as Mission::describe does, but written in place
-        tcs_dynxtce::RunError::Packet(e) => XtceError::new(format_args!(
+        RunError::Packet(e) => XtceError::new(format_args!(
             "{}: {}",
             mission.field_name(e),
             e.error
@@ -822,12 +822,12 @@ fn int_prim(
     })
 }
 
-/// Give the value tcs-dynxtce takes for one a script gives, of a type of
+/// Give the value tcsxtce-parse takes for one a script gives, of a type of
 /// a kind: an enumeration is given by its value, and a string as text.
 ///
 /// # Arguments
 ///
-/// * `kind`  - The type's kind, as tcs-dynxtce names it, such as "enum"
+/// * `kind`  - The type's kind, as tcsxtce-parse names it, such as "enum"
 /// * `value` - The value
 ///
 /// # Returns
@@ -1125,7 +1125,7 @@ impl Xtce for Codec {
         // and a pattern is of fixed size
         for slot in &slots {
             let vt = self.mission.slot_type(*slot);
-            if tcs_xtce_model::compile::layout::fixed_bits(vt.model()).is_none()
+            if tcsxtce_parse::compile::layout::fixed_bits(vt.model()).is_none()
             {
                 return Err(format!(
                     "its size isn't fixed: the size of {} varies",
@@ -1141,16 +1141,16 @@ impl Xtce for Codec {
         Ok(fixed_bits_of(&packed, first.len()))
     }
 
-    /// tcs-dynxtce decodes as far as the bytes go, allocating nothing;
+    /// tcsxtce-parse decodes as far as the bytes go, allocating nothing;
     /// bytes it can't decode, or a container it can't run, aren't one.
     fn measure(&mut self, container: XtceId, bytes: &[u8]) -> Measure {
         let Ok(node) = self.container_of(container) else {
             return Measure::Not;
         };
         match self.mission.measure(node, bytes, &mut self.scratch) {
-            Ok(tcs_dynxtce::Measured::Need(n)) => Measure::Need(n),
-            Ok(tcs_dynxtce::Measured::Length(n)) => Measure::Length(n),
-            Ok(tcs_dynxtce::Measured::Not) | Err(_) => Measure::Not,
+            Ok(Measured::Need(n)) => Measure::Need(n),
+            Ok(Measured::Length(n)) => Measure::Length(n),
+            Ok(Measured::Not) | Err(_) => Measure::Not,
         }
     }
 
@@ -1159,7 +1159,7 @@ impl Xtce for Codec {
     /// fixed bits are found by packing it as pattern() does, with fields
     /// whose size varies given contents of different lengths.
     fn prefix(&self, container: XtceId) -> Result<Vec<(u8, u8)>, String> {
-        use tcs_xtce_model::compile::layout::static_end;
+        use tcsxtce_parse::compile::layout::static_end;
         let node = self.container_of(container)?;
         let model = self.model_node(node)?;
         let items = model.all_items(&self.mission.model().recs);

@@ -10,7 +10,7 @@ on, for a program that wants to run scripts as part of its own work.
 It suits protocol verification: a script can use an XTCE document,
 which specifies each piece of a protocol bit for bit, to build, match
 and read messages by name, checked against the document when the script
-is parsed, read with tcs-xtce's run-time codec, tcs-dynxtce.
+is parsed, read with tcsxtce-parse's run-time codec.
 It also injects bit errors, dropping datagrams and flipping stream bits
 at a bit error rate set for input and output. The memory a script needs
 is worked out when it is parsed and allocated before it runs, so a run
@@ -75,9 +75,9 @@ package.
 
 - [expectb](https://crates.io/crates/expectb): the command built on
   this library, with the manual page for the script language.
-- [tcs-xtce](https://crates.io/crates/tcs-xtce): the XTCE compiler,
-  whose run-time codec, tcs-dynxtce, and model, tcs-xtce-model, this
-  library reads XTCE with.
+- [tcs-xtce](https://crates.io/crates/tcs-xtce): the XTCE parser, whose
+  library, tcsxtce-parse, has the run-time codec and model this library
+  reads XTCE with.
 - [expectb on PyPI](https://pypi.org/project/expectb/): this library
   from Python.
 - [The API documentation](https://docs.rs/libexpectb).
