@@ -23,11 +23,12 @@ test-util = []
 lalrpop = "0.19.7"
 
 [dependencies]
-crc-catalog = "2"
 dns-lookup = "1.0.7"
 lalrpop-util = { version = "0.19.7", features = ["lexer"] }
 libc = "0.2.111"
 nix = "0.24.0"
+# The CRC presets: the reveng catalogue, as every TCS program has it.
+tcscrc = "=0.1.0"
 termios = "0.3.3"
 thiserror = "1"
 # XTCE, read and used with tcsxtce-parse's run-time codec; it comes

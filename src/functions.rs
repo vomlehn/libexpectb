@@ -6,7 +6,6 @@
 //! A function is a closure, so it can keep state of its own. A name in the
 //! table can't be replaced, whether built in or added.
 
-use crate::crc_presets::PRESETS;
 use crate::value::Value;
 use std::collections::HashMap;
 use std::fmt;
@@ -227,11 +226,11 @@ impl Functions {
                 }),
             )
             .expect("internal error: timestamp");
-        for (name, params) in PRESETS {
-            let params = *params;
+        for algorithm in tcscrc::CATALOGUE {
+            let params = CrcParams::of(algorithm);
             functions
                 .add(
-                    name,
+                    &preset_name(algorithm.name),
                     vec![ArgKind::Value, ArgKind::Word],
                     2,
                     Some(params.bytes()),
@@ -368,6 +367,29 @@ pub struct CrcParams {
 }
 
 impl CrcParams {
+    /// Give the parameters of an algorithm of the reveng catalogue, as
+    /// tcscrc has it.
+    ///
+    /// # Arguments
+    ///
+    /// * `algorithm` - The catalogue's entry
+    ///
+    /// # Returns
+    ///
+    /// Its parameters.
+    pub fn of(algorithm: &tcscrc::Algorithm) -> CrcParams {
+        let p = algorithm.params;
+        CrcParams {
+            width: p.width,
+            poly: p.poly,
+            init: p.init,
+            refin: p.refin,
+            refout: p.refout,
+            xorout: p.xorout,
+            check: algorithm.check,
+        }
+    }
+
     /// Give the number of bytes a CRC's result takes.
     ///
     /// # Returns
@@ -377,7 +399,7 @@ impl CrcParams {
         (self.width as usize + 7) / 8
     }
 
-    /// Compute a CRC, a bit at a time, for any width.
+    /// Compute a CRC, a bit at a time, for any width, as tcscrc does.
     ///
     /// # Arguments
     ///
@@ -387,33 +409,38 @@ impl CrcParams {
     ///
     /// The CRC.
     pub fn compute(&self, data: &[u8]) -> u128 {
-        let width = self.width as u32;
-        let mask = if width == 128 {
-            u128::MAX
-        } else {
-            (1u128 << width) - 1
-        };
-        let top = 1u128 << (width - 1);
-        let mut crc = self.init & mask;
-        for &byte in data {
-            for i in 0..8 {
-                let bit = if self.refin {
-                    (byte >> i) & 1
-                } else {
-                    (byte >> (7 - i)) & 1
-                };
-                let feedback = ((crc & top) != 0) ^ (bit != 0);
-                crc = (crc << 1) & mask;
-                if feedback {
-                    crc ^= self.poly & mask;
-                }
-            }
+        tcscrc::Params {
+            width: self.width,
+            poly: self.poly,
+            init: self.init,
+            refin: self.refin,
+            refout: self.refout,
+            xorout: self.xorout,
         }
-        if self.refout {
-            crc = crc.reverse_bits() >> (128 - width);
-        }
-        (crc ^ self.xorout) & mask
+        .bitwise(data)
     }
+}
+
+/// Give the name a script calls a catalogue CRC by: its entry's name,
+/// lowercased, with the hyphen after `CRC` dropped and every other `/` and
+/// `-` made `_`, so that `CRC-16/IBM-3740` is `crc16_ibm_3740`.
+///
+/// # Arguments
+///
+/// * `entry` - The catalogue entry's name
+///
+/// # Returns
+///
+/// The function's name.
+pub fn preset_name(entry: &str) -> String {
+    let lower = entry.to_ascii_lowercase();
+    let rest = lower.strip_prefix("crc-").unwrap_or(&lower);
+    let mut name = String::from("crc");
+    name.extend(rest.chars().map(|c| match c {
+        '/' | '-' => '_',
+        c => c,
+    }));
+    name
 }
 
 /// Make the body of a CRC function, which takes the value and the byte
@@ -525,16 +552,30 @@ fn timestamp(format: Option<&[u8]>, out: &mut Vec<u8>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arg, ArgKind, Context, Functions, PRESETS};
+    use super::{preset_name, Arg, ArgKind, Context, CrcParams, Functions};
     use crate::value::Value;
 
     #[test]
     fn test_every_preset_checks() {
-        // Each preset's CRC of "123456789" is its catalogue check value
-        assert_eq!(PRESETS.len(), 113);
-        for (name, params) in PRESETS {
+        // Each preset's CRC of "123456789" is its catalogue check value,
+        // and each has a function of its name
+        assert_eq!(tcscrc::CATALOGUE.len(), 113);
+        let functions = Functions::builtin();
+        for algorithm in tcscrc::CATALOGUE {
+            let params = CrcParams::of(algorithm);
+            let name = preset_name(algorithm.name);
             assert_eq!(params.compute(b"123456789"), params.check, "{}", name);
+            assert!(functions.get(&name).is_some(), "{}", name);
         }
+    }
+
+    #[test]
+    fn test_preset_names() {
+        // The names scripts used when the table was crc-catalog's
+        assert_eq!(preset_name("CRC-16/IBM-3740"), "crc16_ibm_3740");
+        assert_eq!(preset_name("CRC-3/GSM"), "crc3_gsm");
+        assert_eq!(preset_name("CRC-8/I-432-1"), "crc8_i_432_1");
+        assert_eq!(preset_name("CRC-32/BASE91-D"), "crc32_base91_d");
     }
 
     #[test]

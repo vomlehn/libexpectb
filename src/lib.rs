@@ -23,7 +23,6 @@ pub mod ask;
 pub mod budget;
 pub mod buffer;
 pub mod cmd;
-mod crc_presets;
 pub mod debug;
 pub mod expr;
 pub mod fdio;
