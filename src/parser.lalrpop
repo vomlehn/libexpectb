@@ -249,6 +249,21 @@ PackEntry: Vec<(XtceRef, crate::value::ValueExpr)> = {
         let name = match name { Tok::Id(n)=>n, _=>unreachable!() };
         Ok(vec![(XtceRef::new(name, loc.lineno()), value(items, vloc)?)])
     },
+    // A member of an entry, or a scalar's value as sent, by a path, as
+    // Att.x or Delay.raw
+    <loc:@L> <name:Id> <steps:(Dot <Id>)+> Equals <vloc:@L> <items:Items>
+        Semicolon=>? {
+        let mut path = match name {
+            Tok::Id(n)=>n.to_string(),
+            _=>unreachable!(),
+        };
+        for step in steps {
+            let Tok::Id(step) = step else { unreachable!() };
+            path.push('.');
+            path.push_str(step);
+        }
+        Ok(vec![(XtceRef::new(&path, loc.lineno()), value(items, vloc)?)])
+    },
     // An entry that is an aggregate, by its members, each named by the
     // entry's name and its own, as Att.x
     <name:Id> Equals LBrace <members:PackEntries> RBrace Semicolon=>{

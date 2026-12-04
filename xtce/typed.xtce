@@ -8,7 +8,11 @@
      NameType    32 bits   a string of four bytes
      ArrType     48 bits   an array of three CountTypes
      AttType     32 bits   an aggregate of two CountTypes, x and y
-     CalType      8 bits   a calibrated float, which expectb refuses
+     CalType      8 bits   a calibrated float, a count of eighths
+     SquareType   8 bits   a calibrated float, the square of what is
+                           sent, whose calibrator has no inverse
+     Cal          a container of a CalType, Fine, and a SquareType,
+                  Square
      Tlm/LevelType 8 bits  a signed integer, named relatively in Tlm -->
 <SpaceSystem xmlns="http://www.omg.org/spec/XTCE/20250214" name="SC">
   <TelemetryMetaData>
@@ -64,10 +68,29 @@
           </DefaultCalibrator>
         </IntegerDataEncoding>
       </FloatParameterType>
+      <FloatParameterType name="SquareType">
+        <IntegerDataEncoding sizeInBits="8">
+          <DefaultCalibrator>
+            <PolynomialCalibrator>
+              <Term coefficient="1" exponent="2"/>
+            </PolynomialCalibrator>
+          </DefaultCalibrator>
+        </IntegerDataEncoding>
+      </FloatParameterType>
     </ParameterTypeSet>
     <ParameterSet>
       <Parameter name="Count" parameterTypeRef="CountType"/>
+      <Parameter name="Fine" parameterTypeRef="CalType"/>
+      <Parameter name="Square" parameterTypeRef="SquareType"/>
     </ParameterSet>
+    <ContainerSet>
+      <SequenceContainer name="Cal">
+        <EntryList>
+          <ParameterRefEntry parameterRef="Fine"/>
+          <ParameterRefEntry parameterRef="Square"/>
+        </EntryList>
+      </SequenceContainer>
+    </ContainerSet>
   </TelemetryMetaData>
   <SpaceSystem name="Tlm">
     <TelemetryMetaData>
