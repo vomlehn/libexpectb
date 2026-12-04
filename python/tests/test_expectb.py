@@ -235,6 +235,20 @@ class TestFunctionsAndXtce(unittest.TestCase):
         with self.assertRaisesRegex(expectb.Error, "no XTCE document"):
             expectb.Script("${/M/Seq} = 1;")
 
+    def test_xtce_as(self):
+        """as converts what was received to an XTCE type, and back."""
+        with open(self.input, "wb") as f:
+            f.write(b"\x00\x29")
+        script = expectb.Script(
+            "$r = expect within 1 .{2}; "
+            "${/M/Seq} = ($r as u16be + 1) as /M/W; send ${/M/Seq}; "
+            "$h = ${/M/Seq} as u8; send $h; "
+            "$w: /M/W = (${/M/Seq} as i32 * 2) as /M/W; send $w;",
+            xtce=expectb.Xtce(XTCE))
+        self.assertEqual(self.sent(script), b"\x00\x2a\x2a\x00\x54")
+        with self.assertRaisesRegex(expectb.Error, "/M/Nope"):
+            expectb.Script("$x = 1 as /M/Nope;", xtce=expectb.Xtce(XTCE))
+
     def test_threads(self):
         """A script and an XTCE document made on one thread are used on
         another."""
