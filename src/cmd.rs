@@ -12,7 +12,8 @@ use crate::resolve::{
 };
 use crate::send::SendExpr;
 use crate::value::{
-    NameRef, NameType, Piece, PrintExpr, PrintPiece, Ty, Value, ValueExpr,
+    ConstError, NameRef, NameType, Piece, PrintExpr, PrintPiece, Ty, Value,
+    ValueExpr,
 };
 use crate::xtce::{XtceRef, XtceType, XtceValue};
 use crate::{BytesKind, Expectb, ExpectbExecutorError, Keep, Pace};
@@ -4515,15 +4516,17 @@ impl Cmd for Assign {
                 if let Some(want) = declared {
                     check_typed(r, info.ty, want, v.line);
                 }
-                // A constant of an XTCE parameter type is checked now
-                if let (Some(decl), Some(_), Some(Type::Num(t))) =
-                    (&self.decl, self.xtce_check, declared)
-                {
-                    if let [piece] = v.pieces.as_slice() {
-                        if let Ok(n) = piece.constant().and_then(|n| n.fit(t)) {
-                            r.check_xtce_constant(decl, n);
-                        }
+                // A constant is checked now: that it fits the type, and,
+                // for an XTCE parameter type, that it is one of it
+                if let Some(Type::Num(t)) = declared {
+                    let n = constant_fitting(r, v, Some(t));
+                    if let (Some(decl), Some(_), Some(n)) =
+                        (&self.decl, self.xtce_check, n)
+                    {
+                        r.check_xtce_constant(decl, n);
                     }
+                } else if declared.is_none() {
+                    constant_fitting(r, v, None);
                 }
                 vty = stored_type(info.ty, declared);
                 let len = match vty {
@@ -5336,6 +5339,69 @@ fn set_xtce(
     }
 }
 
+/// Work out, when the script is parsed, a value assigned to something,
+/// if it is a constant number, reporting one that overflows the type it
+/// is given, or whose arithmetic overflows, as it would be when the
+/// script ran; one worked out from what isn't known until then can't be.
+///
+/// # Arguments
+///
+/// * `r`     - The resolver
+/// * `value` - The value
+/// * `t`     - The number type it is given, or None for none, when an
+///             integer written without a type is held as an i64
+///
+/// # Returns
+///
+/// The constant, as the type, or None if it isn't a constant, or doesn't
+/// fit the type.
+fn constant_fitting(
+    r: &mut Resolver,
+    value: &ValueExpr,
+    t: Option<crate::expr::NumType>,
+) -> Option<crate::expr::Num> {
+    use crate::expr::{NumType, Prim};
+    let [piece] = value.pieces.as_slice() else {
+        return None;
+    };
+    let overflow = |r: &mut Resolver, m: String| {
+        r.error(
+            value.line,
+            &format!(
+                "{}; this overflow was found as the script was parsed, but \
+                 not every overflow can be, so others are errors only when \
+                 the script runs",
+                m
+            ),
+        )
+    };
+    match piece.constant_or_why(&|_| None) {
+        // An integer written without a type is given the type, if it fits;
+        // a number of another type is reported by check_typed()
+        Ok(n) if n.kind == NumKind::Int => {
+            let held = t.unwrap_or(NumType::plain(Prim::I64));
+            match n.within(held) {
+                Ok(()) => n.fit(held).ok(),
+                Err(m) => {
+                    overflow(r, m);
+                    None
+                }
+            }
+        }
+        Ok(n) => match t {
+            Some(t) => n.fit(t).ok(),
+            None => Some(n),
+        },
+        Err(ConstError::Overflow(m)) => {
+            overflow(r, m);
+            None
+        }
+        // Another failure is reported as it was: by check_typed(), or when
+        // the script runs
+        Err(ConstError::Failed(_) | ConstError::NotConstant(_)) => None,
+    }
+}
+
 /// Resolve the parameter and the value of a setting of an XTCE parameter,
 /// reporting a value known not to fit its type.
 ///
@@ -5373,7 +5439,8 @@ fn resolve_xtce_value(
     };
     match target.ty {
         Some(XtceType::Num(t)) => {
-            check_typed(r, info.ty, Type::Num(t), value.line)
+            check_typed(r, info.ty, Type::Num(t), value.line);
+            constant_fitting(r, value, Some(t));
         }
         Some(XtceType::Array(t, n)) => match info.ty {
             Ty::Array(_, m) if m != n => r.error(

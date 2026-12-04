@@ -1028,12 +1028,30 @@ impl Num {
         match (fits, z) {
             (true, Some(z)) => Ok(self.with(Raw::Int(z))),
             _ => Err(format!(
-                "overflow: {} doesn't fit in a {}",
+                "{}{} doesn't fit in a {}",
+                OVERFLOW,
                 shown(),
                 self.kind
             )),
         }
     }
+}
+
+/// What begins the message of arithmetic that overflows its type, so
+/// that such an error can be told from others, as dividing by zero.
+pub const OVERFLOW: &str = "overflow: ";
+
+/// Say whether an error from arithmetic on numbers is an overflow.
+///
+/// # Arguments
+///
+/// * `message` - The error's message
+///
+/// # Returns
+///
+/// True if the arithmetic overflowed its type.
+pub fn is_overflow(message: &str) -> bool {
+    message.starts_with(OVERFLOW)
 }
 
 /// Wrap an integer into a type's range, as Rust's `as` does.

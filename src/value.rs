@@ -535,32 +535,94 @@ impl Piece {
         &self,
         given: &dyn Fn(&str) -> Option<Num>,
     ) -> Result<Num, String> {
-        let constant = |p: &Piece| p.constant_with(given);
+        self.constant_or_why(given).map_err(|e| match e {
+            ConstError::NotConstant(m)
+            | ConstError::Overflow(m)
+            | ConstError::Failed(m) => m,
+        })
+    }
+
+    /// Work out the piece when the script is parsed, as constant_with()
+    /// does, saying whether it isn't a constant or is one that can't be
+    /// worked out, as one that overflows.
+    ///
+    /// # Arguments
+    ///
+    /// * `given` - Gives a variable's value as a number, or None if it
+    ///             isn't one given to the script, or isn't a number
+    ///
+    /// # Returns
+    ///
+    /// The number.
+    ///
+    /// # Errors
+    ///
+    /// Returns why there is no number.
+    pub fn constant_or_why(
+        &self,
+        given: &dyn Fn(&str) -> Option<Num>,
+    ) -> Result<Num, ConstError> {
+        let constant = |p: &Piece| p.constant_or_why(given);
+        let not = |m: &str| Err(ConstError::NotConstant(m.to_string()));
         match self {
             Piece::Number(n) => Ok(*n),
             Piece::Name(name) => given(&name.name).ok_or_else(|| {
-                format!(
+                ConstError::NotConstant(format!(
                     "{} isn't known when the script is parsed: only a \
                      variable given to the script, with a number, is",
                     name
-                )
+                ))
             }),
-            Piece::Unary(op, x, _) => constant(x)?.unary(*op),
+            Piece::Unary(op, x, _) => {
+                constant(x)?.unary(*op).map_err(ConstError::arithmetic)
+            }
             Piece::Binary(BinOp::And | BinOp::Or, ..) => {
-                Err("a constant number is wanted, not a bool".to_string())
+                not("a constant number is wanted, not a bool")
             }
-            Piece::Binary(op, a, b, _) => {
-                constant(a)?.binary(*op, constant(b)?)
+            Piece::Binary(op, a, b, _) => constant(a)?
+                .binary(*op, constant(b)?)
+                .map_err(ConstError::arithmetic),
+            Piece::As(x, Type::Num(t), _) => {
+                constant(x)?.cast(*t).map_err(ConstError::arithmetic)
             }
-            Piece::As(x, Type::Num(t), _) => constant(x)?.cast(*t),
             Piece::Group(v) => match v.pieces.as_slice() {
                 [p] => constant(p),
-                _ => Err("a constant number is wanted, not bytes".to_string()),
+                _ => not("a constant number is wanted, not bytes"),
             },
-            _ => Err("a number, or numbers, operators and variables given \
+            _ => not("a number, or numbers, operators and variables given \
                       to the script, is wanted here; bytes aren't known \
-                      until the script runs"
-                .to_string()),
+                      until the script runs"),
+        }
+    }
+}
+
+/// Why a value has no number when the script is parsed.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConstError {
+    /// It isn't known until the script runs, as a name's value isn't
+    NotConstant(String),
+    /// It is made of constants, but its arithmetic overflows; it would
+    /// fail when the script ran, too
+    Overflow(String),
+    /// It is made of constants, but working it out fails otherwise, as
+    /// when it divides by zero or mixes kinds of number
+    Failed(String),
+}
+
+impl ConstError {
+    /// Classify an error from arithmetic on constants.
+    ///
+    /// # Arguments
+    ///
+    /// * `message` - The error's message
+    ///
+    /// # Returns
+    ///
+    /// An overflow, if it is one, or else a failure.
+    fn arithmetic(message: String) -> ConstError {
+        match crate::expr::is_overflow(&message) {
+            true => ConstError::Overflow(message),
+            false => ConstError::Failed(message),
         }
     }
 }

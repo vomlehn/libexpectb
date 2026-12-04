@@ -1974,6 +1974,13 @@ mod tests {
         // A constant that isn't a value of the type is a parse error
         for (script, message) in [
             ("$c: /SC/CountType = 101;", "isn't one of /SC/CountType"),
+            // One outside what the type is held as overflows it, found now
+            // for a name declared with the type and for a parameter of it
+            (
+                "$c: /SC/CountType = 70000;",
+                "70000 doesn't fit in a u16be; this overflow was found",
+            ),
+            ("${/SC/Count} = 70000;", "70000 doesn't fit in a u16be"),
             ("$m: /SC/ModeType = 3;", "isn't one of /SC/ModeType"),
             ("$x: /SC/AttType = 1;", "aggregate type isn't a value"),
             ("$x: /SC/CalType = 1;", "calibrated"),
