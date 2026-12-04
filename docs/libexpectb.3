@@ -756,23 +756,35 @@ is
 .Vt Sync
 too, and a function a program adds must be
 .Vt Send .
-An
-.Vt Expectb ,
-a run, isn't yet
-.Vt Send ,
-as the
+The
 .Vt Xtce
-it may hold isn't: tcs-dynxtce, which libexpectb reads XTCE with,
-can't yet be shared between threads.
-In C, a script may be run from any thread, by one thread at a time, and
-a function's body and data must be safe to call from whichever thread
-runs it; an XTCE document, and the scripts parsed with it, must be used
-by one thread at a time.
+trait is
+.Vt Send
+too, so an
+.Vt Expectb ,
+a run, may be moved to another thread;
+.Vt XtceDoc
+is
+.Vt Send
+and
+.Vt Sync ,
+and a
+.Vt Script
+is
+.Vt Send
+and
+.Vt Sync ,
+and may be run from several threads at once.
+Runs of a script that holds XTCE take turns, as its parameters' current
+values are kept from run to run; runs of one that doesn't go at once.
+In C, a script and an XTCE document may be used from any thread, and a
+function's body and data must be safe to call from whichever thread runs
+it.
 In Python,
 .Vt Script
 and
 .Vt Xtce
-stay on the thread that made them, for the same reason.
+may be used from any thread.
 .Sh RETURN VALUES
 .Fn eb_script_parse ,
 .Fn eb_script_parse_with

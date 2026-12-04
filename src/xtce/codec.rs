@@ -180,8 +180,8 @@ impl Codec {
             .model()
             .nodes
             .iter()
-            .find(|n| n.get().key == key)
-            .cloned()
+            .find(|n| n.get(&self.mission.model().recs).key == key)
+            .copied()
             .ok_or_else(|| format!("{} isn't in the model", key))
     }
 
@@ -202,8 +202,8 @@ impl Codec {
     fn free_slots(&self, node: NodeId) -> Result<Vec<SlotId>, String> {
         let model = self.model_node(node)?;
         let mut slots = Vec::new();
-        for (_, local) in &model.get().fields {
-            let name = &local.get().name;
+        for (_, local) in &model.get(&self.mission.model().recs).fields {
+            let name = &local.get(&self.mission.model().recs).name;
             let found = self
                 .mission
                 .entry_slots(node, name)
@@ -415,11 +415,12 @@ impl Codec {
             .model()
             .nodes
             .iter()
-            .find(|n| n.get().key == key)?
-            .clone();
+            .find(|n| n.get(&self.mission.model().recs).key == key)
+            .copied()?;
         loop {
-            for (local, value) in &node.get().fixed.0 {
-                if local.get().name == field {
+            for (local, value) in &node.get(&self.mission.model().recs).fixed.0
+            {
+                if local.get(&self.mission.model().recs).name == field {
                     let XtceType::Num(t) = ty else {
                         return None;
                     };
@@ -432,7 +433,7 @@ impl Codec {
                     return n.fit(t).ok().map(XtceValue::Num);
                 }
             }
-            let base = node.get().base.clone()?;
+            let base = node.get(&self.mission.model().recs).base?;
             node = base;
         }
     }
@@ -1161,14 +1162,14 @@ impl Xtce for Codec {
         use tcs_xtce_model::compile::layout::static_end;
         let node = self.container_of(container)?;
         let model = self.model_node(node)?;
-        let items = model.all_items();
+        let items = model.all_items(&self.mission.model().recs);
         let start = match items.first() {
             Some(model::Item::Mark(m)) => m.id,
             _ => i64::MIN,
         };
         let mut bits = 0;
         for k in 1..=items.len() {
-            match static_end(&items[..k], start) {
+            match static_end(&items[..k], start, &self.mission.model().recs) {
                 Some((pos, _)) => bits = pos,
                 None => break,
             }
@@ -1205,18 +1206,23 @@ impl Xtce for Codec {
             .model()
             .nodes
             .iter()
-            .find(|n| n.get().key == key)
-            .ok_or_else(|| format!("{} isn't in the model", key))?
-            .clone();
+            .find(|n| n.get(&self.mission.model().recs).key == key)
+            .copied()
+            .ok_or_else(|| format!("{} isn't in the model", key))?;
         let mut chain = vec![model];
-        while let Some(base) = chain.last().and_then(|n| n.get().base.clone()) {
+        while let Some(base) = chain
+            .last()
+            .and_then(|n| n.get(&self.mission.model().recs).base)
+        {
             chain.push(base);
         }
         let mut names = Vec::new();
         for n in chain.iter().rev() {
-            for item in &n.get().items {
+            for item in &n.get(&self.mission.model().recs).items {
                 if let model::Item::Value(v) = item {
-                    names.push(v.local.get().name.clone());
+                    names.push(
+                        v.local.get(&self.mission.model().recs).name.clone(),
+                    );
                 }
             }
         }
@@ -2022,6 +2028,62 @@ mod tests {
             assert_eq!(got, names, "{}", path);
             assert!(members.iter().all(|(_, t)| matches!(t, XtceType::Num(_))));
         }
+    }
+
+    #[test]
+    fn test_script_with_xtce_on_threads() {
+        // A script with XTCE is shared by several threads, whose runs take
+        // turns, each seeing the parameter values the run before left:
+        // each sends a count, starting at its initial value, and adds one
+        // to it, so that the four runs send 0, 1, 2 and 3 between them
+        let xtce = r#"<?xml version="1.0" encoding="UTF-8"?>
+<SpaceSystem xmlns="http://www.omg.org/spec/XTCE/20250214" name="T">
+  <TelemetryMetaData>
+    <ParameterTypeSet>
+      <IntegerParameterType name="U8" signed="false" initialValue="0">
+        <IntegerDataEncoding sizeInBits="8"/>
+      </IntegerParameterType>
+    </ParameterTypeSet>
+    <ParameterSet>
+      <Parameter name="Count" parameterTypeRef="U8"/>
+    </ParameterSet>
+  </TelemetryMetaData>
+</SpaceSystem>"#;
+        let doc = XtceDoc::read(xtce.as_bytes()).unwrap();
+        let script = std::sync::Arc::new(
+            Script::compile(
+                "send ${/T/Count}; ${/T/Count} = ${/T/Count} + 1;",
+                &CompileOptions::default(),
+                &Functions::builtin(),
+                &[],
+                Some(&doc),
+            )
+            .unwrap_or_else(|e| panic!("{}", e)),
+        );
+        let threads: Vec<_> = (0..4)
+            .map(|k| {
+                let script = script.clone();
+                std::thread::spawn(move || {
+                    let dir =
+                        TestDir::new(format!("libexpectb-xtce-threads-{}", k));
+                    let (i, o) = (dir.file("in"), dir.file("out"));
+                    std::fs::write(&i, b"").unwrap();
+                    let io = crate::io::open("file", &[&i, &o]).unwrap();
+                    let options = RunOptions {
+                        log_user: false,
+                        check_allocation: false,
+                        ..RunOptions::default()
+                    };
+                    let ending = script.run(io, &options, None, false);
+                    assert!(ending.is_ok(), "{:?}", ending);
+                    std::fs::read(&o).unwrap()
+                })
+            })
+            .collect();
+        let mut sent: Vec<Vec<u8>> =
+            threads.into_iter().map(|t| t.join().unwrap()).collect();
+        sent.sort();
+        assert_eq!(sent, vec![vec![0], vec![1], vec![2], vec![3]]);
     }
 
     #[test]

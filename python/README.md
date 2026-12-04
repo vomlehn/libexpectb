@@ -49,7 +49,8 @@ login = expectb.Script('expect "login: "; send $user "\r";',
 - **The memory a script needs** is worked out when it is parsed, and by
   default it is refused if it would allocate while it runs.
 
-A `Script` and an `Xtce` stay on the thread that made them.
+A `Script` and an `Xtce` may be used from any thread; runs of a script
+that holds XTCE take turns.
 
 ## See also
 

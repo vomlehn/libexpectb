@@ -3,6 +3,7 @@ directory of the test's own, which is removed afterwards."""
 
 import os
 import tempfile
+import threading
 import unittest
 
 import expectb
@@ -233,3 +234,23 @@ class TestFunctionsAndXtce(unittest.TestCase):
             expectb.Xtce("<nope/>")
         with self.assertRaisesRegex(expectb.Error, "no XTCE document"):
             expectb.Script("${/M/Seq} = 1;")
+
+    def test_threads(self):
+        """A script and an XTCE document made on one thread are used on
+        another."""
+        xtce = expectb.Xtce(XTCE)
+        script = expectb.Script(
+            '$m: /M/Msg = { Seq = 0x4142; Data = "cd"; }; send $m;',
+            xtce=xtce)
+        got = []
+        thread = threading.Thread(target=lambda: got.append(self.sent(script)))
+        thread.start()
+        thread.join()
+        self.assertEqual(got, [b"ABcd"])
+        made = []
+        thread = threading.Thread(
+            target=lambda: made.append(expectb.Script("${/M/Seq} = 1;",
+                                                      xtce=xtce)))
+        thread.start()
+        thread.join()
+        self.assertEqual(self.sent(made[0]), b"")

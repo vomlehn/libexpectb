@@ -157,8 +157,9 @@ impl From<String> for XtceError {
 /// and unpacking. A name is an absolute XTCE path, such as
 /// `/SC/Tlm/Temp`, or one relative to a SpaceSystem, the base, such as
 /// `Temp`, resolved by XTCE's own rules; with no base, a relative path is
-/// relative to the top.
-pub trait Xtce {
+/// relative to the top. It is Send, so that a run, which holds one, can
+/// be moved to another thread.
+pub trait Xtce: Send {
     /// Look a SpaceSystem up, as `space_system ${...} { ... }` names one.
     ///
     /// # Arguments

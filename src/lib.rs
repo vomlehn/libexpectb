@@ -447,11 +447,10 @@ impl BytesKind {
     }
 }
 
-/// Check, when libexpectb is compiled, that a compiled script can be
-/// shared between threads, and the functions a run calls moved to
-/// another. A run itself, an Expectb, isn't Send yet, as the Xtce it
-/// holds isn't: Xtce gains a Send bound, and this a check of Expectb,
-/// once tcs-dynxtce's Mission and Store are Send.
+/// Check, when libexpectb is compiled, that a compiled script's commands
+/// can be shared between threads, and that a run, the functions it calls,
+/// its I/O object and its XTCE can be moved to another, as can a Script,
+/// which may also be shared, its XTCE being behind a lock.
 const _: () = {
     /// Accept a type that is Send and Sync.
     fn send_sync<T: Send + Sync>() {}
@@ -460,6 +459,11 @@ const _: () = {
     let _ = send_sync::<cmd::Cmds>;
     let _ = send::<functions::Functions>;
     let _ = send::<Box<dyn io::Io>>;
+    let _ = send::<Box<dyn xtce::Xtce>>;
+    let _ = send::<xtce::Codec>;
+    let _ = send_sync::<xtce::XtceDoc>;
+    let _ = send::<Expectb>;
+    let _ = send_sync::<script::Script>;
 };
 
 /// The most an expect or match keeps of what came, by default, as

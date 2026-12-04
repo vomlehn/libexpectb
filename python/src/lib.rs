@@ -30,9 +30,8 @@ create_exception!(
 
 /// An XTCE document, read and resolved, which any number of scripts can
 /// be parsed with, each keeping the current values of its parameters
-/// apart. It is unsendable, kept to the thread that made it, until
-/// tcs-dynxtce's Mission, which it holds, is Send and Sync.
-#[pyclass(unsendable, module = "expectb")]
+/// apart. It may be used from any thread.
+#[pyclass(module = "expectb")]
 struct Xtce {
     /// The document
     doc: XtceDoc,
@@ -295,10 +294,10 @@ fn functions(py: Python<'_>, host: &[HostFunction]) -> PyResult<Functions> {
     Ok(table)
 }
 
-/// A parsed script, ready to run any number of times. It is unsendable,
-/// kept to the thread that made it, until the XTCE it may hold is Send;
-/// everything else in it already is.
-#[pyclass(unsendable, module = "expectb")]
+/// A parsed script, ready to run any number of times, from any thread;
+/// runs of a script that holds XTCE take turns, as its parameters'
+/// values are kept from run to run.
+#[pyclass(module = "expectb")]
 struct Script {
     /// The functions the program gave, for each run
     functions: Vec<HostFunction>,

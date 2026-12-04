@@ -33,7 +33,8 @@ pub struct Script {
     /// The warnings compiling it gave, each with its line
     warnings: Vec<String>,
     /// The XTCE the script was compiled with, if any, with its
-    /// parameters' current values; it is taken while the script runs
+    /// parameters' current values; it is taken while the script runs,
+    /// and the lock held, so that runs of the script take turns
     xtce: Mutex<Option<Box<dyn Xtce>>>,
 }
 
@@ -209,13 +210,26 @@ impl Script {
         if let Some(functions) = functions {
             expectb.set_functions(functions);
         }
-        if let Some(xtce) = self.locked().take() {
-            expectb.set_xtce(xtce);
-        }
+        // A script's XTCE holds its parameters' current values, so runs of
+        // a script that has one take turns: the lock is held while one
+        // runs. Runs of a script with none may go at once.
+        let mut held = self.locked();
+        let held = match held.take() {
+            Some(xtce) => {
+                expectb.set_xtce(xtce);
+                Some(held)
+            }
+            None => {
+                drop(held);
+                None
+            }
+        };
         let ending = expectb.execute();
         // The XTCE, with its parameters' current values, is kept for the
         // next run
-        *self.locked() = expectb.release_xtce();
+        if let Some(mut held) = held {
+            *held = expectb.release_xtce();
+        }
         ended(&expectb);
         let ending = ending?;
         // A script that ends with exit doesn't start a session, as in
