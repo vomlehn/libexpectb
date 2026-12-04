@@ -94,8 +94,8 @@ dual licensed as above, without any additional terms or conditions.
     published: the crate is `publish = false`). Needs:
     - a Rust toolchain: [rustup](https://rustup.rs) or the system; not
       supplied.
-    - `tcs-xtce`, `tcs-dynxtce` and `tcs-xtce-model`: a tcs-xtce checkout
-      beside expectb's, `../tcs-xtce`; not supplied.
+    - `tcsxtce-parse`: a tcs-xtce checkout beside expectb's,
+      `../tcs-xtce`; not supplied.
     - `crc-catalog`, `dns-lookup`, `lalrpop-util`, `libc`, `nix`,
       `num-traits`, `termios` and `thiserror`, and `lalrpop` to build:
       crates.io; Cargo fetches them.
