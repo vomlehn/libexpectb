@@ -1980,6 +1980,13 @@ mod tests {
             ("$x: /SC/NoSuchType = 1;", "neither an XTCE container"),
             ("$x = 1 as /SC/NoSuchType;", "/SC/NoSuchType"),
             ("$x = 1 as /SC/ArrType;", "as gives a number or bytes"),
+            // One outside what the type is held as isn't wrapped into it:
+            // 65636 would wrap to 100, which is one of it
+            (
+                "$x = 65636 as /SC/CountType;",
+                "65636 doesn't fit in a u16be",
+            ),
+            ("$x = -1 as /SC/CountType;", "-1 doesn't fit in a u16be"),
             ("$c: /SC/CountType = \"a\";", "can't be given the type"),
         ] {
             let e = run_typed(script).expect_err(script);
@@ -1999,6 +2006,14 @@ mod tests {
             ),
             ("$n: /SC/NameType = \"abcd\" \"e\";", "isn't a value of"),
             ("$x = 200; $y = $x as /SC/CountType;", "isn't one of it"),
+            (
+                "$x = 65636; $y = $x as /SC/CountType;",
+                "65636 doesn't fit in a u16be",
+            ),
+            (
+                "$x = 65636.5; $y = $x as /SC/CountType;",
+                "doesn't fit in a u16be",
+            ),
             (
                 "fn f($c: /SC/CountType) { send $c; } call f(101);",
                 "isn't a value of",

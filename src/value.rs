@@ -1693,7 +1693,14 @@ pub(crate) fn eval<'a>(
         Piece::Binary(op, a, b, l) => binary(*op, a, b, expectb, *l)?,
         Piece::As(x, ty, l) => convert(x, *ty, expectb, *l)?,
         Piece::AsXtce(x, path, ty, l) => {
-            let value = convert(x, *ty, expectb, *l)?;
+            // A number outside the range of the type it is held as is an
+            // error, not wrapped as as to a built-in type would wrap it
+            let value = eval(x, expectb, *l)?;
+            if let (Type::Num(t), Ev::Num(n)) = (*ty, &value) {
+                n.within(t)
+                    .map_err(|m| at(*l, format!("as {}: {}", path.path, m)))?;
+            }
+            let value = convert_value(value, x, *ty, expectb, *l)?;
             check_xtce(&value, path, expectb, *l)?;
             value
         }
@@ -1978,6 +1985,34 @@ fn convert<'a>(
     line: usize,
 ) -> Result<Ev<'a>, ExpectbExecutorError> {
     let value = eval(x, expectb, line)?;
+    convert_value(value, x, ty, expectb, line)
+}
+
+/// Convert a value worked out already with `as` to a built-in type, as
+/// convert() does once it has worked it out.
+///
+/// # Arguments
+///
+/// * `value`   - The value
+/// * `x`       - What it was worked out from, for messages and bytes
+/// * `ty`      - The type
+/// * `expectb` - The running script
+/// * `line`    - The line it is on
+///
+/// # Returns
+///
+/// The value converted.
+///
+/// # Errors
+///
+/// Returns an error for a value that can't be converted to the type.
+fn convert_value<'a>(
+    value: Ev<'a>,
+    x: &'a Piece,
+    ty: Type,
+    expectb: &'a Expectb,
+    line: usize,
+) -> Result<Ev<'a>, ExpectbExecutorError> {
     match (ty, value) {
         (Type::Num(t), Ev::Num(n)) => {
             Ok(Ev::Num(n.cast(t).map_err(|m| at(line, m))?))
@@ -2371,6 +2406,27 @@ fn check_xtce(
     })
 }
 
+/// Give the number a piece is, if it is a number written as a constant,
+/// with or without a minus sign.
+///
+/// # Arguments
+///
+/// * `x` - The piece
+///
+/// # Returns
+///
+/// The number, or None if the piece isn't a constant number.
+fn constant_number(x: &Piece) -> Option<Num> {
+    match x {
+        Piece::Number(n) => Some(*n),
+        Piece::Unary(UnOp::Neg, inner, _) => match &**inner {
+            Piece::Number(n) => n.unary(UnOp::Neg).ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Resolve a conversion with `as` to a built-in type, reporting one that
 /// can't be made.
 ///
@@ -2600,6 +2656,13 @@ fn resolve_piece(piece: &mut Piece, r: &mut Resolver) -> Info {
                         ),
                     ),
                     None => {}
+                }
+                // A constant outside the range of the type it is held as is
+                // an error now, as it would be when the script ran
+                if let (Type::Num(t), Some(n)) = (*ty, constant_number(x)) {
+                    if let Err(m) = n.within(t) {
+                        r.error(*l, &format!("as {}: {}", path.path, m));
+                    }
                 }
                 resolve_as(x, *ty, *l, r)
             }

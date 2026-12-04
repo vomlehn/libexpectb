@@ -581,6 +581,38 @@ impl Num {
         }
     }
 
+    /// Check, without converting it, that the number is within the range
+    /// of a type: for an integer type, that it is, rounded toward zero,
+    /// one of the type's values, as converting it with `as` would
+    /// otherwise wrap or saturate it. Any number is within a float or
+    /// bool type.
+    ///
+    /// # Arguments
+    ///
+    /// * `ty` - The type
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for a number outside the type's range.
+    pub fn within(self, ty: NumType) -> Result<(), String> {
+        if !ty.prim.is_int() {
+            return Ok(());
+        }
+        let (lo, hi) = ty.prim.range();
+        let inside = match self.raw {
+            Raw::Int(n) => (lo..=hi).contains(&n),
+            Raw::Float(x) => {
+                let x = x.trunc();
+                x >= lo as f64 && x <= hi as f64
+            }
+            Raw::Bool(_) => true,
+        };
+        match inside {
+            true => Ok(()),
+            false => Err(format!("{} doesn't fit in a {}", self, ty)),
+        }
+    }
+
     /// Give the number as an index, a whole number that isn't negative.
     ///
     /// # Returns
