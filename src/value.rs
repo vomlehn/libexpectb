@@ -2721,9 +2721,14 @@ fn resolve_piece(piece: &mut Piece, r: &mut Resolver) -> Info {
                 }
                 // A constant outside the range of the type it is held as is
                 // an error now, as it would be when the script ran
+                // One that fits is checked to be one of the type, as a
+                // constant given a name declared with it is
                 if let (Type::Num(t), Some(n)) = (*ty, constant_number(x)) {
-                    if let Err(m) = n.within(t) {
-                        r.error(*l, &format!("as {}: {}", path.path, m));
+                    match n.within(t).and_then(|()| n.cast(t)) {
+                        Ok(n) => r.check_xtce_constant(path, n, *l),
+                        Err(m) => {
+                            r.error(*l, &format!("as {}: {}", path.path, m))
+                        }
                     }
                 }
                 resolve_as(x, *ty, *l, r)

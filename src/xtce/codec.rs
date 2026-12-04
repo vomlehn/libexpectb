@@ -302,10 +302,17 @@ impl Codec {
                             1 => u64::MAX,
                             _ => random(),
                         };
-                        Datum::Float(match e.bits {
+                        // Set raw, as only the bits matter here: a value
+                        // outside the field's valid range is one a packet
+                        // may still carry, and decoding it refuses it
+                        let x = match e.bits {
                             32 => f32::from_bits(bits as u32) as f64,
                             _ => f64::from_bits(bits),
-                        })
+                        };
+                        store
+                            .set_raw(*slot, Datum::Float(x))
+                            .map_err(|e| e.to_string())?;
+                        continue;
                     }
                     ("int", Encoding::Int(e)) => {
                         let ones = (1i128 << e.bits) - 1;
@@ -316,10 +323,16 @@ impl Codec {
                         };
                         // A signed field's top bit is its sign
                         let top = 1i128 << (e.bits - 1);
-                        Datum::Int(match e.signed() && n & top != 0 {
+                        let n = match e.signed() && n & top != 0 {
                             true => n - (1i128 << e.bits),
                             false => n,
-                        })
+                        };
+                        // Set raw, as a float is, so that a valid range
+                        // doesn't stop the bits being found
+                        store
+                            .set_raw(*slot, Datum::Int(n))
+                            .map_err(|e| e.to_string())?;
+                        continue;
                     }
                     ("binary", Encoding::Binary(e)) => {
                         let n = match fixed {

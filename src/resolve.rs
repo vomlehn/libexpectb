@@ -214,8 +214,9 @@ pub struct SlotInfo {
     /// assigned to it is given
     pub declared: Option<Type>,
     /// The XTCE parameter type it was declared with, if any, which every
-    /// value assigned to it is checked to be one of
-    pub xtce_ty: Option<crate::xtce::XtceId>,
+    /// value assigned to it is checked to be one of: its index in the
+    /// resolver's table of them, where its path is, to name it in an error
+    pub xtce_ty: Option<usize>,
 }
 
 /// What an XTCE path after `:` names.
@@ -443,6 +444,9 @@ pub struct Resolver<'f> {
     crcs: Vec<Vec<(String, CrcParams)>>,
     /// Every slot, by number
     slots: Vec<SlotInfo>,
+    /// The XTCE parameter types names are declared with, which a slot's
+    /// xtce_ty indexes
+    xtce_types: Vec<crate::xtce::XtceRef>,
     /// For each loop around the current command, innermost last, the slot
     /// its value goes in if it is assigned
     loops: Vec<Option<usize>>,
@@ -515,6 +519,7 @@ impl<'f> Resolver<'f> {
             frames: vec![Vec::new()],
             crcs: vec![Vec::new()],
             slots: Vec::new(),
+            xtce_types: Vec::new(),
             loops: Vec::new(),
             functions,
             errors: Vec::new(),
@@ -752,12 +757,14 @@ impl<'f> Resolver<'f> {
     ///
     /// # Arguments
     ///
-    /// * `x` - The type, resolved
-    /// * `n` - The constant, given the type a script holds the type as
+    /// * `x`    - The type, resolved
+    /// * `n`    - The constant, given the type a script holds the type as
+    /// * `line` - The line of the assignment
     pub fn check_xtce_constant(
         &mut self,
         x: &crate::xtce::XtceRef,
         n: crate::expr::Num,
+        line: usize,
     ) {
         let Some(xtce) = self.xtce else {
             return;
@@ -765,7 +772,7 @@ impl<'f> Resolver<'f> {
         let value = crate::xtce::XtceValue::Num(n);
         if let Err(message) = xtce.check_value(x.id, 1, &mut |_| value) {
             self.error(
-                x.line,
+                line,
                 &format!("{} isn't one of {}: {}", n, x.path, message),
             );
         }
@@ -805,13 +812,29 @@ impl<'f> Resolver<'f> {
     /// # Arguments
     ///
     /// * `slot` - The name's slot
-    /// * `ty`   - The type's handle, or None
+    /// * `ty`   - The type, resolved, or None
     pub fn set_xtce_ty(
         &mut self,
         slot: usize,
-        ty: Option<crate::xtce::XtceId>,
+        ty: Option<crate::xtce::XtceRef>,
     ) {
-        self.slots[slot].xtce_ty = ty;
+        self.slots[slot].xtce_ty = ty.map(|ty| {
+            self.xtce_types.push(ty);
+            self.xtce_types.len() - 1
+        });
+    }
+
+    /// Give the XTCE parameter type a name was declared with.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - The name's slot
+    ///
+    /// # Returns
+    ///
+    /// The type, or None if it was declared with none.
+    pub fn xtce_ty(&self, slot: usize) -> Option<&crate::xtce::XtceRef> {
+        self.slots[slot].xtce_ty.map(|i| &self.xtce_types[i])
     }
 
     /// Give an XTCE container's name and its entries' names, for printing

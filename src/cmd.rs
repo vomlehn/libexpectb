@@ -4048,8 +4048,8 @@ pub struct Assign {
     decl: Option<XtceRef>,
     /// The XTCE parameter type the value stored is checked to be one of,
     /// once resolved: the assignment's own, or the one the name it
-    /// updates was declared with
-    xtce_check: Option<crate::xtce::XtceId>,
+    /// updates was declared with, whose path names it in an error
+    xtce_check: Option<XtceRef>,
 }
 
 impl Assign {
@@ -4170,30 +4170,31 @@ impl Assign {
     fn check_xtce_value(
         &self,
         expectb: &mut Expectb,
-        ty: crate::xtce::XtceId,
+        ty: &XtceRef,
     ) -> Result<(), ExpectbExecutorError> {
         let line = self.target.line;
         let xtce = expectb.take_xtce(line)?;
         let result = match expectb.value(self.target.slot) {
             Value::Num(n) => {
                 let n = *n;
-                xtce.check_value(ty, 1, &mut |_| XtceValue::Num(n))
+                xtce.check_value(ty.id, 1, &mut |_| XtceValue::Num(n))
             }
-            Value::Array(a) => xtce.check_value(ty, a.data.len(), &mut |i| {
-                XtceValue::Num(a.data[i])
-            }),
+            Value::Array(a) => {
+                xtce.check_value(ty.id, a.data.len(), &mut |i| {
+                    XtceValue::Num(a.data[i])
+                })
+            }
             Value::Bytes(b) => {
-                xtce.check_value(ty, 1, &mut |_| XtceValue::Bytes(b))
+                xtce.check_value(ty.id, 1, &mut |_| XtceValue::Bytes(b))
             }
             // A value of another kind, such as nomatch, isn't checked
             _ => Ok(()),
         };
         expectb.put_xtce(xtce);
         result.map_err(|m| {
-            let path = self.decl.as_ref().map_or("", |d| d.path.as_str());
             ExpectbExecutorError::AtLine(
                 line,
-                format!("{} isn't a value of {}: {}", self.target, path, m),
+                format!("{} isn't a value of {}: {}", self.target, ty.path, m),
             )
         })
     }
@@ -4432,7 +4433,7 @@ impl Cmd for Assign {
         expectb: &mut Expectb,
     ) -> Result<bool, ExpectbExecutorError> {
         let ended = self.execute_source(expectb)?;
-        if let Some(ty) = self.xtce_check {
+        if let Some(ty) = &self.xtce_check {
             self.check_xtce_value(expectb, ty)?;
         }
         // A value of a container's type, but for one its fields built, is
@@ -4480,7 +4481,7 @@ impl Cmd for Assign {
                             XtceType::Bytes(_) => Some(Type::Bytes),
                             XtceType::Aggregate(_) => None,
                         };
-                        self.xtce_check = Some(decl.id);
+                        self.xtce_check = Some(decl.clone());
                     }
                     None => {}
                 }
@@ -4502,7 +4503,7 @@ impl Cmd for Assign {
             None => self.ty,
         };
         if let Some(slot) = existing {
-            self.xtce_check = r.slot(slot).xtce_ty;
+            self.xtce_check = r.xtce_ty(slot).cloned();
         }
         self.store_ty = declared;
         let container_ty = match declared {
@@ -4520,10 +4521,10 @@ impl Cmd for Assign {
                 // for an XTCE parameter type, that it is one of it
                 if let Some(Type::Num(t)) = declared {
                     let n = constant_fitting(r, v, Some(t));
-                    if let (Some(decl), Some(_), Some(n)) =
-                        (&self.decl, self.xtce_check, n)
-                    {
-                        r.check_xtce_constant(decl, n);
+                    // The type is this assignment's own, or the one the
+                    // name it updates was declared with
+                    if let (Some(x), Some(n)) = (&self.xtce_check, n) {
+                        r.check_xtce_constant(x, n, v.line);
                     }
                 } else if declared.is_none() {
                     constant_fitting(r, v, None);
@@ -4658,7 +4659,7 @@ impl Cmd for Assign {
                 r.bind_new(&mut self.target, ty, max_len, how);
                 r.set_slot_type(self.target.slot, vty);
                 r.set_declared(self.target.slot, self.ty);
-                r.set_xtce_ty(self.target.slot, self.xtce_check);
+                r.set_xtce_ty(self.target.slot, self.xtce_check.clone());
             }
         }
     }
