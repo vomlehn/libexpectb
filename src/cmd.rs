@@ -4224,7 +4224,9 @@ impl Assign {
     ///
     /// # Errors
     ///
-    /// Returns an error if there is no XTCE.
+    /// Returns an error if there is no XTCE, or the container uses
+    /// something expectb's XTCE can't handle, so the bytes can't be
+    /// checked.
     fn check_container(
         &self,
         expectb: &mut Expectb,
@@ -4238,12 +4240,13 @@ impl Assign {
             expectb.put_scratch(scratch);
             return Ok(());
         }
-        let result = expectb.take_xtce(self.target.line).map(|mut xtce| {
+        let line = self.target.line;
+        let result = expectb.take_xtce(line).and_then(|mut xtce| {
             let checked = xtce.check(container, &scratch);
             expectb.put_xtce(xtce);
-            checked
+            crate::decodes(checked, line)
         });
-        if let Ok(Err(_)) = result {
+        if let Ok(false) = result {
             let truncated = expectb.is_truncated(slot);
             expectb.store_bytes(slot, BytesKind::NoMatch, &scratch);
             expectb.set_truncated(slot, truncated);

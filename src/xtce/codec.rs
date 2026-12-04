@@ -364,6 +364,14 @@ impl Codec {
                         };
                         Datum::Str(&text)
                     }
+                    // Calibrated values are outside expectb's scope
+                    (kind, _) if vt.model().calibrator.is_some() => {
+                        return Err(format!(
+                            "a calibrated {} field isn't supported in a \
+                             pattern",
+                            kind
+                        ))
+                    }
                     (kind, _) => {
                         return Err(format!(
                             "a {} field isn't supported in a pattern",
@@ -722,6 +730,14 @@ fn script_type(vt: &model::VType) -> Result<XtceType, String> {
         ("binary", Encoding::Binary(e)) => {
             Ok(XtceType::Bytes((e.bits as usize).div_ceil(8)))
         }
+        // A physical value, made from what is sent by a calibrator, isn't
+        // one expectb works with: it is for lower protocol layers, which
+        // exchange values as they are sent
+        (kind, _) if vt.calibrator.is_some() => Err(format!(
+            "{}: a calibrated {} parameter isn't supported: expectb works \
+             with values as they are sent, not physical ones",
+            vt.key, kind
+        )),
         (kind, _) => Err(format!(
             "{}: a {} parameter isn't supported yet",
             vt.key, kind
@@ -744,6 +760,14 @@ fn script_type(vt: &model::VType) -> Result<XtceType, String> {
 /// The error.
 fn codec_error(mission: &Mission, error: &RunError) -> XtceError {
     match error {
+        // A custom algorithm needs a function expectb has no way to give
+        RunError::Packet(e) if e.kind() == "NoAlgorithm" => {
+            XtceError::unsupported(format_args!(
+                "the custom algorithm {} needs a function, which expectb \
+                 can't supply",
+                mission.field_name(e)
+            ))
+        }
         // The error holds the field's number, looked up in the mission,
         // as Mission::describe does, but written in place
         RunError::Packet(e) => XtceError::new(format_args!(
@@ -751,6 +775,7 @@ fn codec_error(mission: &Mission, error: &RunError) -> XtceError {
             mission.field_name(e),
             e.error
         )),
+        RunError::Unsupported(_) => XtceError::unsupported(error),
         other => XtceError::new(other),
     }
 }

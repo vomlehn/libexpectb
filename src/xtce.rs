@@ -70,6 +70,10 @@ pub struct XtceError {
     text: [u8; XTCE_ERROR_MAX],
     /// How many bytes of `text` are used
     len: usize,
+    /// True if the bytes or value use something expectb's XTCE can't
+    /// handle, such as a custom algorithm, rather than not being what was
+    /// asked for: an error, not a `nomatch`
+    unsupported: bool,
 }
 
 impl XtceError {
@@ -87,10 +91,40 @@ impl XtceError {
         let mut error = XtceError {
             text: [0; XTCE_ERROR_MAX],
             len: 0,
+            unsupported: false,
         };
         // A full buffer stops writing, which isn't an error here
         let _ = write!(error, "{}", what);
         error
+    }
+
+    /// Make an error saying that something expectb's XTCE can't handle
+    /// was met, such as a custom algorithm, so that what was checked
+    /// can't be said to be, or not to be, what was asked for.
+    ///
+    /// # Arguments
+    ///
+    /// * `what` - What it displays
+    ///
+    /// # Returns
+    ///
+    /// The error.
+    pub fn unsupported(what: impl std::fmt::Display) -> XtceError {
+        XtceError {
+            unsupported: true,
+            ..XtceError::new(what)
+        }
+    }
+
+    /// Say whether the error is that something expectb's XTCE can't
+    /// handle was met, rather than that bytes or a value weren't what was
+    /// asked for.
+    ///
+    /// # Returns
+    ///
+    /// True if it is.
+    pub fn is_unsupported(&self) -> bool {
+        self.unsupported
     }
 
     /// Give the error's text.

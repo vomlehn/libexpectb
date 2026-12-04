@@ -1362,16 +1362,17 @@ impl Expectb {
     ///
     /// # Errors
     ///
-    /// Returns an error if the script has no XTCE to check with.
+    /// Returns an error if the script has no XTCE to check with, or the
+    /// container uses something expectb's XTCE can't handle.
     pub(crate) fn captured_decodes(
         &mut self,
         container: crate::xtce::XtceId,
         line: usize,
     ) -> Result<bool, ExpectbExecutorError> {
         let mut xtce = self.take_xtce(line)?;
-        let decodes = xtce.check(container, &self.capture).is_ok();
+        let checked = xtce.check(container, &self.capture);
         self.put_xtce(xtce);
-        Ok(decodes)
+        decodes(checked, line)
     }
 
     pub(crate) fn end_capture(&mut self) {
@@ -2858,6 +2859,38 @@ impl Expectb {
     /// Non-zero if each command is printed as it is executed.
     pub fn verbose(&self) -> u8 {
         self.verbose
+    }
+}
+
+/// Say what checking bytes against an XTCE container came to: that they
+/// are it, that they aren't, or, where the container uses something
+/// expectb's XTCE can't handle, such as a custom algorithm, an error, as
+/// bytes that can't be checked are neither.
+///
+/// # Arguments
+///
+/// * `checked` - What the check gave
+/// * `line`    - The line of the command, for an error
+///
+/// # Returns
+///
+/// True if the bytes are the container, false if they aren't.
+///
+/// # Errors
+///
+/// Returns an error, saying what isn't supported, if they can't be
+/// checked.
+pub(crate) fn decodes(
+    checked: Result<(), crate::xtce::XtceError>,
+    line: usize,
+) -> Result<bool, ExpectbExecutorError> {
+    match checked {
+        Ok(()) => Ok(true),
+        Err(e) if e.is_unsupported() => Err(ExpectbExecutorError::AtLine(
+            line,
+            format!("the packet can't be checked: {}", e),
+        )),
+        Err(_) => Ok(false),
     }
 }
 
