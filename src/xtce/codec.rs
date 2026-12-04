@@ -836,8 +836,12 @@ fn int_prim(
 ///
 /// # Errors
 ///
-/// Returns a message for a string that isn't UTF-8 text.
-fn to_datum<'v>(kind: &str, value: XtceValue<'v>) -> Result<Datum<'v>, String> {
+/// Returns `SetError::Kind` for a string that isn't UTF-8 text, which
+/// isn't a value of a string's kind.
+fn to_datum<'v>(
+    kind: &str,
+    value: XtceValue<'v>,
+) -> Result<Datum<'v>, SetError> {
     Ok(match value {
         XtceValue::Num(n) => match (n.kind, n.raw) {
             (NumKind::Typed(t), Raw::Bool(b)) if t.prim == Prim::Bool => {
@@ -850,7 +854,7 @@ fn to_datum<'v>(kind: &str, value: XtceValue<'v>) -> Result<Datum<'v>, String> {
         },
         XtceValue::Bytes(b) if kind == "string" => Datum::Str(
             std::str::from_utf8(b)
-                .map_err(|_| "a string is UTF-8 text".to_string())?,
+                .map_err(|_| SetError::Kind { want: "string" })?,
         ),
         XtceValue::Bytes(b) => Datum::Binary(b),
     })
@@ -1024,7 +1028,7 @@ impl Xtce for Codec {
             .encode_from(
                 ty,
                 count,
-                &mut |i| to_datum(kind, value(i)).map_err(SetError::Encode),
+                &mut |i| to_datum(kind, value(i)),
                 space,
                 out,
             )
@@ -1089,7 +1093,7 @@ impl Xtce for Codec {
         // The kind is borrowed from the mission, as copying it would
         // allocate each time a parameter is set
         let ty = self.mission.slot_type(slot);
-        let datum = to_datum(ty.kind(), value)?;
+        let datum = to_datum(ty.kind(), value).map_err(XtceError::new)?;
         self.store.set(slot, datum).map_err(XtceError::new)
     }
 
