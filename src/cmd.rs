@@ -1576,6 +1576,7 @@ impl Expect {
                 expectb,
                 &self.compiled.pattern,
                 self.options.line,
+                self.options.peek,
             )? {
                 Settled::Kept => BytesKind::Bytes,
                 Settled::Lost => BytesKind::NoMatch,
@@ -1656,7 +1657,12 @@ impl Cmd for Expect {
         if outcome.winner.is_none() {
             return Err(self.failure(expectb, &outcome));
         }
-        match settle(expectb, &self.compiled.pattern, self.options.line)? {
+        match settle(
+            expectb,
+            &self.compiled.pattern,
+            self.options.line,
+            self.options.peek,
+        )? {
             Settled::Kept => Ok(false),
             Settled::Lost => Err(self.failure(expectb, &outcome)),
             Settled::Cut => Err(self.failure(
@@ -1991,7 +1997,8 @@ enum Settled {
 
 /// Settle what a winning pattern matched: for an XTCE container whose
 /// size varies, read the rest of its packet after the prefix; then, for
-/// any container, check that the packet decodes as one. What it matched
+/// any container, check that the packet decodes as one; then drop what
+/// is left of a datagram. What it matched
 /// must have been captured.
 ///
 /// # Arguments
@@ -1999,6 +2006,8 @@ enum Settled {
 /// * `expectb` - The running script
 /// * `pattern` - The pattern that won
 /// * `line`    - The line of the command, for an error
+/// * `peek`    - True if the command peeks, leaving the rest of a
+///               datagram for the next command
 ///
 /// # Returns
 ///
@@ -2011,6 +2020,7 @@ fn settle(
     expectb: &mut Expectb,
     pattern: &Pattern,
     line: usize,
+    peek: bool,
 ) -> Result<Settled, ExpectbExecutorError> {
     if let Some((container, most)) = pattern.varying_container() {
         match expectb.take_measured(container, most, line)? {
@@ -2019,12 +2029,17 @@ fn settle(
             crate::Measured::Cut => return Ok(Settled::Cut),
         }
     }
-    match pattern.container() {
+    let settled = match pattern.container() {
         Some(container) if !expectb.captured_decodes(container, line)? => {
-            Ok(Settled::Lost)
+            Settled::Lost
         }
-        _ => Ok(Settled::Kept),
+        _ => Settled::Kept,
+    };
+    // The command is over with this datagram, unless it peeked
+    if !peek {
+        expectb.end_datagram();
     }
+    Ok(settled)
 }
 
 /// Warn of a match with more than one try of an XTCE container, any of
@@ -4956,7 +4971,12 @@ fn run_clauses(
     let mut winner = outcome.winner;
     let mut cut_short = outcome.cut_short;
     if let Some(horn) = winner {
-        match settle(expectb, &horns.at(horn).pattern, options.line)? {
+        match settle(
+            expectb,
+            &horns.at(horn).pattern,
+            options.line,
+            options.peek,
+        )? {
             Settled::Kept => {}
             Settled::Lost => winner = None,
             Settled::Cut => (winner, cut_short) = (None, true),

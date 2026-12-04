@@ -2317,6 +2317,15 @@ impl Expectb {
         }
     }
 
+    /// End a command's use of a datagram: drop what is left of it, as a
+    /// datagram is one packet and the next command starts at the next
+    /// one. On input that isn't read in messages, nothing is dropped.
+    pub(crate) fn end_datagram(&mut self) {
+        if self.io.messages() {
+            self.buffer.discard();
+        }
+    }
+
     /// Take bytes from the input that has come and not been used, adding
     /// them to the capture.
     ///
@@ -2587,6 +2596,13 @@ impl Expectb {
             self.start_capture(keep);
         }
         let outcome = self.match_input(prog, options, keep.overrun);
+        // With no winner, the command is over; a winner's is once its
+        // match is settled
+        if !options.peek
+            && matches!(&outcome, Ok(o) if o.winner.is_none() && !o.cut_short)
+        {
+            self.end_datagram();
+        }
         if options.peek && matches!(&outcome, Ok(o) if o.winner.is_some()) {
             self.buffer.unread(&self.capture);
         }
@@ -2606,7 +2622,8 @@ impl Expectb {
     ///
     /// Every byte that some thread advanced over is consumed. The byte
     /// that decided the command by failing every thread, and the rest of
-    /// the read after it, are left for the next command.
+    /// the read after it, are left for the next command; for a datagram,
+    /// run_matcher() and settle() then drop the rest of it.
     ///
     /// # Arguments
     ///
@@ -3220,6 +3237,49 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(b.recv(&mut buf).unwrap(), 4);
         assert_eq!(&buf[..4], b"kept");
+    }
+
+    #[test]
+    fn test_match_drops_the_datagram() {
+        use std::os::unix::io::AsRawFd;
+        // An anchored match that fails on a datagram drops all of it, so
+        // the next match starts at the next datagram, not inside this one
+        let (a, b) = udp_pair();
+        b.send(b"PING").unwrap();
+        b.send(b"PONG").unwrap();
+        let ending = run_on_fd(
+            "config timeout = 1; \
+             $a = expect ^\"PONG\"; \
+             if $a != nomatch { exit failure; } \
+             expect ^\"PONG\"; exit success;",
+            a.as_raw_fd(),
+        );
+        assert!(matches!(&ending, Ok(e) if e.success()), "{:?}", ending);
+        // A match that succeeds drops the rest of its datagram too, so a
+        // second piece of it isn't found; $ needs the whole datagram
+        b.send(b"PING").unwrap();
+        b.send(b"NG").unwrap();
+        let ending = run_on_fd(
+            "config timeout = 1; expect ^\"PI\"; \
+             $a = expect ^\"NG\"$; exit success;",
+            a.as_raw_fd(),
+        );
+        assert!(matches!(&ending, Ok(e) if e.success()), "{:?}", ending);
+        b.send(b"PINGS").unwrap();
+        let ending = run_on_fd(
+            "config timeout = 1; $a = expect ^\"PING\"$; \
+             if $a != nomatch { exit failure; } exit success;",
+            a.as_raw_fd(),
+        );
+        assert!(matches!(&ending, Ok(e) if e.success()), "{:?}", ending);
+        // peek leaves the datagram whole
+        b.send(b"PING").unwrap();
+        let ending = run_on_fd(
+            "config timeout = 1; expect peek ^\"PI\"; \
+             expect ^\"PING\"$; exit success;",
+            a.as_raw_fd(),
+        );
+        assert!(matches!(&ending, Ok(e) if e.success()), "{:?}", ending);
     }
 
     #[test]

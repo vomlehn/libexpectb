@@ -64,6 +64,12 @@ impl Buffer {
         }
     }
 
+    /// Mark every unused byte as used, dropping them: the rest of a
+    /// datagram a command failed to match.
+    pub fn discard(&mut self) {
+        self.head = self.tail;
+    }
+
     /// Give back bytes that were advanced over, so that they are looked at
     /// again: the bytes after the end of a match, which the next command
     /// should see.
