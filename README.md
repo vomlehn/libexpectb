@@ -96,9 +96,10 @@ dual licensed as above, without any additional terms or conditions.
       supplied.
     - `tcsxtce-parse`: a tcs-xtce checkout beside expectb's,
       `../tcs-xtce`; not supplied.
-    - `tcscrc`, the TCS software's CRCs, whose catalogue gives the CRC
-      presets: [tcscrc](https://github.com/vomlehn/tcscrc), from
-      crates.io; Cargo fetches it.
+    - `tcscrc`, CRC software, a Rust library with C/C++ and Python
+      bridges, whose catalogue gives the CRC presets:
+      [tcscrc](https://github.com/vomlehn/tcscrc), from crates.io; Cargo
+      fetches it.
     - `dns-lookup`, `lalrpop-util`, `libc`, `nix`, `num-traits`,
       `termios` and `thiserror`, and `lalrpop` to build: crates.io; Cargo
       fetches them.
