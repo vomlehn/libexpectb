@@ -8,6 +8,8 @@
      NameType    32 bits   a string of four bytes
      ArrType     48 bits   an array of three CountTypes
      AttType     32 bits   an aggregate of two CountTypes, x and y
+     AttsType    64 bits   an array of two AttTypes
+     Atts        a parameter of AttsType
      CalType      8 bits   a calibrated float, a count of eighths
      SquareType   8 bits   a calibrated float, the square of what is
                            sent, whose calibrator has no inverse
@@ -59,6 +61,18 @@
           <Member name="y" typeRef="CountType"/>
         </MemberList>
       </AggregateParameterType>
+      <ArrayParameterType name="AttsType" arrayTypeRef="AttType">
+        <DimensionList>
+          <Dimension>
+            <StartingIndex>
+              <FixedValue>0</FixedValue>
+            </StartingIndex>
+            <EndingIndex>
+              <FixedValue>1</FixedValue>
+            </EndingIndex>
+          </Dimension>
+        </DimensionList>
+      </ArrayParameterType>
       <FloatParameterType name="CalType">
         <IntegerDataEncoding sizeInBits="8">
           <DefaultCalibrator>
@@ -80,6 +94,7 @@
     </ParameterTypeSet>
     <ParameterSet>
       <Parameter name="Count" parameterTypeRef="CountType"/>
+      <Parameter name="Atts" parameterTypeRef="AttsType"/>
       <Parameter name="Fine" parameterTypeRef="CalType"/>
       <Parameter name="Square" parameterTypeRef="SquareType"/>
     </ParameterSet>

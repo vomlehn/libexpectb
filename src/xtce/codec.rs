@@ -266,27 +266,14 @@ impl Codec {
         let variants =
             labels.iter().map(Vec::len).max().unwrap_or(0).max(PACKINGS);
         // In a container laid out by its data, the arrays whose count may
-        // vary, each as the places in slots of its elements
-        let arrays: Vec<Vec<usize>> = match self.static_bits(node)?.1 {
-            true => Vec::new(),
-            false => {
-                let mut arrays: Vec<(&str, Vec<usize>)> = Vec::new();
-                for (i, slot) in slots.iter().enumerate() {
-                    let path = self.mission.path_of_slot(*slot);
-                    let Some(at) = path
-                        .strip_suffix(']')
-                        .and_then(|p| p.rfind('[').map(|at| &path[..at]))
-                    else {
-                        continue;
-                    };
-                    match arrays.last_mut() {
-                        Some((a, elements)) if *a == at => elements.push(i),
-                        _ => arrays.push((at, vec![i])),
-                    }
-                }
-                arrays.into_iter().map(|(_, e)| e).collect()
-            }
-        };
+        // vary, as a repeated entry's copies are, each as its scalars'
+        // places in slots with the element each is of, and how many
+        // elements it has
+        let arrays: Vec<(Vec<(usize, usize)>, usize)> =
+            match self.static_bits(node)?.1 {
+                true => Vec::new(),
+                false => self.varying_arrays(slots),
+            };
         // Pack the container the k-th time, with a field whose size varies
         // at most `longest` bytes, each array whose count varies given
         // only as many elements as `counts` says, and, if `ranged`, each
@@ -299,12 +286,12 @@ impl Codec {
             let mut store = self.mission.store();
             for (i, (slot, labels)) in slots.iter().zip(&labels).enumerate() {
                 // An element past its array's count this time is left out
-                let past = arrays.iter().zip(counts).any(|(elements, n)| {
-                    elements
-                        .iter()
-                        .position(|e| *e == i)
-                        .is_some_and(|p| p >= *n)
-                });
+                let past =
+                    arrays.iter().zip(counts).any(|((scalars, _), n)| {
+                        scalars
+                            .iter()
+                            .any(|(at, element)| *at == i && element >= n)
+                    });
                 if past {
                     continue;
                 }
@@ -457,30 +444,35 @@ impl Codec {
         // Pack the k-th time with each array given as many elements as
         // `counts` says; if that doesn't pack, as when a count another
         // field gives differs, with every choice of counts, the values
-        // drawn at random and then in their valid ranges
+        // drawn at random and then in their valid ranges. If none packs,
+        // the error is that of the last choice, which gives each array
+        // all its elements, rather than of the first, which may give it
+        // none and so fail only for that
         let choices: usize =
-            arrays.iter().map(|e| e.len() + 1).product::<usize>();
+            arrays.iter().map(|(_, n)| n + 1).product::<usize>();
         let pack_any = |k: usize, longest: usize, counts: &[usize]| {
             let first = pack(k, longest, counts, false);
             if first.is_ok() || arrays.is_empty() {
                 return first;
             }
+            let mut last = first;
             for ranged in [false, true] {
                 for mut choice in 0..choices.min(MOST_CHOICES) {
                     let counts: Vec<usize> = arrays
                         .iter()
                         .map(|e| {
-                            let n = choice % (e.len() + 1);
-                            choice /= e.len() + 1;
+                            let n = choice % (e.1 + 1);
+                            choice /= e.1 + 1;
                             n
                         })
                         .collect();
-                    if let Ok(bytes) = pack(k, longest, &counts, ranged) {
-                        return Ok(bytes);
+                    match pack(k, longest, &counts, ranged) {
+                        Ok(bytes) => return Ok(bytes),
+                        Err(e) => last = Err(e),
                     }
                 }
             }
-            first
+            last
         };
         let none = vec![0; arrays.len()];
         let longest = match varying {
@@ -500,17 +492,63 @@ impl Codec {
                     .enumerate()
                     .map(|(a, elements)| match k {
                         0 => 0,
-                        1 => elements.len(),
+                        1 => elements.1,
                         _ => {
                             mix(((k as u64) << 32) | (a as u64 | 1 << 31))
                                 as usize
-                                % (elements.len() + 1)
+                                % (elements.1 + 1)
                         }
                     })
                     .collect();
                 pack_any(k, longest, &counts)
             })
             .collect()
+    }
+
+    /// Group the scalars of a container's arrays by array, as those of the
+    /// elements of an array of numbers, `Points[2]`, or of the copies of a
+    /// repeated container, `Pair[1].PairB`, whose count may vary.
+    ///
+    /// # Arguments
+    ///
+    /// * `slots` - The container's scalars
+    ///
+    /// # Returns
+    ///
+    /// Each array, as its scalars' places in slots with the element each
+    /// is of, and how many elements it has.
+    fn varying_arrays(
+        &self,
+        slots: &[SlotId],
+    ) -> Vec<(Vec<(usize, usize)>, usize)> {
+        // Each array: its path, its scalars, how many elements it has, and
+        // the index the XTCE gives its latest, as a subset's start from 2
+        let mut arrays: Vec<(&str, Vec<(usize, usize)>, usize, &str)> =
+            Vec::new();
+        for (i, slot) in slots.iter().enumerate() {
+            let path = self.mission.path_of_slot(*slot);
+            // The first index after the entry's name is the element's
+            let name = path.rfind(['/', '#']).map_or(0, |at| at + 1);
+            let Some(open) = path[name..].find('[').map(|at| name + at) else {
+                continue;
+            };
+            let Some((index, _)) = path[open + 1..].split_once(']') else {
+                continue;
+            };
+            let array = &path[..open];
+            // Elements are counted in the order they come, from 0
+            match arrays.last_mut() {
+                Some((a, scalars, n, last)) if *a == array => {
+                    if *last != index {
+                        *n += 1;
+                        *last = index;
+                    }
+                    scalars.push((i, *n - 1));
+                }
+                _ => arrays.push((array, vec![(i, 0)], 1, index)),
+            }
+        }
+        arrays.into_iter().map(|(_, s, n, _)| (s, n)).collect()
     }
 
     /// Say how much of a container is laid out the same whatever its data:
@@ -931,6 +969,21 @@ impl Codec {
             _ => self.shape(&format!("{}{}", path, g), members),
         };
         if groups.iter().all(|(g, _)| g.starts_with('[')) {
+            // An array of aggregates, as the copies of a container an
+            // entry repeats, is an aggregate whose members are its
+            // elements, named [0], [1] and so on
+            let parts = groups
+                .iter()
+                .map(|(g, members)| Ok((g.clone(), part(g, members)?)))
+                .collect::<Result<Vec<(String, XtceType)>, String>>()?;
+            if parts
+                .iter()
+                .all(|(_, t)| matches!(t, XtceType::Aggregate(_)))
+            {
+                return Ok(XtceType::Aggregate(
+                    self.handle(Handle::Aggregate(parts)),
+                ));
+            }
             let mut elem = None;
             for (g, members) in &groups {
                 match part(g, members)? {
@@ -1116,7 +1169,13 @@ fn codec_error(mission: &Mission, error: &RunError) -> XtceError {
             e.error
         )),
         RunError::Unsupported(_) => XtceError::unsupported(error),
-        other => XtceError::new(other),
+        // Any other names its fields, as the mission describes it
+        other => {
+            let mut e = XtceError::new("");
+            // A full buffer stops writing, which isn't an error here
+            let _ = mission.write_error(other, &mut e);
+            e
+        }
     }
 }
 
@@ -1707,9 +1766,9 @@ impl Xtce for Codec {
         {
             return Ok(value);
         }
-        // An element of an array past the count the packet gives isn't
-        // in it
-        match self.mission.path_of_slot(slot).ends_with(']') {
+        // An element of an array past the count the packet gives, or a
+        // member of one, as a copy of a repeated container, isn't in it
+        match self.mission.path_of_slot(slot).contains('[') {
             true => Err(XtceError::absent("it isn't in the packet")),
             false => Err(XtceError::from("it has no value")),
         }
@@ -2485,6 +2544,19 @@ mod tests {
             let e = run_typed(script).expect_err(script);
             assert!(e.contains(message), "{}: {}", script, e);
         }
+    }
+
+    #[test]
+    fn test_arrays_of_aggregates() {
+        // An array of aggregates is set and read by element and member,
+        // and an element whole by its members
+        let sent = run_typed(
+            "${/SC/Atts[0]} = { x = 1; y = 2; }; \
+             ${/SC/Atts[1].x} = 3; ${/SC/Atts[1].y} = 4; \
+             send ${/SC/Atts[0].y} ${/SC/Atts[1].x};",
+        )
+        .unwrap();
+        assert_eq!(sent, vec![0, 2, 0, 3]);
     }
 
     #[test]

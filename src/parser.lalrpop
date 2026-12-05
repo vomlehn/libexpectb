@@ -245,37 +245,56 @@ XtceRef: XtceRef = {
 // The block of a pack: each entry of the container, by the name the
 // container gives it, and its value
 PackEntry: Vec<(XtceRef, crate::value::ValueExpr)> = {
-    <loc:@L> <name:Id> Equals <vloc:@L> <items:Items> Semicolon=>? {
-        let name = match name { Tok::Id(n)=>n, _=>unreachable!() };
-        Ok(vec![(XtceRef::new(name, loc.lineno()), value(items, vloc)?)])
+    // An entry, or a member or element of one, or a scalar's value as
+    // sent, by its path, as Count, Att.x, Pair[1].PairB or Delay.raw
+    <loc:@L> <path:PackPath> Equals <vloc:@L> <items:Items> Semicolon=>? {
+        Ok(vec![(XtceRef::new(&path, loc.lineno()), value(items, vloc)?)])
     },
-    // A member of an entry, or a scalar's value as sent, by a path, as
-    // Att.x or Delay.raw
-    <loc:@L> <name:Id> <steps:(Dot <Id>)+> Equals <vloc:@L> <items:Items>
-        Semicolon=>? {
+    // One that is an aggregate, by its members, each named by its path
+    // and their own, as Att.x
+    <path:PackPath> Equals LBrace <members:PackEntries> RBrace Semicolon=>{
+        members
+            .into_iter()
+            .map(|(m, v)| {
+                let path = format!("{}.{}", path, m.path);
+                (XtceRef::new(&path, m.line), v)
+            })
+            .collect()
+    },
+}
+
+// The path of an entry of a pack's block: its name, then the members and
+// elements in it, as Pair[1].PairB
+PackPath: String = {
+    <loc:@L> <name:Id> <steps:PackStep*>=>? {
         let mut path = match name {
             Tok::Id(n)=>n.to_string(),
             _=>unreachable!(),
         };
         for step in steps {
-            let Tok::Id(step) = step else { unreachable!() };
-            path.push('.');
-            path.push_str(step);
+            match step {
+                Tok::Id(member)=>{
+                    path.push('.');
+                    path.push_str(member);
+                }
+                Tok::Float(n)=>{
+                    let n = n.replace('_', "").parse::<usize>().map_err(|_| {
+                        invalid("an index is a whole number", loc.clone())
+                    })?;
+                    path.push_str(&format!("[{}]", n));
+                }
+                _=>unreachable!(),
+            }
         }
-        Ok(vec![(XtceRef::new(&path, loc.lineno()), value(items, vloc)?)])
+        Ok(path)
     },
-    // An entry that is an aggregate, by its members, each named by the
-    // entry's name and its own, as Att.x
-    <name:Id> Equals LBrace <members:PackEntries> RBrace Semicolon=>{
-        let name = match name { Tok::Id(n)=>n, _=>unreachable!() };
-        members
-            .into_iter()
-            .map(|(m, v)| {
-                let path = format!("{}.{}", name, m.path);
-                (XtceRef::new(&path, m.line), v)
-            })
-            .collect()
-    },
+}
+
+// A step of a pack entry's path: `.` and a member's name, or an index in
+// brackets
+PackStep: Tok<'input> = {
+    Dot <Id>,
+    LBracket <Float> RBracket,
 }
 
 // The entries of a block of fields, an aggregate's flattened into its

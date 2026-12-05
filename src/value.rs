@@ -1202,6 +1202,30 @@ impl ValueExpr {
         Ok(())
     }
 
+    /// Say whether the value is an XTCE field, or an aggregate of them,
+    /// that the packet it was read from doesn't hold, as an element past
+    /// the count the packet gives: each field of it is none.
+    ///
+    /// # Arguments
+    ///
+    /// * `expectb` - The running script
+    ///
+    /// # Returns
+    ///
+    /// True if it is.
+    fn is_absent(&self, expectb: &Expectb) -> bool {
+        match self.pieces.as_slice() {
+            [Piece::Member(.., slot)] => {
+                matches!(expectb.value(*slot), Value::NoneValue)
+            }
+            [Piece::Record(members, _)] => {
+                !members.is_empty()
+                    && members.iter().all(|(_, m)| m.is_absent(expectb))
+            }
+            _ => false,
+        }
+    }
+
     /// Write the value as print shows it: bytes in hex, numbers in
     /// decimal, and pieces joined as bytes.
     ///
@@ -1219,15 +1243,23 @@ impl ValueExpr {
         out: &mut dyn std::io::Write,
     ) -> Result<(), ExpectbExecutorError> {
         if let [Piece::Record(members, _)] = self.pieces.as_slice() {
-            out.write_all(b"{ ")?;
+            // An array of aggregates is shown as a list of them, as long
+            // as the packet made it
+            let list = members.iter().all(|(n, _)| n.starts_with('['));
+            out.write_all(if list { b"[" } else { b"{ " })?;
             for (i, (name, m)) in members.iter().enumerate() {
+                if list && m.is_absent(expectb) {
+                    break;
+                }
                 if i > 0 {
                     out.write_all(b", ")?;
                 }
-                write!(out, "{}: ", name)?;
+                if !list {
+                    write!(out, "{}: ", name)?;
+                }
                 m.write_shown(expectb, out)?;
             }
-            out.write_all(b" }")?;
+            out.write_all(if list { b"]" } else { b" }" })?;
             return Ok(());
         }
         if let [piece] = self.pieces.as_slice() {
@@ -2981,7 +3013,13 @@ fn whole_xtce(
             let members = members
                 .into_iter()
                 .map(|(name, _)| {
-                    let read = parts(format!("{}.{}", x.path, name));
+                    // An element of an array of aggregates, [0], follows
+                    // the array's path with no dot
+                    let path = match name.starts_with('[') {
+                        true => format!("{}{}", x.path, name),
+                        false => format!("{}.{}", x.path, name),
+                    };
+                    let read = parts(path);
                     (name, ValueExpr::at_line(vec![read], x.line))
                 })
                 .collect();
