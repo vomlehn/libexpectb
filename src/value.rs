@@ -945,13 +945,16 @@ impl ValueExpr {
     }
 
     /// Give each element of the value, which must be an array of a given
-    /// length, in turn, as a whole XTCE array is set.
+    /// length, or at most that if `fewer`, in turn, as a whole XTCE array
+    /// is set, and then each place past its end, up to that length, with
+    /// no value.
     ///
     /// # Arguments
     ///
     /// * `expectb` - The running script
-    /// * `len`     - The length it must have
-    /// * `f`       - Given each element's index and value
+    /// * `len`     - The length it must have, or the most if `fewer`
+    /// * `fewer`   - Whether it may have fewer elements
+    /// * `f`       - Given each place's index, and its element, if any
     ///
     /// # Errors
     ///
@@ -961,7 +964,8 @@ impl ValueExpr {
         &self,
         expectb: &Expectb,
         len: usize,
-        mut f: impl FnMut(usize, Num) -> Result<(), String>,
+        fewer: bool,
+        mut f: impl FnMut(usize, Option<Num>) -> Result<(), String>,
     ) -> Result<(), ExpectbExecutorError> {
         let not_array = || {
             at(
@@ -973,9 +977,12 @@ impl ValueExpr {
             return Err(not_array());
         };
         match eval(piece, expectb, self.line)? {
-            Ev::Array(a) if a.len == len => {
+            Ev::Array(a) if a.len == len || (fewer && a.len < len) => {
                 for i in 0..len {
-                    let n = a.get(i, expectb)?;
+                    let n = match i < a.len {
+                        true => Some(a.get(i, expectb)?),
+                        false => None,
+                    };
                     f(i, n).map_err(|m| at(self.line, m))?;
                 }
                 Ok(())
@@ -983,8 +990,10 @@ impl ValueExpr {
             Ev::Array(a) => Err(at(
                 self.line,
                 format!(
-                    "it has {} elements, so can't be given an array of {}",
-                    len, a.len
+                    "it has {}{} elements, so can't be given an array of {}",
+                    if fewer { "at most " } else { "" },
+                    len,
+                    a.len
                 ),
             )),
             _ => Err(not_array()),
@@ -1878,7 +1887,17 @@ pub(crate) fn eval<'a>(
         Piece::Array(ps, l) => Ev::Array(ArrayEv {
             src: ArraySrc::Written(ps),
             start: 0,
-            len: ps.len(),
+            // An XTCE array field's elements past the count its packet
+            // gives are none, and it ends before them
+            len: ps
+                .iter()
+                .take_while(|p| match p {
+                    Piece::Member(.., slot) => {
+                        !matches!(expectb.value(*slot), Value::NoneValue)
+                    }
+                    _ => true,
+                })
+                .count(),
             line: *l,
         }),
         Piece::Group(v) => match v.pieces.as_slice() {
@@ -3022,6 +3041,12 @@ fn decode_member(
             }
             Ok(crate::xtce::XtceValue::Bytes(b)) => {
                 expectb.store_bytes(slot, BytesKind::Bytes, b);
+                Ok(())
+            }
+            // An element past the count the packet gives is none, which
+            // ends the array it is read in
+            Err(m) if m.is_absent() => {
+                expectb.set_value(slot, Value::NoneValue);
                 Ok(())
             }
             Err(m) => Err(at(line, format!("{}.{}: {}", base, field.path, m))),

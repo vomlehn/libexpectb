@@ -21,7 +21,7 @@ use crate::xtce::{Measure, Xtce, XtceError, XtceId, XtceType, XtceValue};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tcsxtce_parse::dynxtce::{
     Datum, Measured, Mission, NodeId, RunError, Scratch, SetError, SlotId,
-    SpaceSystemId, Store, Type, ValueSpace,
+    Slots, SpaceSystemId, Store, Type, ValueSpace,
 };
 use tcsxtce_parse::model::{self, Encoding};
 use tcsxtce_parse::Buffer;
@@ -158,8 +158,9 @@ enum Handle {
     SpaceSystem(SpaceSystemId),
     /// An aggregate, used whole: each member's name and type
     Aggregate(Vec<(String, XtceType)>),
-    /// An array, used whole, by its elements
-    Array,
+    /// An array, used whole, by its elements, and whether its count may
+    /// vary, as one in a container laid out by its data may
+    Array(bool),
     /// A parameter type, by its place in the codec's types
     Type(usize),
 }
@@ -252,6 +253,9 @@ impl Codec {
         use tcsxtce_parse::compile::layout::fixed_bits;
         /// How many times the container is packed
         const PACKINGS: usize = 64;
+        /// The most choices of its arrays' counts a packing that fails is
+        /// tried again with
+        const MOST_CHOICES: usize = 256;
         let labels: Vec<Vec<i64>> = slots
             .iter()
             .map(|s| {
@@ -261,11 +265,49 @@ impl Codec {
             .collect();
         let variants =
             labels.iter().map(Vec::len).max().unwrap_or(0).max(PACKINGS);
+        // In a container laid out by its data, the arrays whose count may
+        // vary, each as the places in slots of its elements
+        let arrays: Vec<Vec<usize>> = match self.static_bits(node)?.1 {
+            true => Vec::new(),
+            false => {
+                let mut arrays: Vec<(&str, Vec<usize>)> = Vec::new();
+                for (i, slot) in slots.iter().enumerate() {
+                    let path = self.mission.path_of_slot(*slot);
+                    let Some(at) = path
+                        .strip_suffix(']')
+                        .and_then(|p| p.rfind('[').map(|at| &path[..at]))
+                    else {
+                        continue;
+                    };
+                    match arrays.last_mut() {
+                        Some((a, elements)) if *a == at => elements.push(i),
+                        _ => arrays.push((at, vec![i])),
+                    }
+                }
+                arrays.into_iter().map(|(_, e)| e).collect()
+            }
+        };
         // Pack the container the k-th time, with a field whose size varies
-        // at most `longest` bytes
-        let pack = |k: usize, longest: usize| -> Result<Vec<u8>, String> {
+        // at most `longest` bytes, each array whose count varies given
+        // only as many elements as `counts` says, and, if `ranged`, each
+        // integer one in its valid range, as one that is a count must be
+        let pack = |k: usize,
+                    longest: usize,
+                    counts: &[usize],
+                    ranged: bool|
+         -> Result<Vec<u8>, String> {
             let mut store = self.mission.store();
             for (i, (slot, labels)) in slots.iter().zip(&labels).enumerate() {
+                // An element past its array's count this time is left out
+                let past = arrays.iter().zip(counts).any(|(elements, n)| {
+                    elements
+                        .iter()
+                        .position(|e| *e == i)
+                        .is_some_and(|p| p >= *n)
+                });
+                if past {
+                    continue;
+                }
                 let vt = self.mission.slot_type(*slot);
                 let random = || mix(((k as u64) << 32) | i as u64);
                 // How long a field whose size varies is this time: none,
@@ -339,10 +381,20 @@ impl Codec {
                             false => n,
                         };
                         // Set raw, as a float is, so that a valid range
-                        // doesn't stop the bits being found
-                        store
-                            .set_raw(*slot, Datum::Int(n))
-                            .map_err(|e| e.to_string())?;
+                        // doesn't stop the bits being found; but a value
+                        // that counts others is read as it is, not raw,
+                        // so one in its valid range is set as it is
+                        match (ranged, vt.model().valid_range) {
+                            (true, Some((lo, hi)))
+                                if lo <= hi && !calibrated =>
+                            {
+                                let span = (hi - lo) as u64 + 1;
+                                let n = lo as i128 + (random() % span) as i128;
+                                store.set(*slot, Datum::Int(n))
+                            }
+                            _ => store.set_raw(*slot, Datum::Int(n)),
+                        }
+                        .map_err(|e| e.to_string())?;
                         continue;
                     }
                     ("binary", Encoding::Binary(e)) => {
@@ -402,15 +454,96 @@ impl Codec {
                 fixed_bits(self.mission.slot_type(**s).model()).is_none()
             })
             .count();
+        // Pack the k-th time with each array given as many elements as
+        // `counts` says; if that doesn't pack, as when a count another
+        // field gives differs, with every choice of counts, the values
+        // drawn at random and then in their valid ranges
+        let choices: usize =
+            arrays.iter().map(|e| e.len() + 1).product::<usize>();
+        let pack_any = |k: usize, longest: usize, counts: &[usize]| {
+            let first = pack(k, longest, counts, false);
+            if first.is_ok() || arrays.is_empty() {
+                return first;
+            }
+            for ranged in [false, true] {
+                for mut choice in 0..choices.min(MOST_CHOICES) {
+                    let counts: Vec<usize> = arrays
+                        .iter()
+                        .map(|e| {
+                            let n = choice % (e.len() + 1);
+                            choice /= e.len() + 1;
+                            n
+                        })
+                        .collect();
+                    if let Ok(bytes) = pack(k, longest, &counts, ranged) {
+                        return Ok(bytes);
+                    }
+                }
+            }
+            first
+        };
+        let none = vec![0; arrays.len()];
         let longest = match varying {
             0 => 0,
             n => {
-                let base = pack(0, 0)?.len();
+                let base = pack_any(0, 0, &none)?.len();
                 let most = self.mission.max_bytes(node).unwrap_or(base);
                 most.saturating_sub(base) / n
             }
         };
-        (0..variants).map(|k| pack(k, longest)).collect()
+        // Each array whose count varies is given none of its elements, all
+        // of them, then a count drawn at random
+        (0..variants)
+            .map(|k| {
+                let counts: Vec<usize> = arrays
+                    .iter()
+                    .enumerate()
+                    .map(|(a, elements)| match k {
+                        0 => 0,
+                        1 => elements.len(),
+                        _ => {
+                            mix(((k as u64) << 32) | (a as u64 | 1 << 31))
+                                as usize
+                                % (elements.len() + 1)
+                        }
+                    })
+                    .collect();
+                pack_any(k, longest, &counts)
+            })
+            .collect()
+    }
+
+    /// Say how much of a container is laid out the same whatever its data:
+    /// the bits from its start to the first item whose size or place
+    /// depends on a value, and whether that is all of it.
+    ///
+    /// # Arguments
+    ///
+    /// * `node` - The container
+    ///
+    /// # Returns
+    ///
+    /// The bits, and true if the whole container is laid out so.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if the container isn't in the model.
+    fn static_bits(&self, node: NodeId) -> Result<(i64, bool), String> {
+        use tcsxtce_parse::compile::layout::static_end;
+        let model = self.model_node(node)?;
+        let items = model.all_items(&self.mission.model().recs);
+        let start = match items.first() {
+            Some(model::Item::Mark(m)) => m.id,
+            _ => i64::MIN,
+        };
+        let mut bits = 0;
+        for k in 1..=items.len() {
+            match static_end(&items[..k], start, &self.mission.model().recs) {
+                Some((pos, _)) => bits = pos,
+                None => return Ok((bits, false)),
+            }
+        }
+        Ok((bits, true))
     }
 
     /// Give the value a container, or one it restricts, fixes a field to,
@@ -665,14 +798,49 @@ impl Codec {
         )
     }
 
+    /// Give a handle for an element of an array, as `Arr[i]`, by its place
+    /// among the elements sent, from 0: an array that is a subset of its
+    /// argument's, as one from index 2, has elements whose own paths
+    /// start from 2, and is read whole from 0, so an element is too.
+    ///
+    /// # Arguments
+    ///
+    /// * `path`  - The element's path, as the script names it
+    /// * `slots` - Gives the slots of the array's elements, by its path
+    ///
+    /// # Returns
+    ///
+    /// The handle and type, or None if the path isn't an element's past
+    /// a scalar array's.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for a type a script can't hold.
+    fn element(
+        &self,
+        path: &str,
+        slots: impl FnOnce(&str) -> Option<Slots>,
+    ) -> Option<Result<(XtceId, XtceType), String>> {
+        let (array, index) = path.strip_suffix(']')?.rsplit_once('[')?;
+        let index: usize = index.parse().ok()?;
+        let slots = slots(array)?;
+        // Each element a scalar, not an aggregate or array of its own
+        let tail = self.mission.path_of_slot(slots.get(0)?);
+        if !tail.ends_with(']') {
+            return None;
+        }
+        Some(self.slot_handle(slots.get(index)?))
+    }
+
     /// Give a handle for an aggregate or array used whole, from the slots
     /// of its scalars, whose paths, as `/T/Att.x` and `/T/Arr[0]`, give
     /// its shape.
     ///
     /// # Arguments
     ///
-    /// * `path`  - Its path, as the script names it
-    /// * `slots` - Its scalars' slots
+    /// * `path`   - Its path, as the script names it
+    /// * `slots`  - Its scalars' slots
+    /// * `varies` - Whether an array's count may vary
     ///
     /// # Returns
     ///
@@ -686,6 +854,7 @@ impl Codec {
         &self,
         path: &str,
         slots: &[SlotId],
+        varies: bool,
     ) -> Result<(XtceId, XtceType), String> {
         let first = slots
             .first()
@@ -709,7 +878,7 @@ impl Codec {
         let ty = self.shape(path, &scalars)?;
         let id = match ty {
             XtceType::Aggregate(id) => id,
-            _ => self.handle(Handle::Array),
+            _ => self.handle(Handle::Array(varies)),
         };
         Ok((id, ty))
     }
@@ -1148,7 +1317,7 @@ impl Xtce for Codec {
                 Ok(slots) if !slots.is_empty() => {
                     let slots: Vec<SlotId> =
                         (0..slots.len()).filter_map(|i| slots.get(i)).collect();
-                    self.whole(path, &slots)
+                    self.whole(path, &slots, false)
                 }
                 _ => self
                     .raw_handle(path, |p| self.mission.parameter(base, p).ok())
@@ -1306,6 +1475,12 @@ impl Xtce for Codec {
         name: &str,
     ) -> Result<(XtceId, XtceType), String> {
         let node = self.container_of(container)?;
+        // An element, by its place among those sent
+        if let Some(found) =
+            self.element(name, |p| self.mission.entry_slots(node, p).ok())
+        {
+            return found;
+        }
         match self.mission.entry(node, name) {
             Ok(slot) => self.slot_handle(slot),
             // An aggregate or array, used whole
@@ -1313,7 +1488,10 @@ impl Xtce for Codec {
                 Ok(slots) if !slots.is_empty() => {
                     let slots: Vec<SlotId> =
                         (0..slots.len()).filter_map(|i| slots.get(i)).collect();
-                    self.whole(name, &slots)
+                    // In a container laid out by its data, an array's
+                    // count may vary
+                    let varies = !self.static_bits(node)?.1;
+                    self.whole(name, &slots, varies)
                 }
                 _ => self
                     .raw_handle(name, |p| self.mission.entry(node, p).ok())
@@ -1344,6 +1522,21 @@ impl Xtce for Codec {
             false => self.store.set(slot, datum),
         }
         .map_err(XtceError::new)
+    }
+
+    fn count_varies(&self, array: XtceId) -> bool {
+        matches!(
+            locked(&self.handles).get(array.0),
+            Some(Handle::Array(true))
+        )
+    }
+
+    fn clear(&mut self, parameter: XtceId) -> Result<(), XtceError> {
+        let (slot, ..) = self
+            .parameter_of(parameter)
+            .ok_or(XtceError::from("not a parameter"))?;
+        self.store.clear(slot);
+        Ok(())
     }
 
     fn pack(
@@ -1412,21 +1605,8 @@ impl Xtce for Codec {
     /// fixed bits are found by packing it as pattern() does, with fields
     /// whose size varies given contents of different lengths.
     fn prefix(&self, container: XtceId) -> Result<Vec<(u8, u8)>, String> {
-        use tcsxtce_parse::compile::layout::static_end;
         let node = self.container_of(container)?;
-        let model = self.model_node(node)?;
-        let items = model.all_items(&self.mission.model().recs);
-        let start = match items.first() {
-            Some(model::Item::Mark(m)) => m.id,
-            _ => i64::MIN,
-        };
-        let mut bits = 0;
-        for k in 1..=items.len() {
-            match static_end(&items[..k], start, &self.mission.model().recs) {
-                Some((pos, _)) => bits = pos,
-                None => break,
-            }
-        }
+        let (bits, _) = self.static_bits(node)?;
         let len = (bits / 8) as usize;
         let slots = self.free_slots(node)?;
         let packed = self.packings(node, &slots)?;
@@ -1522,9 +1702,17 @@ impl Xtce for Codec {
         self.decoded.commit(&self.scratch).map_err(XtceError::new)?;
         // A field the container fixes, such as one its restriction
         // criteria give, isn't decoded: its value is the fixed one
-        value_of(&self.decoded, slot, ty, raw)
+        if let Some(value) = value_of(&self.decoded, slot, ty, raw)
             .or_else(|| self.fixed(node, slot, ty))
-            .ok_or(XtceError::from("it has no value"))
+        {
+            return Ok(value);
+        }
+        // An element of an array past the count the packet gives isn't
+        // in it
+        match self.mission.path_of_slot(slot).ends_with(']') {
+            true => Err(XtceError::absent("it isn't in the packet")),
+            false => Err(XtceError::from("it has no value")),
+        }
     }
 
     fn unpack(

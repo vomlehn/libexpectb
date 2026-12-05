@@ -70,10 +70,21 @@ pub struct XtceError {
     text: [u8; XTCE_ERROR_MAX],
     /// How many bytes of `text` are used
     len: usize,
-    /// True if the bytes or value use something expectb's XTCE can't
-    /// handle, such as a custom algorithm, rather than not being what was
-    /// asked for: an error, not a `nomatch`
-    unsupported: bool,
+    /// What kind of failure it is
+    kind: XtceErrorKind,
+}
+
+/// What kind of failure an XtceError is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum XtceErrorKind {
+    /// The bytes or value weren't what was asked for
+    Refused,
+    /// The bytes or value use something expectb's XTCE can't handle,
+    /// such as a custom algorithm: an error, not a `nomatch`
+    Unsupported,
+    /// The bytes are what was asked for, but hold no value of the field,
+    /// as an element of an array past the count a packet gives
+    Absent,
 }
 
 impl XtceError {
@@ -91,7 +102,7 @@ impl XtceError {
         let mut error = XtceError {
             text: [0; XTCE_ERROR_MAX],
             len: 0,
-            unsupported: false,
+            kind: XtceErrorKind::Refused,
         };
         // A full buffer stops writing, which isn't an error here
         let _ = write!(error, "{}", what);
@@ -111,9 +122,38 @@ impl XtceError {
     /// The error.
     pub fn unsupported(what: impl std::fmt::Display) -> XtceError {
         XtceError {
-            unsupported: true,
+            kind: XtceErrorKind::Unsupported,
             ..XtceError::new(what)
         }
+    }
+
+    /// Make an error saying that bytes are what was asked for, but hold
+    /// no value of a field, as an element of an array past the count a
+    /// packet gives.
+    ///
+    /// # Arguments
+    ///
+    /// * `what` - What it displays
+    ///
+    /// # Returns
+    ///
+    /// The error.
+    pub fn absent(what: impl std::fmt::Display) -> XtceError {
+        XtceError {
+            kind: XtceErrorKind::Absent,
+            ..XtceError::new(what)
+        }
+    }
+
+    /// Say whether the error is that the bytes hold no value of a field
+    /// that they could hold, rather than that they aren't what was asked
+    /// for.
+    ///
+    /// # Returns
+    ///
+    /// True if it is.
+    pub fn is_absent(&self) -> bool {
+        self.kind == XtceErrorKind::Absent
     }
 
     /// Say whether the error is that something expectb's XTCE can't
@@ -124,7 +164,7 @@ impl XtceError {
     ///
     /// True if it is.
     pub fn is_unsupported(&self) -> bool {
-        self.unsupported
+        self.kind == XtceErrorKind::Unsupported
     }
 
     /// Give the error's text.
@@ -305,6 +345,38 @@ pub trait Xtce: Send {
         parameter: XtceId,
         value: XtceValue<'_>,
     ) -> Result<(), XtceError>;
+
+    /// Say whether a whole array's count may vary, so that it may be given
+    /// fewer elements than it may hold, as an array in a container laid
+    /// out by its data may.
+    ///
+    /// # Arguments
+    ///
+    /// * `array` - The array's handle
+    ///
+    /// # Returns
+    ///
+    /// True if it may; by default, no array's may.
+    fn count_varies(&self, array: XtceId) -> bool {
+        let _ = array;
+        false
+    }
+
+    /// Leave a parameter with no current value, as an element of an array
+    /// past the end of one given it, whose count then ends there.
+    ///
+    /// # Arguments
+    ///
+    /// * `parameter` - Its handle
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if it can't be left with none; by default, none
+    /// can.
+    fn clear(&mut self, parameter: XtceId) -> Result<(), XtceError> {
+        let _ = parameter;
+        Err("it can't be left with no value".into())
+    }
 
     /// Pack a container from its parameters' current values, the codec
     /// filling in what the XTCE fixes, such as restriction criteria.

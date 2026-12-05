@@ -5370,13 +5370,19 @@ fn set_xtce(
             expectb.put_scratch(scratch);
             result
         }
-        // An array is set element by element, from an array of as many
+        // An array is set element by element, from an array of at most as
+        // many, those past its end left with no value, which ends an array
+        // whose count varies there
         XtceType::Array(t, n) => {
             let mut xtce = expectb.take_xtce(target.line)?;
-            let result = value.each_element(expectb, n, |i, num| {
-                let num = num.fit(t)?;
-                xtce.set(target.elements[i], XtceValue::Num(num))
-                    .map_err(|e| e.to_string())
+            let fewer = xtce.count_varies(target.id);
+            let result = value.each_element(expectb, n, fewer, |i, num| {
+                let element = target.elements[i];
+                match num {
+                    Some(num) => xtce.set(element, XtceValue::Num(num.fit(t)?)),
+                    None => xtce.clear(element),
+                }
+                .map_err(|e| e.to_string())
             });
             expectb.put_xtce(xtce);
             result.map_err(|e| match e {
@@ -5493,14 +5499,19 @@ fn resolve_xtce_value(
             check_typed(r, info.ty, Type::Num(t), value.line);
             constant_fitting(r, value, Some(t));
         }
+        // An array whose count varies may be given fewer elements
         Some(XtceType::Array(t, n)) => match info.ty {
-            Ty::Array(_, m) if m != n => r.error(
-                value.line,
-                &format!(
-                    "{} is a [{}; {}], so can't be given an array of {}",
-                    target, t, n, m
-                ),
-            ),
+            Ty::Array(_, m)
+                if m > n || (m < n && !r.xtce_count_varies(target)) =>
+            {
+                r.error(
+                    value.line,
+                    &format!(
+                        "{} is a [{}; {}], so can't be given an array of {}",
+                        target, t, n, m
+                    ),
+                )
+            }
             _ => check_typed(r, info.ty, Type::Array(t, n), value.line),
         },
         _ => {}

@@ -666,6 +666,20 @@ impl<'f> Resolver<'f> {
         self.xtce?.encoded_size(x.id)
     }
 
+    /// Say whether a whole XTCE array's count may vary, so that it may be
+    /// given fewer elements than it may hold.
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - The array, resolved
+    ///
+    /// # Returns
+    ///
+    /// True if it may.
+    pub fn xtce_count_varies(&self, x: &crate::xtce::XtceRef) -> bool {
+        self.xtce.is_some_and(|xtce| xtce.count_varies(x.id))
+    }
+
     /// Resolve an XTCE parameter's name.
     ///
     /// # Arguments
