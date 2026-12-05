@@ -94,6 +94,26 @@ static int fails(void *data, const eb_value *args, size_t nargs,
 }
 
 /**
+ * Give true or false by turns, as a function that a condition tests.
+ *
+ * @param data		A bool, the latest result
+ * @param args		Its arguments, none
+ * @param nargs		The number of arguments
+ * @param result	Where its result goes
+ * @return		0
+ */
+static int flips(void *data, const eb_value *args, size_t nargs,
+		 eb_result *result)
+{
+	bool *latest = data;
+
+	(void)args;
+	(void)nargs;
+	*latest = !*latest;
+	return eb_result_bool(result, *latest);
+}
+
+/**
  * Write a file.
  *
  * @param path	The file
@@ -252,8 +272,8 @@ int main(void)
 		static const int kinds[] = { EB_ARG_VALUE, EB_ARG_WORD };
 		static char bang[] = "!";
 		eb_function functions[] = {
-			{ "shout", kinds, 2, 1, -1, shout, bang },
-			{ "fails", kinds, 0, 0, 0, fails, NULL },
+			{ "shout", kinds, 2, 1, -1, shout, bang, false },
+			{ "fails", kinds, 0, 0, 0, fails, NULL, false },
 		};
 		eb_parse_options parse;
 
@@ -280,6 +300,43 @@ int main(void)
 		check(eb_script_parse_with("call nope();", &parse, NULL, 0) ==
 			      NULL,
 		      "an unknown function");
+	}
+
+	/* A function the program gives that gives true or false, which a
+	 * condition tests */
+	{
+		static const int kinds[] = { EB_ARG_VALUE, EB_ARG_WORD };
+		static char bang[] = "!";
+		static bool latest = false;
+		eb_function functions[] = {
+			{ "flips", NULL, 0, 0, 0, flips, &latest, true },
+			{ "wrong", kinds, 2, 1, 0, shout, bang, true },
+		};
+		eb_parse_options parse;
+
+		eb_parse_options_init(&parse);
+		parse.functions = functions;
+		parse.function_count = 2;
+		script = eb_script_parse_with(
+			"if call flips() { send \"t\"; } "
+			"$f = call flips(); if !$f { send \"f\"; } "
+			"if call flips() == true { send \"t\"; }",
+			&parse, NULL, 0);
+		check(script != NULL, "a script with a boolean function");
+		check(eb_run(script, "file", args, 2, &options) == EB_OK,
+		      "a script calling a boolean function runs");
+		check(strcmp(read_file(out, got, sizeof(got)), "tft") == 0,
+		      "a boolean function's results");
+		eb_script_free(script);
+		/* A boolean function that writes bytes gives nothing */
+		script = eb_script_parse_with("if call wrong(\"x\") { }",
+					      &parse, NULL, 0);
+		check(script && eb_run(script, "file", args, 2, &options) ==
+					EB_ERROR,
+		      "a boolean function that gives no true or false");
+		check(strstr(eb_error(), "eb_result_bool") != NULL,
+		      "its message names eb_result_bool");
+		eb_script_free(script);
 	}
 
 	/* A script that uses an XTCE document's containers */

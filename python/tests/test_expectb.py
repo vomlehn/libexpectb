@@ -221,6 +221,27 @@ class TestFunctionsAndXtce(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "value"):
             expectb.Function(fails, args=["number"])
 
+    def test_bool_function(self):
+        """A function that gives True or False is tested by a condition."""
+        latest = [False]
+
+        def flips():
+            latest[0] = not latest[0]
+            return latest[0]
+
+        script = expectb.Script(
+            'if call flips() { send "t"; } '
+            'if !call flips() { send "f"; } '
+            'if call wrong() { send "w"; }',
+            functions={
+                "flips": expectb.Function(flips, boolean=True),
+                "wrong": expectb.Function(lambda: b"x", boolean=True),
+            })
+        with self.assertRaisesRegex(expectb.Error, "True or False"):
+            script.run("file", [self.input, self.output], log_user=False)
+        with open(self.output, "rb") as f:
+            self.assertEqual(f.read(), b"tf")
+
     def test_xtce(self):
         """A script builds a container of an XTCE document's."""
         xtce = expectb.Xtce(XTCE)

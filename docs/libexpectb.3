@@ -53,6 +53,8 @@ install.
 .Fn eb_xtce_free "eb_xtce *xtce"
 .Ft int
 .Fn eb_result_write "eb_result *result" "const void *bytes" "size_t len"
+.Ft int
+.Fn eb_result_bool "eb_result *result" "bool truth"
 .Ft void
 .Fn eb_result_error "eb_result *result" "const char *message"
 .Ss Python
@@ -62,7 +64,7 @@ script = expectb.Script(text, max_match_memory=65536, variables=None,
                         recursion="error", functions=None, xtce=None)
 xtce = expectb.Xtce(text)
 function = expectb.Function(body, args=None, min_args=None,
-                            max_len=None)
+                            max_len=None, boolean=False)
 script.check(mem_alloc="parsing-only", match_max=2000,
              expect_tty_max=2000)
 ok = script.run(io, args, read_size=None, timeout=10.0, max_retries=None,
@@ -289,11 +291,20 @@ the longest result it gives, or negative if that isn't known, which
 makes a script that calls it refused under the default
 .Dv EB_MEM_ALLOC_PARSING_ONLY ;
 .Va body ;
-and
 .Va data ,
 given to
 .Va body
-as its first argument.
+as its first argument; and
+.Va boolean ,
+true for a function that gives
+.Cm true
+or
+.Cm false ,
+which a condition can test, as
+.Li if call ready() { ... } ,
+rather than bytes, when
+.Va max_len
+is ignored.
 .Va body
 is given the arguments as
 .Vt eb_value Ns s ,
@@ -302,7 +313,11 @@ a word as
 with its bytes, and an
 .Vt eb_result ,
 which it writes its result to with
-.Fn eb_result_write ;
+.Fn eb_result_write ,
+or, for a
+.Va boolean
+function, gives it with
+.Fn eb_result_bool ;
 it returns 0, or another value after
 .Fn eb_result_error
 gives the reason, which ends the run with an error.
@@ -427,7 +442,17 @@ or
 and returning the result as a
 .Vt std::string ,
 an exception it throws ending the run with the exception's message as an
-error; and
+error, or, for a function that gives
+.Cm true
+or
+.Cm false ,
+whose
+.Va condition
+is set instead and its
+.Va body
+left empty, returning a
+.Vt bool ;
+and
 .Vt Error ,
 derived from
 .Vt std::runtime_error ,
@@ -477,7 +502,13 @@ giving the kinds of its arguments,
 .Qq value
 or
 .Qq word ,
-the fewest it takes, and the longest result it gives;
+the fewest it takes, the longest result it gives, and, with
+.Fa boolean ,
+that it gives
+.Dv True
+or
+.Dv False ,
+which a condition can test, rather than bytes;
 a bare callable takes a value for each of its parameters, those with a
 default being optional.
 A function is given a value's bytes as bytes, a number as an int or a
@@ -546,6 +577,23 @@ and
 .Vt MemAlloc
 parse from their names with
 .Fn str::parse .
+A program adds functions of its own to a
+.Vt libexpectb::functions::Functions ,
+starting from
+.Fn Functions::builtin :
+.Fn Functions::add
+adds one whose body writes bytes, and
+.Fn Functions::add_bool
+one whose body gives
+.Vt bool ,
+which a condition can test.
+A body is a closure, which must be
+.Vt Send ,
+so it may keep state of its own, or share some with other runs through
+.Vt Arc
+and
+.Vt Mutex ,
+as runs on several threads that signal one another do.
 Underneath,
 .Fn libexpectb::parse::compile_with_limit
 parses a script into its commands, and
@@ -779,7 +827,8 @@ Runs of a script that holds XTCE take turns, as its parameters' current
 values are kept from run to run; runs of one that doesn't go at once.
 In C, a script and an XTCE document may be used from any thread, and a
 function's body and data must be safe to call from whichever thread runs
-it.
+it; data that several runs share, as when runs on several threads signal
+one another, must be locked, as with a mutex.
 In Python,
 .Vt Script
 and
@@ -803,7 +852,23 @@ if
 or
 .Fa bytes
 with a length, is
-.Dv NULL .
+.Dv NULL ,
+or the function gives
+.Cm true
+or
+.Cm false .
+.Fn eb_result_bool
+returns
+.Dv EB_OK ,
+or
+.Dv EB_ERROR
+if
+.Fa result
+is
+.Dv NULL
+or the function gives bytes; a
+.Va boolean
+function whose body gives neither fails the call.
 A result longer than the function's
 .Va max_len
 fails the call.
@@ -873,8 +938,5 @@ Copyright 2024-2026 David VomLehn.
 Licensed under either of the Apache License, Version 2.0, or the MIT
 license, at your option.
 .Sh BUGS
-Functions a program gives scripts to call, with the
-.Ic call
-statement, and statements built in the program rather than parsed from
-text, are designed, in the expectb design documents, but not yet
-implemented.
+Statements built in the program rather than parsed from text are
+designed, in the expectb design documents, but not yet implemented.

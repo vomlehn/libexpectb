@@ -3818,8 +3818,18 @@ impl CallExpr {
         };
         let mut out = expectb.take_call_out();
         let result = self.call_into(expectb, &mut out);
+        // A function that gives true or false wrote it as 1 or 0
+        let gives = match &self.function {
+            Some(FunctionRef::Table(name)) => expectb.function_gives(name),
+            _ => None,
+        };
         if result.is_ok() {
-            then(expectb, Called::Bytes(&out, truncated));
+            match gives {
+                Some(crate::functions::Gives::Bool) => {
+                    then(expectb, Called::Bool(out.first() == Some(&1)))
+                }
+                _ => then(expectb, Called::Bytes(&out, truncated)),
+            }
         }
         expectb.put_call_out(out);
         result

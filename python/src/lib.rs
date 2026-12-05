@@ -76,6 +76,8 @@ struct Function {
     min_args: usize,
     /// The longest result it gives, if known
     max_len: Option<usize>,
+    /// True if it gives True or False, which a condition can test
+    boolean: bool,
 }
 
 #[pymethods]
@@ -94,6 +96,9 @@ impl Function {
     /// * `min_args` - The fewest arguments it takes; by default, all of
     ///                them, or the callable's parameters with no default
     /// * `max_len`  - The longest result it gives, in bytes, if known
+    /// * `boolean`  - True if the callable gives True or False, which a
+    ///                condition can test, as `if call ready() { ... }`,
+    ///                rather than bytes or str; max_len is then ignored
     ///
     /// # Returns
     ///
@@ -103,13 +108,20 @@ impl Function {
     ///
     /// Raises ValueError for an argument kind that is neither.
     #[new]
-    #[pyo3(signature = (body, args = None, min_args = None, max_len = None))]
+    #[pyo3(signature = (
+        body,
+        args = None,
+        min_args = None,
+        max_len = None,
+        boolean = false
+    ))]
     fn new(
         py: Python<'_>,
         body: Py<PyAny>,
         args: Option<Vec<String>>,
         min_args: Option<usize>,
         max_len: Option<usize>,
+        boolean: bool,
     ) -> PyResult<Function> {
         let (kinds, required) = match args {
             Some(args) => {
@@ -141,6 +153,7 @@ impl Function {
             min_args: min_args.unwrap_or(required),
             args: kinds,
             max_len,
+            boolean,
         })
     }
 }
@@ -200,6 +213,8 @@ struct HostFunction {
     min_args: usize,
     /// The longest result it gives, if known
     max_len: Option<usize>,
+    /// True if it gives True or False
+    boolean: bool,
 }
 
 /// Give a function's argument to Python.
@@ -253,7 +268,14 @@ fn functions(py: Python<'_>, host: &[HostFunction]) -> PyResult<Functions> {
     let mut table = Functions::builtin();
     for f in host {
         let body = f.body.clone_ref(py);
-        let call = move |_: &Context, args: &[Arg], out: &mut Vec<u8>| {
+        // Call the callable with the arguments, and give what it gives
+        // to `then`, which turns it into the script's result
+        let call = move |args: &[Arg],
+                         then: &mut dyn FnMut(
+            &Bound<'_, PyAny>,
+        )
+            -> Result<(), String>|
+              -> Result<(), String> {
             Python::attach(|py| {
                 let list: PyResult<Vec<Py<PyAny>>> =
                     args.iter().map(|a| py_arg(py, a)).collect();
@@ -262,8 +284,18 @@ fn functions(py: Python<'_>, host: &[HostFunction]) -> PyResult<Functions> {
                     .and_then(|tuple| body.call1(py, tuple));
                 match result {
                     Err(e) => Err(e.to_string()),
-                    Ok(r) => {
-                        let r = r.bind(py);
+                    Ok(r) => then(r.bind(py)),
+                }
+            })
+        };
+        let added = match f.boolean {
+            false => table.add(
+                &f.name,
+                f.args.clone(),
+                f.min_args,
+                f.max_len,
+                Box::new(move |_: &Context, args: &[Arg], out| {
+                    call(args, &mut |r| {
                         if let Ok(s) = r.downcast::<PyString>() {
                             out.extend_from_slice(
                                 s.to_str()
@@ -277,19 +309,30 @@ fn functions(py: Python<'_>, host: &[HostFunction]) -> PyResult<Functions> {
                                 .to_string());
                         }
                         Ok(())
-                    }
-                }
-            })
-        };
-        table
-            .add(
+                    })
+                }),
+            ),
+            true => table.add_bool(
                 &f.name,
                 f.args.clone(),
                 f.min_args,
-                f.max_len,
-                Box::new(call),
-            )
-            .map_err(|e| Error::new_err(e.to_string()))?;
+                Box::new(move |_: &Context, args: &[Arg]| {
+                    let mut truth = false;
+                    call(args, &mut |r| {
+                        let b = r.downcast::<pyo3::types::PyBool>().map_err(
+                            |_| {
+                                "a boolean function gives True or False"
+                                    .to_string()
+                            },
+                        )?;
+                        truth = b.is_true();
+                        Ok(())
+                    })?;
+                    Ok(truth)
+                }),
+            ),
+        };
+        added.map_err(|e| Error::new_err(e.to_string()))?;
     }
     Ok(table)
 }
@@ -404,7 +447,14 @@ impl Script {
                 Ok(f) => f.clone().unbind(),
                 Err(_) => Py::new(
                     py,
-                    Function::new(py, f.clone().unbind(), None, None, None)?,
+                    Function::new(
+                        py,
+                        f.clone().unbind(),
+                        None,
+                        None,
+                        None,
+                        false,
+                    )?,
                 )?,
             };
             let f = f.borrow(py);
@@ -414,6 +464,7 @@ impl Script {
                 args: f.args.clone(),
                 min_args: f.min_args,
                 max_len: f.max_len,
+                boolean: f.boolean,
             });
         }
         let table = self::functions(py, &host)?;

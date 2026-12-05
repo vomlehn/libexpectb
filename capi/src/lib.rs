@@ -186,6 +186,11 @@ pub struct eb_result {
     out: *mut Vec<u8>,
     /// Why it failed, if it did
     error: Option<String>,
+    /// True if the function gives true or false, with eb_result_bool(),
+    /// rather than bytes
+    boolean: bool,
+    /// The true or false it gave, if it is such a function and gave one
+    truth: Option<bool>,
 }
 
 /// The body of a function a program gives scripts: given its data, its
@@ -219,6 +224,9 @@ pub struct eb_function {
     pub body: eb_function_body,
     /// What the body is given as its data
     pub data: *mut c_void,
+    /// True if it gives true or false, with eb_result_bool(), as a
+    /// condition can test, rather than bytes
+    pub boolean: bool,
 }
 
 /// A function a script was parsed with, kept with the script to be
@@ -242,6 +250,8 @@ struct HostFunction {
     ) -> c_int,
     /// Its data
     data: FunctionData,
+    /// True if it gives true or false
+    boolean: bool,
 }
 
 /// A function's data, as the program gave it.
@@ -321,13 +331,22 @@ fn c_value(arg: &Arg) -> eb_value {
 fn functions(host: &[HostFunction]) -> Result<Functions, String> {
     let mut table = Functions::builtin();
     for f in host {
-        let (body, data) = (f.body, f.data);
-        let call = move |_: &Context, args: &[Arg], out: &mut Vec<u8>| {
+        let (body, data, boolean) = (f.body, f.data, f.boolean);
+        // Call the body, with where its bytes go, giving the true or false
+        // it gave, if any
+        let run = move |args: &[Arg],
+                        out: &mut Vec<u8>|
+              -> Result<Option<bool>, String> {
             // A method call moves the whole wrapper in, where using its
             // field would move only the pointer, so the closure is Send
             let data = data.pointer();
             let values: Vec<eb_value> = args.iter().map(c_value).collect();
-            let mut result = eb_result { out, error: None };
+            let mut result = eb_result {
+                out,
+                error: None,
+                boolean,
+                truth: None,
+            };
             // SAFETY: the program gave the body and its data, and
             // promised they are valid while the script is
             let status = unsafe {
@@ -335,19 +354,36 @@ fn functions(host: &[HostFunction]) -> Result<Functions, String> {
             };
             match (status, result.error) {
                 (_, Some(message)) => Err(message),
-                (0, None) => Ok(()),
+                (0, None) => Ok(result.truth),
                 (status, None) => Err(format!("it returned {}", status)),
             }
         };
-        table
-            .add(
+        let added = match boolean {
+            false => table.add(
                 &f.name,
                 f.args.clone(),
                 f.min_args,
                 f.max_len,
-                Box::new(call),
-            )
-            .map_err(|e| e.to_string())?;
+                Box::new(move |_: &Context, args: &[Arg], out| {
+                    run(args, out).map(|_| ())
+                }),
+            ),
+            true => table.add_bool(
+                &f.name,
+                f.args.clone(),
+                f.min_args,
+                Box::new(move |_: &Context, args: &[Arg]| {
+                    // Writing nothing, it needs no room for bytes
+                    let mut none = Vec::new();
+                    run(args, &mut none)?.ok_or_else(|| {
+                        "it gave no true or false: its body calls \
+                         eb_result_bool()"
+                            .to_string()
+                    })
+                }),
+            ),
+        };
+        added.map_err(|e| e.to_string())?;
     }
     Ok(table)
 }
@@ -406,11 +442,42 @@ pub unsafe extern "C" fn eb_result_write(
     len: usize,
 ) -> c_int {
     match (result.as_mut(), bytes.is_null() && len != 0) {
+        // A function that gives true or false gives no bytes
+        (Some(result), _) if result.boolean => EB_ERROR,
         (Some(result), false) => {
             if len > 0 {
                 let bytes = std::slice::from_raw_parts(bytes as *const u8, len);
                 (*result.out).extend_from_slice(bytes);
             }
+            EB_OK
+        }
+        _ => EB_ERROR,
+    }
+}
+
+/// Give true or false as the result of a function whose eb_function has
+/// boolean set.
+///
+/// # Arguments
+///
+/// * `result` - The result its body was given
+/// * `truth`  - The result
+///
+/// # Returns
+///
+/// EB_OK, or EB_ERROR if result is NULL or the function gives bytes.
+///
+/// # Safety
+///
+/// `result` must be the one the body was given.
+#[no_mangle]
+pub unsafe extern "C" fn eb_result_bool(
+    result: *mut eb_result,
+    truth: bool,
+) -> c_int {
+    match result.as_mut() {
+        Some(result) if result.boolean => {
+            result.truth = Some(truth);
             EB_OK
         }
         _ => EB_ERROR,
@@ -765,6 +832,7 @@ unsafe fn host_functions(
             max_len: usize::try_from(f.max_len).ok(),
             body,
             data: FunctionData(f.data),
+            boolean: f.boolean,
         });
     }
     Ok(host)

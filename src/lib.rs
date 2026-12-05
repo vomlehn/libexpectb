@@ -986,6 +986,22 @@ impl Expectb {
         std::mem::take(&mut self.functions)
     }
 
+    /// Say what kind of value a function in the table gives.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The function's name
+    ///
+    /// # Returns
+    ///
+    /// What it gives, or None if it isn't in the table.
+    pub(crate) fn function_gives(
+        &self,
+        name: &str,
+    ) -> Option<functions::Gives> {
+        self.functions.get(name).map(|f| f.gives)
+    }
+
     /// Give back the table take_functions() took.
     ///
     /// # Arguments
@@ -3524,6 +3540,52 @@ mod tests {
             "fn f($n: u32be) { if $n > 0 { call f($n - 1); } } call f(3);",
         );
         assert!(run_with(shallow, false).is_ok());
+    }
+
+    #[test]
+    fn test_bool_functions() {
+        // A function a program adds that gives true or false is tested by
+        // a condition, directly or through a name, and alternates here
+        use crate::functions::{ArgKind, Functions};
+        use crate::parse::{compile_with, CompileOptions};
+        let make = || {
+            let mut functions = Functions::builtin();
+            let mut ready = false;
+            functions
+                .add_bool(
+                    "ready",
+                    vec![ArgKind::Word],
+                    1,
+                    Box::new(move |_, args| {
+                        if args[0].word() != Some("now") {
+                            return Err("ready takes now".to_string());
+                        }
+                        ready = !ready;
+                        Ok(ready)
+                    }),
+                )
+                .unwrap();
+            functions
+        };
+        let script = "if call ready(now) { send \"a\"; } \
+                      $r = call ready(now); \
+                      if !$r { send \"b\"; } \
+                      if $r == false { send \"c\"; } \
+                      if call ready(now) == true { send \"d\"; }";
+        let cmds =
+            compile_with(script, &CompileOptions::default(), &make(), &[])
+                .unwrap()
+                .cmds;
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let io = MockIo {
+            input: Default::default(),
+            output: output.clone(),
+        };
+        let mut expectb =
+            Expectb::new(Box::new(io), cmds, &test_options(None)).unwrap();
+        expectb.set_functions(make());
+        expectb.execute().unwrap();
+        assert_eq!(output.lock().unwrap().as_slice(), b"abcd");
     }
 
     #[test]

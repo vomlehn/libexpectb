@@ -194,6 +194,10 @@ typedef struct eb_function {
 	 *  to call from whichever thread runs the script, one run at a
 	 *  time */
 	void *data;
+	/** True if it gives true or false, which a condition can test, as
+	 *  if call ready() { ... }, with eb_result_bool(), rather than
+	 *  bytes; max_len is then ignored */
+	bool boolean;
 } eb_function;
 
 /** How to parse a script. eb_parse_options_init() sets the defaults. */
@@ -243,6 +247,17 @@ void eb_xtce_free(eb_xtce *xtce);
  * @return		EB_OK, or EB_ERROR if result or bytes is NULL
  */
 int eb_result_write(eb_result *result, const void *bytes, size_t len);
+
+/**
+ * Give true or false as the result of a function whose eb_function has
+ * boolean set.
+ *
+ * @param result	The result its body was given
+ * @param truth		The result
+ * @return		EB_OK, or EB_ERROR if result is NULL or the
+ *			function gives bytes
+ */
+int eb_result_bool(eb_result *result, bool truth);
 
 /**
  * Say why a function failed: the script's call of it fails with this
@@ -541,6 +556,10 @@ struct Function {
 	/** Its body, given its arguments, giving its result; it throws to
 	 *  make the call fail, with the exception's what() as the reason */
 	std::function<std::string(const std::vector<Arg> &)> body;
+	/** Instead of a body, for a function that gives true or false,
+	 *  which a condition can test: given its arguments, it gives its
+	 *  result, or throws as a body does */
+	std::function<bool(const std::vector<Arg> &)> condition;
 };
 
 /** A parsed script, which frees itself. */
@@ -722,7 +741,8 @@ private:
 			table.push_back(eb_function{
 				f.name.c_str(), f.args.data(), f.args.size(),
 				f.min_args, f.max_len, call,
-				const_cast<Function *>(&f) });
+				const_cast<Function *>(&f),
+				static_cast<bool>(f.condition) });
 		eb_parse_options given = options;
 		given.functions = table.data();
 		given.function_count = table.size();
@@ -755,6 +775,9 @@ private:
 					      : std::string(),
 					args[i].number });
 			}
+			if (f->condition)
+				return eb_result_bool(result,
+						      f->condition(list));
 			std::string out = f->body(list);
 			return eb_result_write(result, out.data(), out.size());
 		} catch (const std::exception &e) {

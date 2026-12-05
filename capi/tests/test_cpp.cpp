@@ -100,11 +100,13 @@ int main()
 			{ "twice", { EB_ARG_VALUE }, 1, 8,
 			  [](const std::vector<expectb::Arg> &args) {
 				  return args[0].bytes + args[0].bytes;
-			  } },
+			  },
+			  nullptr },
 			{ "throws", {}, 0, 0,
 			  [](const std::vector<expectb::Arg> &) -> std::string {
 				  throw std::runtime_error("thrown");
-			  } },
+			  },
+			  nullptr },
 		};
 		expectb::Xtce xtce(
 			"<SpaceSystem "
@@ -139,6 +141,27 @@ int main()
 			check(std::string(e.what()).find("thrown") !=
 			      std::string::npos, "a function that throws");
 		}
+	}
+
+	// A function that gives true or false, which a condition tests
+	{
+		bool latest = false;
+		expectb::Function flips{ "flips", {}, 0, 0, nullptr, nullptr };
+		flips.condition = [&latest](const std::vector<expectb::Arg> &) {
+			latest = !latest;
+			return latest;
+		};
+		eb_parse_options parse;
+		eb_parse_options_init(&parse);
+		expectb::Script tests(
+			"if call flips() { send \"t\"; } "
+			"if !call flips() { send \"f\"; }",
+			{}, parse, { flips }, nullptr);
+		check(tests.run("file", {in, out}, options),
+		      "run with a boolean function");
+		std::stringstream both;
+		both << std::ifstream(out).rdbuf();
+		check(both.str() == "tf", "a boolean function's results");
 	}
 
 	unlink(in.c_str());

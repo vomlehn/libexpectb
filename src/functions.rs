@@ -85,6 +85,22 @@ pub struct Context {
 pub type FunctionBody =
     Box<dyn FnMut(&Context, &[Arg], &mut Vec<u8>) -> Result<(), String> + Send>;
 
+/// The type of the body of a function that gives true or false: given the
+/// context and the arguments, it gives its result, or an error message. It
+/// is Send, as a [`FunctionBody`] is.
+pub type BoolBody =
+    Box<dyn FnMut(&Context, &[Arg]) -> Result<bool, String> + Send>;
+
+/// What kind of value a function gives.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Gives {
+    /// Bytes, which its body writes
+    Bytes,
+    /// True or false, as a condition can test, which its body writes as
+    /// one byte, 1 or 0
+    Bool,
+}
+
 /// A function in the table.
 pub struct Function {
     /// The kinds of its arguments, in order
@@ -94,6 +110,8 @@ pub struct Function {
     /// The longest result it gives, in bytes, or None if that can't be
     /// known before it runs
     pub max_len: Option<usize>,
+    /// What kind of value it gives
+    pub gives: Gives,
     /// The function
     pub body: FunctionBody,
 }
@@ -265,6 +283,61 @@ impl Functions {
         max_len: Option<usize>,
         body: FunctionBody,
     ) -> Result<(), AddError> {
+        self.insert(name, args, min_args, max_len, Gives::Bytes, body)
+    }
+
+    /// Add a function that gives true or false, as a condition can test,
+    /// as `if call ready() { ... }`. Its name may not be a keyword, nor be
+    /// in the table already.
+    ///
+    /// # Arguments
+    ///
+    /// * `name`     - The name scripts call it by
+    /// * `args`     - The kinds of its arguments, in order
+    /// * `min_args` - The fewest arguments it takes
+    /// * `body`     - The function
+    ///
+    /// # Errors
+    ///
+    /// Returns an error as [`Functions::add`] does.
+    pub fn add_bool(
+        &mut self,
+        name: &str,
+        args: Vec<ArgKind>,
+        min_args: usize,
+        mut body: BoolBody,
+    ) -> Result<(), AddError> {
+        let body: FunctionBody = Box::new(move |ctx, args, out| {
+            out.push(body(ctx, args)? as u8);
+            Ok(())
+        });
+        self.insert(name, args, min_args, Some(1), Gives::Bool, body)
+    }
+
+    /// Add a function of either kind, if its name and arguments are
+    /// valid.
+    ///
+    /// # Arguments
+    ///
+    /// * `name`     - The name scripts call it by
+    /// * `args`     - The kinds of its arguments, in order
+    /// * `min_args` - The fewest arguments it takes
+    /// * `max_len`  - The longest result it gives, if known
+    /// * `gives`    - What kind of value it gives
+    /// * `body`     - The function
+    ///
+    /// # Errors
+    ///
+    /// Returns an error as [`Functions::add`] does.
+    fn insert(
+        &mut self,
+        name: &str,
+        args: Vec<ArgKind>,
+        min_args: usize,
+        max_len: Option<usize>,
+        gives: Gives,
+        body: FunctionBody,
+    ) -> Result<(), AddError> {
         let valid = name
             .chars()
             .next()
@@ -300,6 +373,7 @@ impl Functions {
                 args,
                 min_args,
                 max_len,
+                gives,
                 body,
             },
         );
