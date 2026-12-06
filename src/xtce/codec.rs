@@ -295,6 +295,12 @@ impl Codec {
                 if past {
                     continue;
                 }
+                // A value the XTCE fixes, as an argument assignment a
+                // copy inherits does, is given as it must be
+                if let Some(want) = self.mission.required(node, *slot) {
+                    store.set(*slot, want).map_err(|e| e.to_string())?;
+                    continue;
+                }
                 let vt = self.mission.slot_type(*slot);
                 let random = || mix(((k as u64) << 32) | i as u64);
                 // How long a field whose size varies is this time: none,
@@ -311,6 +317,17 @@ impl Codec {
                 };
                 let fixed = fixed_bits(vt.model()).is_some();
                 let calibrated = vt.model().calibrator.is_some();
+                // An integer is drawn as an i128, so one wider can't be
+                if let Encoding::Int(e) = &vt.model().enc {
+                    if e.bits > 127 {
+                        return Err(format!(
+                            "{}: a {}-bit integer field isn't supported in \
+                             a pattern",
+                            self.mission.path_of_slot(*slot),
+                            e.bits
+                        ));
+                    }
+                }
                 let text;
                 let bytes;
                 let datum = match (vt.kind(), &vt.model().enc) {
