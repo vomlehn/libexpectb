@@ -274,6 +274,16 @@ impl Codec {
                 true => Vec::new(),
                 false => self.varying_arrays(slots),
             };
+        // A packing with values drawn for its fields fails, as for a
+        // value worked out from others in a way expectb doesn't follow:
+        // it can't be a pattern
+        let trial = |e: String| {
+            format!(
+                "it isn't supported in a pattern, as packing it with trial \
+                 values fails: {}",
+                e
+            )
+        };
         // Pack the container the k-th time, with a field whose size varies
         // at most `longest` bytes, each array whose count varies given
         // only as many elements as `counts` says, and, if `ranged`, each
@@ -298,7 +308,7 @@ impl Codec {
                 // A value the XTCE fixes, as an argument assignment a
                 // copy inherits does, is given as it must be
                 if let Some(want) = self.mission.required(node, *slot) {
-                    store.set(*slot, want).map_err(|e| e.to_string())?;
+                    store.set(*slot, want).map_err(|e| trial(e.to_string()))?;
                     continue;
                 }
                 let vt = self.mission.slot_type(*slot);
@@ -345,7 +355,7 @@ impl Codec {
                         };
                         store
                             .set_raw(*slot, Datum::Int(n))
-                            .map_err(|e| e.to_string())?;
+                            .map_err(|e| trial(e.to_string()))?;
                         continue;
                     }
                     // 0.0 and the NaN whose bits are all ones differ in
@@ -368,7 +378,7 @@ impl Codec {
                         };
                         store
                             .set_raw(*slot, Datum::Float(x))
-                            .map_err(|e| e.to_string())?;
+                            .map_err(|e| trial(e.to_string()))?;
                         continue;
                     }
                     (kind, Encoding::Int(e)) if kind == "int" || calibrated => {
@@ -398,7 +408,7 @@ impl Codec {
                             }
                             _ => store.set_raw(*slot, Datum::Int(n)),
                         }
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| trial(e.to_string()))?;
                         continue;
                     }
                     ("binary", Encoding::Binary(e)) => {
@@ -438,15 +448,15 @@ impl Codec {
                         ))
                     }
                 };
-                store.set(*slot, datum).map_err(|e| e.to_string())?;
+                store.set(*slot, datum).map_err(|e| trial(e.to_string()))?;
             }
             let mut out = Buffer::with_capacity(
                 self.mission.max_bytes(node).unwrap_or(0),
             );
-            let bytes = self
-                .mission
-                .pack(node, &store, &mut out)
-                .map_err(|e| codec_error(&self.mission, &e).to_string())?;
+            let bytes =
+                self.mission.pack(node, &store, &mut out).map_err(|e| {
+                    trial(codec_error(&self.mission, &e).to_string())
+                })?;
             Ok(bytes.to_vec())
         };
         // A field whose size varies has at most what the container holds

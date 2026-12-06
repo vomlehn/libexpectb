@@ -1,11 +1,6 @@
 // LALRPOP doesn't really support a full lexer so it has to be
 // written manually. That's what this is.
-//
-// FIXME: need to re-read the LALRPOP docs to see if it can
-// parse the revised lexical specification.
 
-// FIXME: this is for when this is changed to use regular expressions
-//use regex::bytes::*;
 use std::fmt;
 use std::str::CharIndices;
 use thiserror::Error;
@@ -477,14 +472,8 @@ impl<'input> fmt::Display for Tok<'input> {
 }
 
 // Lexical parsing errors
-// FIXME: is the comment on the next line useful? I think it
-// got separated from the thing to which it was to apply
-// L = usize, T = Tok<'_>, E = LexicalError
 #[derive(Clone, Copy, Debug, Error, PartialEq)]
 pub enum LexicalError<'input> {
-    // FIXME: remove this
-    #[error("Unknown error")]
-    Unknown,
     #[error("Unexpected end of file")]
     UnexpectedEOF,
     #[error("Invalid input: {0}")]
@@ -532,36 +521,6 @@ pub enum LexicalError<'input> {
     #[error("{2}Invalid value \"{1}\" for config {0}, which must be {3}")]
     InvalidConfigValue(&'input str, &'input str, TokLoc<'input>, &'static str),
 }
-
-/* FIXME: remove this
-// Information about each parsed token.
-// lineno: Line number where the first character of the token
-//      appears, starting at one.
-// col: column number of the first character of the string,
-//      starting at zero
-// string: a reference slice containing the token characters
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub struct LexerTokenInfo<'input> {
-    pub loc:    TokLoc,
-    pub string: &'input str,
-}
-
-impl<'input> LexerTokenInfo<'input> {
-    pub fn new(loc: TokLoc, string: &'input str)->
-        LexerTokenInfo {
-        LexerTokenInfo {
-            loc:    loc,
-            string: string,
-        }
-    }
-}
-
-impl<'input> fmt::Display for LexerTokenInfo<'input> {
-    fn fmt(&self, f: &mut fmt::Formatter)->fmt::Result {
-        write!(f, "{}", self.string)
-    }
-}
-*/
 
 // Location of a token
 // * offset:    Offset within the char_indices associated with a character
@@ -631,9 +590,6 @@ impl<'input> Default for TokLoc<'input> {
 //
 //      *       Some(Some(offset within input, current character)) if a cached
 //              character
-//
-// FIXME: this might be changed to Option<Result<char, Error>> so that I/O
-// errors could be handled in a more sophisticated fashion.
 //
 // * prev_char  The character read before the current one, used to track
 //              line and column numbers
@@ -1177,7 +1133,6 @@ impl<'input> Lexer<'input> {
     // The function start() must have been called to mark the beginning of
     // the keyword.
     fn keyword_cont(&mut self) -> LexerItem<'input> {
-        // FIXME: just FIXME
         loop {
             let c = self.cur_char();
 
@@ -1433,8 +1388,6 @@ impl<'input> Lexer<'input> {
         loop {
             let c = self.next_char();
 
-            // FIXME: if cur_char becomes Option<Result<char, Error>>, some
-            // changes are needed here.
             match c {
                 None => return None, // EOF
 
