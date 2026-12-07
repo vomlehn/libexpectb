@@ -1690,7 +1690,9 @@ impl Xtce for Codec {
         match self.mission.measure(node, bytes, &mut self.scratch) {
             Ok(Measured::Need(n)) => Measure::Need(n),
             Ok(Measured::Length(n)) => Measure::Length(n),
-            Ok(Measured::Not) | Err(_) => Measure::Not,
+            // Measured is non_exhaustive: a kind of answer this code
+            // doesn't know isn't taken as a packet
+            _ => Measure::Not,
         }
     }
 
