@@ -1666,6 +1666,14 @@ impl Xtce for Codec {
             }
         }
         let packed = self.packings(node, &slots)?;
+        // A container whose layout depends on its values, as one with an
+        // entry included only under a condition, varies in size, whether
+        // or not the packings above happened to show it
+        if !self.static_bits(node)?.1 {
+            return Err("its size isn't fixed: its layout depends on its \
+                        values"
+                .to_string());
+        }
         let first = &packed[0];
         if packed.iter().any(|p| p.len() != first.len()) {
             return Err("its size isn't fixed".to_string());
@@ -2094,7 +2102,8 @@ mod tests {
         let (sent, logged) = run_logged(
             &packets,
             "space_system ${/S} { \
-                 $c: Checked = { Spare = 0; Value = 0x1234; }; send $c; \
+                 $c: Checked = { Spare = 0; Length = 4; Value = 0x1234; }; \
+                 send $c; \
                  $n = 0; \
                  loop { \
                      match within 1 { \
@@ -2275,7 +2284,8 @@ mod tests {
     fn test_packet_patterns() {
         // The bits a container's pattern fixes are those the XTCE fixes:
         // a CRC, a float and a boolean, which any value but 0 makes true,
-        // are free, as the spare bits are
+        // are free, as the spare bits are, and so is the length, an
+        // ordinary field, as standard XTCE can't mark one as the packet's
         let packets =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("xtce/packets.xtce");
         let codec = XtceDoc::read(&std::fs::read(&packets).unwrap())
@@ -2283,11 +2293,11 @@ mod tests {
             .codec();
         let (checked, _) = codec.container(None, "/S/Checked").unwrap();
         let pattern = codec.pattern(checked).unwrap();
-        assert_eq!(pattern[..4], [(0, 0x07), (3, 0xff), (0, 0xff), (4, 0xff)]);
+        assert_eq!(pattern[..4], [(0, 0x07), (3, 0xff), (0, 0), (0, 0)]);
         assert!(pattern[4..].iter().all(|(_, mask)| *mask == 0));
         let (hk, _) = codec.container(None, "/S/Hk").unwrap();
         let pattern = codec.pattern(hk).unwrap();
-        assert_eq!(pattern[..4], [(0, 0x07), (1, 0xff), (0, 0xff), (11, 0xff)]);
+        assert_eq!(pattern[..4], [(0, 0x07), (1, 0xff), (0, 0), (0, 0)]);
         assert!(pattern[4..].iter().all(|(_, mask)| *mask == 0));
         // A container whose size another field gives can't be one, and
         // the error says which field
@@ -2295,9 +2305,7 @@ mod tests {
         let e = codec.pattern(event).unwrap_err();
         assert!(e.contains("/S/Note"), "{}", e);
         // Its prefix is the five bytes before the note: the spare bits,
-        // the length and the note's size free, the APID fixed, and the
-        // length's top bits, which a note of at most 255 bytes never
-        // sets
+        // the length and the note's size free, and the APID fixed
         assert_eq!(
             codec
                 .prefix(event)
@@ -2305,7 +2313,7 @@ mod tests {
                 .iter()
                 .map(|(_, mask)| *mask)
                 .collect::<Vec<u8>>(),
-            [0x07, 0xff, 0xfe, 0, 0]
+            [0x07, 0xff, 0, 0, 0]
         );
         assert_eq!(codec.prefix(event).unwrap()[1].0, 0x02);
     }

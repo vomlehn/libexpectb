@@ -51,11 +51,7 @@
     <ParameterSet>
       <Parameter name="Spare" parameterTypeRef="U5"/>
       <Parameter name="APID" parameterTypeRef="U11"/>
-      <Parameter name="Length" parameterTypeRef="U16">
-        <AncillaryDataSet>
-          <AncillaryData name="tcs-xtce.length">0</AncillaryData>
-        </AncillaryDataSet>
-      </Parameter>
+      <Parameter name="Length" parameterTypeRef="U16"/>
       <Parameter name="Temp" parameterTypeRef="I16"/>
       <Parameter name="Uptime" parameterTypeRef="U32LE"/>
       <Parameter name="Volts" parameterTypeRef="F32"/>
