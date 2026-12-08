@@ -2970,12 +2970,26 @@ pub(crate) fn hex_string(bytes: &[u8]) -> String {
 pub enum ExpectbExecutorError {
     #[error("unknown error")]
     Unknown,
-    #[error("Network socket type '{0}' is unknown")]
-    UnknownSocketType(String),
+    #[error(
+        "Network socket type '{0}' isn't supported: socket takes stream or \
+         dgram. A program can open another type and pass it to expectb with \
+         the fd I/O type"
+    )]
+    UnsupportedSocketType(String),
     #[error("Network protocol '{0}' is unknown")]
     UnknownProtocol(String),
-    #[error("Network address family '{0}' is unknown")]
-    UnknownAddressFamily(String),
+    #[error(
+        "Network protocol '{0}' isn't supported for this socket type: \
+         socket takes tcp for stream and udp for dgram. A program can open \
+         another socket and pass it to expectb with the fd I/O type"
+    )]
+    UnsupportedProtocol(String),
+    #[error(
+        "Network address family '{0}' isn't supported: socket takes inet or \
+         inet6. A program can open a socket of another and pass it to \
+         expectb with the fd I/O type"
+    )]
+    UnsupportedAddressFamily(String),
     #[error("Too few addresses supplied")]
     TooFewAddresses,
     #[error("Too many addresses supplied")]
