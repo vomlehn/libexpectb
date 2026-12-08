@@ -104,7 +104,8 @@ output with
 .Ic config ,
 or with
 .Fn Expectb::set_input_ber ,
-.Fn Expectb::set_output_ber
+.Fn Expectb::set_output_ber ,
+.Fn Expectb::set_link_overhead
 and
 .Fn Expectb::set_ber_seed .
 An I/O object that reads messages, such as datagrams, says so with
@@ -112,6 +113,9 @@ An I/O object that reads messages, such as datagrams, says so with
 and gives each one's real length with
 .Fn Input::message_len ,
 so that a message is judged by its whole length.
+The headers that count towards it are found from the socket
+.Fn Input::raw_fd
+gives, if it gives one.
 .Pp
 The library is written in Rust.
 C and C++ use it through one header,

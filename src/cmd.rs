@@ -3009,6 +3009,9 @@ pub enum Setting {
     InputBer(f64),
     /// The bit error rate injected into what is written, from 0 to 1
     OutputBer(f64),
+    /// The bytes the layers below IP add to each message on the link, or
+    /// None to go by the socket
+    LinkOverhead(Option<usize>),
     /// The seed of the injected errors' random numbers
     BerSeed(u64),
     /// How send slow paces what it sends: this many bytes at a time,
@@ -3149,6 +3152,7 @@ pub const SETTINGS: &[&str] = &[
     "match_max",
     "input_ber",
     "output_ber",
+    "link_overhead",
     "ber_seed",
     "slow",
     "human",
@@ -3213,6 +3217,12 @@ impl fmt::Display for Config {
             Setting::OutputBer(ber) => {
                 write!(f, "config output_ber = {};", ber)
             }
+            Setting::LinkOverhead(None) => {
+                write!(f, "config link_overhead = none;")
+            }
+            Setting::LinkOverhead(Some(n)) => {
+                write!(f, "config link_overhead = {};", n)
+            }
             Setting::BerSeed(seed) => write!(f, "config ber_seed = {};", seed),
             Setting::LogAppend(on) => {
                 write!(f, "config log_append = {};", on)
@@ -3266,6 +3276,7 @@ impl Cmd for Config {
             Setting::MatchMax(max) => expectb.set_match_max(*max),
             Setting::InputBer(ber) => expectb.set_input_ber(*ber),
             Setting::OutputBer(ber) => expectb.set_output_ber(*ber),
+            Setting::LinkOverhead(n) => expectb.set_link_overhead(*n),
             Setting::BerSeed(seed) => expectb.set_ber_seed(*seed),
         }
         Ok(false)

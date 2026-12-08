@@ -815,6 +815,38 @@ impl Io for FdIo {
     }
 }
 
+/// Give a socket's option whose value is an integer.
+///
+/// # Arguments
+///
+/// * `fd`     - The socket's descriptor
+/// * `level`  - The option's level, such as SOL_SOCKET
+/// * `option` - The option, such as SO_TYPE
+///
+/// # Returns
+///
+/// Its value, or None if the descriptor isn't a socket or has no such
+/// option.
+pub(crate) fn socket_option(
+    fd: RawFd,
+    level: libc::c_int,
+    option: libc::c_int,
+) -> Option<libc::c_int> {
+    let mut value: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: value and len are valid for getsockopt to write
+    let got = unsafe {
+        libc::getsockopt(
+            fd,
+            level,
+            option,
+            (&mut value as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    };
+    (got == 0).then_some(value)
+}
+
 /// Say whether a file descriptor is a socket that reads messages: a
 /// datagram, raw or sequenced-packet socket.
 ///
@@ -826,23 +858,10 @@ impl Io for FdIo {
 ///
 /// True if it is.
 fn message_socket(fd: RawFd) -> bool {
-    let mut kind: libc::c_int = 0;
-    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    // SAFETY: kind and len are valid for getsockopt to write
-    let got = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_TYPE,
-            (&mut kind as *mut libc::c_int).cast(),
-            &mut len,
-        )
-    };
-    got == 0
-        && matches!(
-            kind,
-            libc::SOCK_DGRAM | libc::SOCK_RAW | libc::SOCK_SEQPACKET
-        )
+    matches!(
+        socket_option(fd, libc::SOL_SOCKET, libc::SO_TYPE),
+        Some(libc::SOCK_DGRAM | libc::SOCK_RAW | libc::SOCK_SEQPACKET)
+    )
 }
 
 impl Input for FdIo {

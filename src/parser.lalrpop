@@ -1426,6 +1426,13 @@ ConfigCmd: Result<Box<dyn Cmd>, ParsingError> = {
                 },
                 _=>return Err(invalid("a bit error rate, from 0 to 1, as 1e-6")),
             },
+            "link_overhead"=>match (none, numbers.as_deref()) {
+                (true, _)=>Setting::LinkOverhead(None),
+                (_, Some([n])) if n.fract() == 0.0 && *n >= 0.0
+                        && *n <= u32::MAX as f64
+                    =>Setting::LinkOverhead(Some(*n as usize)),
+                _=>return Err(invalid("a whole number of bytes, or none")),
+            },
             "ber_seed"=>match numbers.as_deref() {
                 Some([n]) if n.fract() == 0.0 && *n >= 0.0 && *n <= (1u64 << 53) as f64
                     =>Setting::BerSeed(*n as u64),
@@ -1443,7 +1450,7 @@ ConfigCmd: Result<Box<dyn Cmd>, ParsingError> = {
                     "one of the settings config sets: timeout, max_retries, \
                      log_user, anycase, continue_timer, log_file, \
                      log_append, log_all, match_max, input_ber, \
-                     output_ber, ber_seed, slow or human"),
+                     output_ber, link_overhead, ber_seed, slow or human"),
             }),
         };
         Ok(Ok(Box::new(Config::new(setting))))
