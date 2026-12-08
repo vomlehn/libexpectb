@@ -31,9 +31,8 @@ nix = "0.24.0"
 tcscrc = "=0.1.0"
 termios = "0.3.3"
 thiserror = "1"
-# XTCE, read and used with tcsxtce-parse's run-time codec; it comes
-# from a tcs-xtce checkout beside expectb's until it has all expectb needs
-# and is published, when this becomes a version from crates.io
-tcsxtce-parse = { path = "../../tcs-xtce/rust/tcsxtce-parse" }
+# XTCE, read and used with tcsxtce-parse's run-time codec, at the version
+# tcs-helpers' release set names
+tcsxtce-parse = "=0.8.1"
 # The XTCE model's fixed values are big integers
 num-traits = "0.2"
