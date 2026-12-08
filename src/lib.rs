@@ -3276,6 +3276,132 @@ mod tests {
         (a, b)
     }
 
+    /// Runs a script on a UDP socket that has been sent `input`, and says
+    /// whether it ended with success.
+    ///
+    /// # Arguments
+    ///
+    /// * `script` - The script.
+    /// * `input`  - What its peer sends it first, if anything.
+    ///
+    /// # Returns
+    ///
+    /// Whether the script succeeded.
+    fn succeeds_on(script: &str, input: Option<&[u8]>) -> bool {
+        use std::os::unix::io::AsRawFd;
+        let (a, b) = udp_pair();
+        if let Some(input) = input {
+            b.send(input).unwrap();
+        }
+        let script = format!("config timeout = 0.2; {}", script);
+        let ending = run_on_fd(&script, a.as_raw_fd());
+        matches!(ending, Ok(e) if e.success())
+    }
+
+    /// The if expect chain the tests below are run with: PONG, else PING,
+    /// else anything, each setting $b to say which ran.
+    const IF_EXPECT_CHAIN: &str = "$b = 0; \
+         if expect \"PONG\" { $b = 1; } \
+         else if expect \"PING\" { $b = 2; } \
+         else { $b = 3; }";
+
+    /// Run a script that sets $b to say which branch ran, on a UDP socket
+    /// that has been sent datagrams, and say whether that was the one
+    /// wanted.
+    ///
+    /// # Arguments
+    ///
+    /// * `script` - The script, which sets $b.
+    /// * `sent`   - The datagrams its peer sends it first.
+    /// * `branch` - What $b is to be.
+    ///
+    /// # Returns
+    ///
+    /// Whether $b was `branch` at the end.
+    fn took(script: &str, sent: &[&[u8]], branch: u8) -> bool {
+        use std::os::unix::io::AsRawFd;
+        let (a, b) = udp_pair();
+        for datagram in sent {
+            b.send(datagram).unwrap();
+        }
+        let script = format!(
+            "config timeout = 0.2; {} \
+             if $b == {} {{ exit success; }} exit failure;",
+            script, branch
+        );
+        let ending = run_on_fd(&script, a.as_raw_fd());
+        matches!(ending, Ok(e) if e.success())
+    }
+
+    #[test]
+    fn test_if_expect_runs_the_branch_that_matches() {
+        assert!(took(IF_EXPECT_CHAIN, &[b"PONG"], 1));
+        // An else if expect is another try of the same match, so it sees
+        // the same input
+        assert!(took(IF_EXPECT_CHAIN, &[b"PING"], 2));
+        assert!(took(IF_EXPECT_CHAIN, &[b"zzz"], 3));
+        assert!(took(IF_EXPECT_CHAIN, &[], 3));
+    }
+
+    #[test]
+    fn test_if_expect_may_else_into_an_if() {
+        // The else of an if expect may be an if that tests a condition,
+        // run when nothing matched
+        let script = "$b = 0; $c = true; \
+                      if expect \"PONG\" { $b = 1; } \
+                      else if $c { $b = 2; } \
+                      else { $b = 3; }";
+        assert!(took(script, &[b"PONG"], 1));
+        assert!(took(script, &[b"PING"], 2));
+        assert!(took(&script.replace("true", "false"), &[b"PING"], 3));
+    }
+
+    #[test]
+    fn test_else_if_expect_after_a_condition_is_a_new_match() {
+        // After an else if that tests a condition, an else if expect is a
+        // match of its own, which reads new input: the first match took
+        // the first PING, so only a second one matches it. The first
+        // pattern is anchored, so that the first match fails on the first
+        // PING rather than reading on, looking for PONG, until it times
+        // out; the second searches, past what is left of the first PING
+        let script = "$b = 0; $c = false; \
+                      if expect ^ \"PONG\" { $b = 1; } \
+                      else if $c { $b = 2; } \
+                      else if expect \"PING\" { $b = 3; } \
+                      else { $b = 4; }";
+        assert!(took(script, &[b"PING"], 4));
+        assert!(took(script, &[b"PING", b"PING"], 3));
+    }
+
+    #[test]
+    fn test_if_expect_takes_else_on_a_timeout() {
+        assert!(succeeds_on(
+            "if expect \"PONG\" { exit failure; } else { exit success; }",
+            None
+        ));
+    }
+
+    #[test]
+    fn test_if_expect_without_else_goes_on() {
+        assert!(succeeds_on(
+            "if expect \"PONG\" { exit failure; } exit success;",
+            None
+        ));
+        assert!(!succeeds_on(
+            "if expect \"PONG\" { exit failure; } exit success;",
+            Some(b"PONG")
+        ));
+    }
+
+    #[test]
+    fn test_an_if_may_else_if_expect() {
+        let script = "$n = 1; if $n > 2 { exit failure; } \
+                      else if expect \"PONG\" { exit success; } \
+                      else { exit failure; }";
+        assert!(succeeds_on(script, Some(b"PONG")));
+        assert!(!succeeds_on(script, None));
+    }
+
     #[test]
     fn test_datagram_errors() {
         use std::os::unix::io::AsRawFd;

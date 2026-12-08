@@ -23,10 +23,12 @@ use crate::functions::CrcParams;
 use crate::value::{NameRef, Piece, PrintExpr, Value};
 use crate::expr::{BinOp, Num, Type};
 use crate::pattern::{ByteAtom, Pattern};
-use crate::grammar_help::{constant, extra_cmd, invalid, invalid_owned, name_ref,
-    name_text, number, print_expr, print_items, repeat_count, single, value,
+use crate::grammar_help::{constant, else_chain, extra_cmd, invalid,
+    invalid_owned, name_ref, name_text, number, one, print_expr, print_items,
+    repeat_count, single, value,
     Bracket,
-    AsType, ConfigValue, CrcArg, Decl, ExtraClause, Item};
+    AsType, ConfigValue, CrcArg, Decl, ElseChain, ExtraClause, IfExpectChain,
+    Item};
 use std::cell::RefCell;
 use std::time::Duration;
 
@@ -194,6 +196,7 @@ Command: Result<Box<dyn Cmd>, ParsingError> = {
     <ExpectCmd>,
     <ExpectExtraCmd>,
     <IfCmd>,
+    <IfExpectCmd>,
     <LoopCmd>,
     <MatchCmd>,
     <OnExitCmd>,
@@ -695,29 +698,54 @@ CallArgs: Vec<CallArg> = {
 // if, with else if and else, in Rust's form
 IfCmd: Result<Box<dyn Cmd>, ParsingError> = {
     If <cond:Cond> <cmds:Block> <rest:ElsePart?>=>{
-        let mut branches = vec![(cond, cmds?)];
-        let mut otherwise = None;
-        if let Some(rest) = rest {
-            let (more, last) = rest?;
-            branches.extend(more);
-            otherwise = last;
-        }
-        Ok(Box::new(If::new(branches, otherwise)))
+        let chain = else_chain((cond, cmds?), rest)?;
+        Ok(Box::new(If::new(chain.branches, chain.last)))
     }
 }
 
-ElsePart: Result<(Vec<(Cond, Cmds)>, Option<Cmds>), ParsingError> = {
-    Else <cmds:Block>=>Ok((Vec::new(), Some(cmds?))),
-    Else If <cond:Cond> <cmds:Block> <rest:ElsePart?>=>{
-        let mut branches = vec![(cond, cmds?)];
-        let mut otherwise = None;
-        if let Some(rest) = rest {
-            let (more, last) = rest?;
-            branches.extend(more);
-            otherwise = last;
-        }
-        Ok((branches, otherwise))
-    },
+// What an if does otherwise: more conditions, then the commands of its
+// else, which may be an if expect, a match of its own
+ElsePart: Result<ElseChain<(Cond, Cmds), Option<Cmds>>, ParsingError> = {
+    Else <cmds:Block>=>Ok(ElseChain { branches: Vec::new(),
+                                      last: Some(cmds?) }),
+    <loc:@L> Else <cmd:IfExpectCmd>=>Ok(ElseChain {
+        branches: Vec::new(),
+        last: Some(one(cmd?, loc)),
+    }),
+    Else If <cond:Cond> <cmds:Block> <rest:ElsePart?>=>
+        else_chain((cond, cmds?), rest),
+}
+
+// if expect: the short form of a match. Its commands run when the input
+// matches the pattern; each else if expect is another try of the same
+// match, against the same input, as a match's tries are; and the else
+// runs on anything else -- no match, a timeout, end of file, a full
+// buffer -- so that without an else the script goes on whatever came. An
+// else if that tests a condition is an if of its own, in the else, and an
+// else if expect after it is then a new match, which reads new input.
+IfExpectCmd: Result<Box<dyn Cmd>, ParsingError> = {
+    If <loc:@L> Expect <options:MatchOpts> <pattern:ExpectExpr> <cmds:Block>
+            <rest:IfExpectElse?>=>{
+        let options = MatchOptions { line: loc.lineno(), ..options };
+        let chain = else_chain((None, pattern, cmds?), rest)?;
+        // The otherwise clause alone: a match runs it, too, for a timeout,
+        // end of file or a full buffer that has no clause of its own
+        let otherwise = Some(Clause::new(None, chain.last));
+        Ok(Box::new(match_cmd(budget, loc, chain.branches, otherwise)
+                        .with_options(options)))
+    }
+}
+
+// What an if expect does otherwise: more tries of the same match, then the
+// commands of its else, which may be an if that tests a condition
+IfExpectElse: Result<IfExpectChain, ParsingError> = {
+    Else <cmds:Block>=>Ok(ElseChain { branches: Vec::new(), last: cmds? }),
+    <loc:@L> Else <cmd:IfCmd>=>Ok(ElseChain {
+        branches: Vec::new(),
+        last: one(cmd?, loc),
+    }),
+    Else If Expect <pattern:ExpectExpr> <cmds:Block> <rest:IfExpectElse?>=>
+        else_chain((None, pattern, cmds?), rest),
 }
 
 Cond: Cond = {

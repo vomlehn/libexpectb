@@ -31,6 +31,69 @@ pub enum CrcArg {
     Bool(bool),
 }
 
+/// A block of one command: an else that is another if.
+///
+/// # Arguments
+///
+/// * `cmd` - The command.
+/// * `loc` - Where it is, for its line.
+///
+/// # Returns
+///
+/// The block.
+pub fn one(cmd: Box<dyn Cmd>, loc: TokLoc) -> Cmds {
+    let mut cmds = Cmds::new();
+    cmds.push_at(cmd, loc.lineno());
+    cmds
+}
+
+/// A chain of branches, as an if's else ifs or an if expect's else if
+/// expects make one, and what its last else does.
+pub struct ElseChain<B, E> {
+    /// The branches, in the order written: an if's conditions with their
+    /// commands, or an if expect's tries
+    pub branches: Vec<B>,
+    /// What the last else does: an if's commands, if it has an else, or
+    /// an if expect's, which are none without one
+    pub last: E,
+}
+
+/// The tries of an if expect's chain, each a name it binds, which is
+/// always none, its pattern and its commands, and its else's commands.
+pub type IfExpectChain = ElseChain<(Option<NameRef>, Pattern, Cmds), Cmds>;
+
+/// Put a chain's first branch before those of what follows it.
+///
+/// # Arguments
+///
+/// * `first` - The first branch
+/// * `rest`  - What follows it, if anything: more branches and what the
+///             last else does
+///
+/// # Returns
+///
+/// Every branch, in the order written, and what the last else does,
+/// which is the default, as no commands, without an else.
+///
+/// # Errors
+///
+/// Returns the error of what follows, if it has one.
+pub fn else_chain<B, E: Default>(
+    first: B,
+    rest: Option<Result<ElseChain<B, E>, ParsingError>>,
+) -> Result<ElseChain<B, E>, ParsingError> {
+    let mut chain = ElseChain {
+        branches: vec![first],
+        last: E::default(),
+    };
+    if let Some(rest) = rest {
+        let rest = rest?;
+        chain.branches.extend(rest.branches);
+        chain.last = rest.last;
+    }
+    Ok(chain)
+}
+
 /// Make the use of a name from its token.
 ///
 /// # Arguments
