@@ -94,6 +94,9 @@ pub struct Expectb {
     /// The bit errors injected into what is written, from config
     /// output_ber
     output_errors: inject::BitErrors,
+    /// The link messages are judged to cross, from config link_overhead
+    /// and the I/O object
+    link: inject::Link,
     /// The seed of the errors' random numbers, from config ber_seed
     ber_seed: u64,
     /// The errors' random numbers
@@ -621,6 +624,7 @@ impl Expectb {
             keep_timer: false,
             input_errors: inject::BitErrors::default(),
             output_errors: inject::BitErrors::default(),
+            link: inject::Link::default(),
             ber_seed,
             rng: inject::Rng::new(ber_seed),
             values,
@@ -1835,6 +1839,9 @@ impl Expectb {
             "continue_timer" => Setting::Bool(self.keep_timer),
             "input_ber" => Setting::Number(Some(self.input_errors.ber())),
             "output_ber" => Setting::Number(Some(self.output_errors.ber())),
+            "link_overhead" => {
+                Setting::Number(self.link.setting().map(|n| n as f64))
+            }
             "ber_seed" => Setting::Number(Some(self.ber_seed as f64)),
             "read_size" => Setting::Number(Some(self.buffer.size() as f64)),
             "max_match_memory" => {
@@ -1971,6 +1978,7 @@ impl Expectb {
         };
         let size = inject::write(
             &mut *self.io,
+            &mut self.link,
             &mut self.output_errors,
             &mut self.rng,
             bytes,
@@ -2001,6 +2009,7 @@ impl Expectb {
     ) -> Result<usize, ExpectbExecutorError> {
         inject::write(
             &mut *self.io,
+            &mut self.link,
             &mut self.output_errors,
             &mut self.rng,
             bytes,
@@ -2451,6 +2460,19 @@ impl Expectb {
         self.output_errors.set_ber(ber);
     }
 
+    /// Set the bytes the layers below IP, such as Ethernet, add to each
+    /// message on the link, which count towards its chance of holding an
+    /// error, as config link_overhead does.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The bytes, or None, the default, for Ethernet's 18 on
+    ///             an IP socket that doesn't use loopback, and 0 on
+    ///             anything else
+    pub fn set_link_overhead(&mut self, bytes: Option<usize>) {
+        self.link.set(bytes);
+    }
+
     /// Set how send slow paces what it sends, as config slow does.
     ///
     /// # Arguments
@@ -2795,10 +2817,16 @@ impl Expectb {
         if self.input_errors.active() {
             if self.io.messages() {
                 // A message that would hold an error is dropped, judged
-                // by its whole length
+                // by its whole length on the link
                 let len = self.io.message_len().unwrap_or(size);
-                if self.input_errors.drops(&mut self.rng, len) {
-                    debug!("injected: dropped a {}-byte message", len);
+                let added = self.link.overhead(&*self.io).input();
+                let whole = len.saturating_add(added);
+                if self.input_errors.drops(&mut self.rng, whole) {
+                    debug!(
+                        "injected: dropped a {}-byte message, with {} more \
+                         on the link",
+                        len, added
+                    );
                     return Ok(Read::Dropped);
                 }
             } else {
@@ -3492,6 +3520,52 @@ mod tests {
         let got = io.read(&mut buf, Some(Duration::from_secs(1))).unwrap();
         assert_eq!(got, Some(4));
         assert_eq!(io.message_len(), Some(100));
+    }
+
+    #[test]
+    fn test_link_overhead() {
+        use std::os::unix::io::AsRawFd;
+        // At this rate a 1-byte message is all but never dropped, and one
+        // with a million bytes more on the link all but always
+        let (a, b) = udp_pair();
+        b.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let fd = a.as_raw_fd();
+        let mut buf = [0u8; 4];
+        let rate = "config ber_seed = 1; config output_ber = 1e-5; \
+                    config input_ber = 1e-5; config timeout = 0.2;";
+        let large = "config link_overhead = 1000000;";
+        run_on_fd(&format!("{} send \"a\";", rate), fd).unwrap();
+        assert_eq!(b.recv(&mut buf).unwrap(), 1);
+        run_on_fd(&format!("{} {} send \"a\";", rate, large), fd).unwrap();
+        assert!(b.recv(&mut buf).is_err());
+        let wait = "match { try($_) \"a\" { exit success; } \
+                    timeout { exit failure; } }";
+        for (setting, arrives) in [
+            ("", true),
+            (large, false),
+            ("config link_overhead = none;", true),
+        ] {
+            b.send(b"a").unwrap();
+            let script = format!("{} {} {}", rate, setting, wait);
+            let ending = run_on_fd(&script, fd).unwrap();
+            assert_eq!(ending.success(), arrives, "{}", setting);
+        }
+        // It can be read back, and is none until it is set
+        let ending = run_on_fd(
+            "$a = config link_overhead; config link_overhead = 18; \
+             $b = config link_overhead; \
+             if $a == none && $b == 18 { exit success; } exit failure;",
+            fd,
+        );
+        assert!(matches!(&ending, Ok(e) if e.success()), "{:?}", ending);
+        // A part of a byte, or what isn't a number, is refused
+        for bad in ["1.5", "true"] {
+            let script = format!("config link_overhead = {};", bad);
+            let options = crate::parse::CompileOptions::default();
+            assert!(crate::parse::compile_with_options(&script, &options, &[])
+                .is_err());
+        }
     }
 
     #[test]
