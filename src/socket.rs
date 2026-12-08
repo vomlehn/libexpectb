@@ -252,7 +252,12 @@ impl SocketConfig {
         let protocol = protocol(&protocol_str)?;
         check_protocol(socktype, protocol, protocol_str)?;
         let address = address_family(&address_str)?;
-        let flags = flags(&flags_str)?;
+        let mut flags = flags(&flags_str)?;
+        // AI_ADDRCONFIG leaves out a family only loopback has an address
+        // of, which is wrong if it was asked for, as for ::1
+        if address != AddressFamily::Unspec {
+            flags &= !AI_ADDRCONFIG;
+        }
         Ok(SocketConfig {
             address: address,
             socktype: socktype,
@@ -392,42 +397,92 @@ fn protocol(name: &str) -> Result<i32, ExpectbExecutorError> {
     Err(ExpectbExecutorError::UnknownProtocol(name.to_string()))
 }
 
-// Split an array of strings with format host:port and return the result
-// as a vector of HostPort structures
+/// Split addresses, each written host:port.
+///
+/// # Arguments
+///
+/// * `address` - The addresses, at most two
+///
+/// # Returns
+///
+/// Their hosts and ports.
+///
+/// # Errors
+///
+/// Returns `TooManyAddresses`, or `InvalidAddress` for one that isn't
+/// written so.
 fn host_ports<'a>(
-    address: &'a [&str],
+    address: &[&'a str],
 ) -> Result<Vec<HostPort<'a>>, ExpectbExecutorError> {
     if address.len() > 2 {
         return Err(ExpectbExecutorError::TooManyAddresses);
     }
-
-    let mut result = Vec::<HostPort>::new();
-
-    for addr in address {
-        let host_port = match addr.find(':') {
-            None => HostPort {
-                host: Some(addr),
-                port: None,
-            },
-            Some(pos) => HostPort {
-                host: Some(&addr[..pos]),
-                port: Some(&addr[pos + 1..]),
-            },
-        };
-        result.push(host_port);
-    }
-
-    Ok(result)
+    address.iter().map(|addr| HostPort::parse(addr)).collect()
 }
 
+/// A host and port, as given on the command line.
+#[derive(Debug, PartialEq)]
 struct HostPort<'a> {
+    /// The host, an IPv6 address without its brackets
     host: Option<&'a str>,
+    /// The port's number or name, if it was given
     port: Option<&'a str>,
+}
+
+impl<'a> HostPort<'a> {
+    /// Split an address: host:port, or [host]:port for an IPv6 address,
+    /// whose own colons the brackets set apart, as a URL has it. The port
+    /// may be left out.
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - The address
+    ///
+    /// # Returns
+    ///
+    /// The host and port.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidAddress` for an IPv6 address without brackets, or
+    /// brackets around anything else.
+    fn parse(addr: &'a str) -> Result<HostPort<'a>, ExpectbExecutorError> {
+        let invalid = || ExpectbExecutorError::InvalidAddress(addr.to_string());
+        let (host, port) = match addr.strip_prefix('[') {
+            Some(rest) => {
+                let (host, rest) = rest.split_once(']').ok_or_else(invalid)?;
+                // A link-local address may name its interface after a %
+                let ip = host.split_once('%').map_or(host, |(ip, _)| ip);
+                ip.parse::<Ipv6Addr>().map_err(|_| invalid())?;
+                match rest {
+                    "" => (host, None),
+                    _ => (
+                        host,
+                        Some(rest.strip_prefix(':').ok_or_else(invalid)?),
+                    ),
+                }
+            }
+            None => match addr.split_once(':') {
+                None => (addr, None),
+                Some((host, port)) => (host, Some(port)),
+            },
+        };
+        if port.is_some_and(|port| port.contains(':')) {
+            return Err(invalid());
+        }
+        Ok(HostPort {
+            host: Some(host),
+            port,
+        })
+    }
 }
 
 impl<'a> std::fmt::Display for HostPort<'a> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.host.unwrap_or(""))?;
+        match self.host.unwrap_or("") {
+            host if host.contains(':') => write!(f, "[{}]", host)?,
+            host => write!(f, "{}", host)?,
+        }
         match self.port {
             None => Ok(()),
             Some(port) => write!(f, ":{}", port),
@@ -464,12 +519,14 @@ impl Datagram {
     pub fn new(
         mut addrinfo_iters: Vec<AddrInfoIter>,
     ) -> Result<Box<dyn Io>, ExpectbExecutorError> {
-        let (remotes, local) = match addrinfo_iters.as_mut_slice() {
+        let (remotes, locals) = match addrinfo_iters.as_mut_slice() {
             [] => return Err(ExpectbExecutorError::TooFewAddresses),
             [remotes] => (remotes, None),
-            [remotes, locals] => (remotes, Some(local_socket(locals)?)),
+            [remotes, locals] => (remotes, Some(locals)),
             _ => return Err(ExpectbExecutorError::TooManyAddresses),
         };
+        let locals: Option<Vec<SocketAddr>> =
+            locals.map(|l| l.flatten().map(|a| a.sockaddr).collect());
 
         // Try each address, reporting the last failure if none work
         let mut error = ExpectbExecutorError::RemoteSocketCreateFailed;
@@ -479,7 +536,7 @@ impl Datagram {
                 Ok(addrinfo) => addrinfo.sockaddr,
             };
             crate::debug!("connect to {}", sockaddr);
-            match connected_socket(local.as_ref(), sockaddr) {
+            match connected_socket(locals.as_deref(), sockaddr) {
                 Err(e) => error = e,
                 Ok(sock) => {
                     return Ok(Box::new(Datagram {
@@ -727,41 +784,12 @@ impl SocketIo for Stream {
     }
 }
 
-/// Make a UDP socket on the local address the script's user gave.
-///
-/// # Arguments
-///
-/// * `addrs` - The addresses it resolves to, tried in turn
-///
-/// # Returns
-///
-/// The socket.
-///
-/// # Errors
-///
-/// Returns the last failure if none of them work.
-fn local_socket(
-    addrs: &mut AddrInfoIter,
-) -> Result<UdpSocket, ExpectbExecutorError> {
-    let mut error = ExpectbExecutorError::LocalSocketCreateFailed;
-    for addrinfo in addrs {
-        let sockaddr = match addrinfo {
-            Err(_) => continue,
-            Ok(addrinfo) => addrinfo.sockaddr,
-        };
-        match UdpSocket::bind(sockaddr) {
-            Err(e) => error = ExpectbExecutorError::BindFailed(sockaddr, e),
-            Ok(sock) => return Ok(sock),
-        }
-    }
-    Err(error)
-}
-
 /// Make a UDP socket connected to an address.
 ///
 /// # Arguments
 ///
-/// * `local`  - A socket on the local address to use, or None to let the
+/// * `locals` - The local addresses to choose from, of which those of the
+///              remote one's family are tried in turn, or None to let the
 ///              system choose one that reaches the remote address
 /// * `remote` - The address to connect to
 ///
@@ -771,36 +799,47 @@ fn local_socket(
 ///
 /// # Errors
 ///
-/// Returns an error if it can't be made or connected.
+/// Returns the last failure if it can't be made or connected.
 fn connected_socket(
-    local: Option<&UdpSocket>,
+    locals: Option<&[SocketAddr]>,
     remote: SocketAddr,
 ) -> Result<UdpSocket, ExpectbExecutorError> {
-    let sock = match local {
-        Some(local) => local.try_clone()?,
-        None => {
-            // Connecting replaces the unspecified address with the one
-            // the route to the remote address uses
-            let any = match remote {
-                SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-            };
-            let any = SocketAddr::new(any, 0);
-            UdpSocket::bind(any)
-                .map_err(|e| ExpectbExecutorError::BindFailed(any, e))?
+    // Connecting replaces the unspecified address with the one the route
+    // to the remote address uses
+    let any = [SocketAddr::new(
+        match remote {
+            SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        },
+        0,
+    )];
+    let mut error = ExpectbExecutorError::LocalSocketCreateFailed;
+    for local in locals.unwrap_or(&any) {
+        if local.is_ipv4() != remote.is_ipv4() {
+            continue;
         }
-    };
-    sock.connect(remote)
-        .map_err(|e| ExpectbExecutorError::ConnectFailed(remote, e))?;
-    if let Ok(addr) = sock.local_addr() {
-        crate::debug!("local socket is {}", addr);
+        let sock = match UdpSocket::bind(local) {
+            Err(e) => {
+                error = ExpectbExecutorError::BindFailed(*local, e);
+                continue;
+            }
+            Ok(sock) => sock,
+        };
+        if let Err(e) = sock.connect(remote) {
+            error = ExpectbExecutorError::ConnectFailed(remote, e);
+            continue;
+        }
+        if let Ok(addr) = sock.local_addr() {
+            crate::debug!("local socket is {}", addr);
+        }
+        return Ok(sock);
     }
-    Ok(sock)
+    Err(error)
 }
 
 #[cfg(test)]
 mod test {
-    use super::{address_family, connected_socket, protocol, socket_type};
+    use super::{address_family, protocol, socket_type, HostPort};
     use crate::ExpectbExecutorError;
     use nix::sys::socket::{AddressFamily, SockType};
     use std::net::UdpSocket;
@@ -895,11 +934,71 @@ mod test {
         // One that is given is used
         let info = open(&["127.0.0.1:9", "127.0.0.2:0"]).unwrap().describe();
         assert_eq!(info.local_host.as_deref(), Some("127.0.0.2"));
-        // An IPv6 one, where there is any IPv6
-        if UdpSocket::bind("[::1]:0").is_ok() {
-            let remote = "[::1]:9".parse().unwrap();
-            let sock = connected_socket(None, remote).unwrap();
-            assert!(sock.local_addr().unwrap().ip().is_loopback());
+    }
+
+    #[test]
+    fn test_ipv6() {
+        use std::net::TcpListener;
+        // Where there is any IPv6, it works as IPv4 does
+        let Ok(listener) = TcpListener::bind("[::1]:0") else {
+            return;
+        };
+        let port = listener.local_addr().unwrap().port();
+        let remote = format!("[::1]:{}", port);
+        for spec in [
+            "socket:inet6,dgram,udp",
+            "socket:unspec,dgram",
+            "socket:inet6,stream,tcp",
+            "socket",
+        ] {
+            let info = crate::io::open(spec, &[&remote]).unwrap().describe();
+            assert_eq!(info.peer_host.as_deref(), Some("::1"), "{}", spec);
+            assert_eq!(info.peer_port, Some(port), "{}", spec);
+            assert_eq!(info.local_host.as_deref(), Some("::1"), "{}", spec);
+        }
+        // With a local address too, and one of the other family refused
+        let open =
+            |local| crate::io::open("socket:unspec,dgram", &[&remote, local]);
+        let sock = UdpSocket::bind("[::1]:0").unwrap();
+        let free = sock.local_addr().unwrap().port();
+        drop(sock);
+        let local = format!("[::1]:{}", free);
+        let info = open(&local).unwrap().describe();
+        assert_eq!(info.local_port, Some(free));
+        assert!(open("127.0.0.1:0").is_err());
+    }
+
+    #[test]
+    fn test_host_port() {
+        for (addr, host, port) in [
+            ("h", "h", None),
+            ("h:7", "h", Some("7")),
+            ("127.0.0.1:http", "127.0.0.1", Some("http")),
+            ("[::1]", "::1", None),
+            ("[::1]:7", "::1", Some("7")),
+            ("[::]:http", "::", Some("http")),
+            ("[fe80::1%eth0]:7", "fe80::1%eth0", Some("7")),
+            ("[::ffff:127.0.0.1]:7", "::ffff:127.0.0.1", Some("7")),
+        ] {
+            let got = HostPort::parse(addr).unwrap();
+            let host = Some(host);
+            assert_eq!(got, HostPort { host, port });
+            assert_eq!(got.to_string(), addr);
+        }
+        for addr in [
+            "::1",
+            "::1:7",
+            "fe80::1%eth0",
+            "[::1",
+            "[::1]7",
+            "[::1]:7:8",
+            "[h]:7",
+            "[127.0.0.1]:7",
+            "[]:7",
+            "h:7:8",
+        ] {
+            let err = HostPort::parse(addr).unwrap_err().to_string();
+            assert!(err.contains("[::1]:7000"), "{}: {}", addr, err);
         }
     }
 

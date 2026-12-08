@@ -2990,6 +2990,11 @@ pub enum ExpectbExecutorError {
          expectb with the fd I/O type"
     )]
     UnsupportedAddressFamily(String),
+    #[error(
+        "\"{0}\" isn't an address, host:port; an IPv6 address goes in \
+         brackets, as [::1]:7000"
+    )]
+    InvalidAddress(String),
     #[error("Too few addresses supplied")]
     TooFewAddresses,
     #[error("Too many addresses supplied")]

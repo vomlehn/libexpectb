@@ -88,7 +88,9 @@ A program parses a script once and runs it as often as it likes, each
 time on an I/O object written as on expectb's command line, such as
 .Ql socket:inet,stream,tcp
 with the argument
-.Ql 127.0.0.1:9999 ,
+.Ql 127.0.0.1:9999
+or
+.Ql [::1]:9999 ,
 or
 .Ql tty:115200:8n1
 with
