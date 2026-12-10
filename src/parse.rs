@@ -9,6 +9,7 @@ use crate::parser;
 use crate::parser_error::ParserError;
 pub use crate::resolve::Recursion;
 use crate::resolve::Resolver;
+use crate::syntax_error;
 use crate::value::Value;
 use std::cell::RefCell;
 use thiserror::Error;
@@ -239,7 +240,7 @@ pub fn compile_with_xtce(
 
     let parser = parser::ProgramParser::new();
     let cmds = match parser.parse(&budget, lexer) {
-        Err(e) => return Err(CompileError::Parse(e.to_string())),
+        Err(e) => return Err(CompileError::Parse(syntax_error::message(&e))),
         Ok(Err(e)) => return Err(CompileError::Parser(e)),
         Ok(Ok(cmds)) => cmds,
     };

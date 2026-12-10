@@ -441,16 +441,71 @@ fn write_joined<T: fmt::Display>(
         if i > 0 {
             write!(f, "{}", sep)?;
         }
-        write!(f, "{}", item)?;
+        write_part(f, item)?;
     }
     Ok(())
 }
 
+/// Write a part of a pattern in the form the whole is being written in:
+/// with `{:#}` when the whole is, so that its literals are text strings
+/// there too.
+///
+/// # Arguments
+///
+/// * `f`    - Where to write
+/// * `part` - The part
+///
+/// # Errors
+///
+/// Returns an error if writing fails.
+fn write_part<T: fmt::Display>(
+    f: &mut fmt::Formatter<'_>,
+    part: &T,
+) -> fmt::Result {
+    if f.alternate() {
+        write!(f, "{:#}", part)
+    } else {
+        write!(f, "{}", part)
+    }
+}
+
+/// Give the bytes a literal matches, if it matches only one byte in each
+/// place.
+///
+/// # Arguments
+///
+/// * `atoms` - The literal's atoms
+///
+/// # Returns
+///
+/// The bytes, or None if an atom is a mask or a range.
+fn exact_bytes(atoms: &[ByteAtom]) -> Option<Vec<u8>> {
+    atoms
+        .iter()
+        .map(|atom| match *atom {
+            ByteAtom::Mask { value, mask: 0xff } => Some(value),
+            _ => None,
+        })
+        .collect()
+}
+
 impl fmt::Display for Pattern {
-    /// Write the pattern in script syntax. A literal is always written as
-    /// a hex string, and an empty pattern as `[]`.
+    /// Write the pattern in script syntax. A literal is written as a hex
+    /// string, and an empty pattern as `0x[]`; with `{:#}`, for a message
+    /// a person reads, a literal that can be is written as a text string
+    /// instead, as `"hello\n"`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Pattern::Literal(atoms) if f.alternate() => {
+                match exact_bytes(atoms).and_then(crate::text_string) {
+                    Some(text) => write!(f, "{}", text),
+                    None => {
+                        write!(f, "0x[")?;
+                        write_joined(f, atoms, " ")?;
+                        write!(f, "]")
+                    }
+                }
+            }
             Pattern::Literal(atoms) => {
                 write!(f, "0x[")?;
                 write_joined(f, atoms, " ")?;
@@ -464,14 +519,18 @@ impl fmt::Display for Pattern {
             Pattern::Concat(parts) if parts.is_empty() => write!(f, "0x[]"),
             Pattern::Concat(parts) => write_joined(f, parts, " "),
             Pattern::Alt(parts) => write_joined(f, parts, " | "),
-            Pattern::Group(sub) => write!(f, "( {} )", sub),
+            Pattern::Group(sub) => {
+                write!(f, "( ")?;
+                write_part(f, sub.as_ref())?;
+                write!(f, " )")
+            }
             Pattern::Repeat {
                 sub,
                 min,
                 max,
                 lazy,
             } => {
-                write!(f, "{}", sub)?;
+                write_part(f, sub.as_ref())?;
                 match (*min, *max) {
                     (0, None) => write!(f, "*")?,
                     (1, None) => write!(f, "+")?,

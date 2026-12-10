@@ -45,6 +45,7 @@ pub mod send;
 pub mod settings;
 pub mod socket;
 pub mod stack;
+mod syntax_error;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 pub mod value;
@@ -2960,6 +2961,66 @@ pub(crate) fn decodes(
 }
 
 // Return bytes as hex, the way they would be written in a script
+/// Give bytes as a script would write them in a text string, when they
+/// can be: printable ASCII, with `\r`, `\n` and `\\` the escapes a
+/// text string allows. A double quote has no escape, so it can't be.
+///
+/// # Arguments
+///
+/// * `bytes` - The bytes
+///
+/// # Returns
+///
+/// The text string, in double quotes, or None if the bytes can't be
+/// written as one, or there are none.
+pub(crate) fn text_string(
+    bytes: impl IntoIterator<Item = u8>,
+) -> Option<String> {
+    let mut out = String::from("\"");
+    for byte in bytes {
+        match byte {
+            b'\r' => out.push_str("\\r"),
+            b'\n' => out.push_str("\\n"),
+            b'\\' => out.push_str("\\\\"),
+            b'"' => return None,
+            0x20..=0x7e => out.push(byte as char),
+            _ => return None,
+        }
+    }
+    if out.len() == 1 {
+        return None;
+    }
+    out.push('"');
+    Some(out)
+}
+
+/// Give bytes for a person to read in a message: as a text string where
+/// they can be written as one, as `text_string()` says, as a hex string
+/// otherwise, and as "nothing" when there are none.
+///
+/// # Arguments
+///
+/// * `bytes` - The bytes
+///
+/// # Returns
+///
+/// The bytes as a script would write them, or "nothing".
+pub(crate) fn shown_bytes(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return "nothing".to_string();
+    }
+    text_string(bytes.iter().copied()).unwrap_or_else(|| hex_string(bytes))
+}
+
+/// Give bytes as a hex string, as a script writes one.
+///
+/// # Arguments
+///
+/// * `bytes` - The bytes
+///
+/// # Returns
+///
+/// The hex string, such as `0x[68 69]`.
 pub(crate) fn hex_string(bytes: &[u8]) -> String {
     let bytes: Vec<String> =
         bytes.iter().map(|byte| format!("{:02x}", byte)).collect();
@@ -3015,14 +3076,14 @@ pub enum ExpectbExecutorError {
     BindFailed(std::net::SocketAddr, #[source] std::io::Error),
     #[error("Expected I/O size of {0} but found {1}")]
     IoSizeError(usize, usize),
-    #[error("Expected {0} but received {}", hex_string(.1))]
+    #[error("Expected {0} but received {}", shown_bytes(.1))]
     ExpectMismatch(String, Vec<u8>),
-    #[error("Timed out waiting for {0}, received {}", hex_string(.1))]
+    #[error("Timed out waiting for {0}, received {}", shown_bytes(.1))]
     ExpectTimeout(String, Vec<u8>),
     #[error(
         "More than {1} bytes came waiting for {0}, the most kept; \
          received {}",
-        hex_string(.2)
+        shown_bytes(.2)
     )]
     ExpectOverrun(String, usize, Vec<u8>),
     #[error("Unable to look up \"{0}\": {1}")]
@@ -4453,7 +4514,7 @@ mod tests {
         let (result, output) = run(cmds, vec![Some(b"Hx")]);
         match result {
             Err(ExpectbExecutorError::ExpectMismatch(expected, received)) => {
-                assert_eq!(expected, "^ 0x[48 69]");
+                assert_eq!(expected, "^ \"Hi\"");
                 assert_eq!(received, b"Hx".to_vec());
             }
             _ => panic!("Unexpected result {:?}", result),
@@ -4469,7 +4530,7 @@ mod tests {
         let (result, _) = run(cmds, vec![Some(b"H"), None]);
         match result {
             Err(ExpectbExecutorError::ExpectTimeout(expected, received)) => {
-                assert_eq!(expected, "0x[48 69]");
+                assert_eq!(expected, "\"Hi\"");
                 assert_eq!(received, b"H".to_vec());
             }
             _ => panic!("Unexpected result {:?}", result),
@@ -4580,7 +4641,21 @@ mod tests {
         let (result, _) = run(cmds, vec![Some(b"Hx")]);
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Expected ^ 0x[48 69] but received 0x[48 78]"
+            "Expected ^ \"Hi\" but received \"Hx\""
+        );
+    }
+
+    #[test]
+    fn test_error_display_bytes_that_are_not_text() {
+        // Bytes a text string can't hold are shown as a hex string
+        let expr =
+            Pattern::Concat(vec![Pattern::Start, expect_expr(&[(0x80, 0xff)])]);
+        let cmds = cmds(vec![Box::new(Expect::new(expr))]);
+
+        let (result, _) = run(cmds, vec![Some(&[0x01])]);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Expected ^ 0x[80] but received 0x[01]"
         );
     }
 

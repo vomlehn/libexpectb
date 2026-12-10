@@ -476,9 +476,9 @@ impl<'input> fmt::Display for Tok<'input> {
 pub enum LexicalError<'input> {
     #[error("Unexpected end of file")]
     UnexpectedEOF,
-    #[error("Invalid input: {0}")]
+    #[error("{1}Invalid input: {0}")]
     InvalidInput(&'input str, TokLoc<'input>),
-    #[error("Invalid keyword: {0}{1}")]
+    #[error("{1}Invalid keyword: {0}")]
     InvalidKeyword(&'input str, TokLoc<'input>),
     #[error(
         "{1}Invalid byte \"{0}\", which must fit in a byte: up to ff in 0x[...], \
@@ -521,6 +521,62 @@ pub enum LexicalError<'input> {
     #[error("{2}Invalid value \"{1}\" for config {0}, which must be {3}")]
     InvalidConfigValue(&'input str, &'input str, TokLoc<'input>, &'static str),
 }
+
+/// The punctuation tokens' names and spellings. The lexer recognizes
+/// them a character at a time and so spells them nowhere else; syntax
+/// errors name tokens by these, and docs/lalrpop2bnf.py reads this table
+/// for the syntax in expectb(1).
+pub(crate) const PUNCTUATION: &[(&str, &str)] = &[
+    ("Bar", "|"),
+    ("Colon", ":"),
+    ("Comma", ","),
+    ("Dash", "-"),
+    ("Dollar", "$"),
+    ("Dot", "."),
+    ("Caret", "^"),
+    ("EqEq", "=="),
+    ("Equals", "="),
+    ("NotEq", "!="),
+    ("LBrace", "{"),
+    ("LParen", "("),
+    ("Plus", "+"),
+    ("PlusLazy", "+?"),
+    ("Question", "?"),
+    ("QuestionLazy", "??"),
+    ("RBrace", "}"),
+    ("RepeatOpen", "{("),
+    ("RBracket", "]"),
+    ("RParen", ")"),
+    ("Semicolon", ";"),
+    ("Star", "*"),
+    ("StarLazy", "*?"),
+    ("Amp", "&"),
+    ("AmpEq", "&="),
+    ("AndAnd", "&&"),
+    ("Bang", "!"),
+    ("BarEq", "|="),
+    ("CaretEq", "^="),
+    ("DotDot", ".."),
+    ("DotDotEq", "..="),
+    ("Ge", ">="),
+    ("Gt", ">"),
+    ("LBracket", "["),
+    ("Le", "<="),
+    ("Lt", "<"),
+    ("MinusEq", "-="),
+    ("Arrow", "->"),
+    ("OrOr", "||"),
+    ("Percent", "%"),
+    ("PercentEq", "%="),
+    ("PlusEq", "+="),
+    ("Shl", "<<"),
+    ("ShlEq", "<<="),
+    ("Shr", ">>"),
+    ("ShrEq", ">>="),
+    ("Slash", "/"),
+    ("SlashEq", "/="),
+    ("StarEq", "*="),
+];
 
 // Location of a token
 // * offset:    Offset within the char_indices associated with a character

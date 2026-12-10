@@ -1706,16 +1706,16 @@ impl Expect {
     ) -> ExpectbExecutorError {
         match (outcome.cut_short, expectb.last_cut()) {
             (false, _) => ExpectbExecutorError::ExpectMismatch(
-                self.compiled.pattern.to_string(),
+                format!("{:#}", self.compiled.pattern),
                 expectb.looked_at(),
             ),
             (true, BytesKind::Overrun) => ExpectbExecutorError::ExpectOverrun(
-                self.compiled.pattern.to_string(),
+                format!("{:#}", self.compiled.pattern),
                 expectb.last_most(),
                 expectb.looked_at(),
             ),
             (true, _) => ExpectbExecutorError::ExpectTimeout(
-                self.compiled.pattern.to_string(),
+                format!("{:#}", self.compiled.pattern),
                 expectb.looked_at(),
             ),
         }
