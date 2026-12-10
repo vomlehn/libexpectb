@@ -5,7 +5,7 @@ a file, following expect(1). A script sends bytes, expects a reply that
 matches a pattern, and acts on what came back, so a test can play the
 other end of a protocol and see at once when the software it talks to
 says something unexpected. It is
-[libexpectb](https://crates.io/crates/libexpectb), the Rust library the
+[libexpectb](https://github.com/vomlehn/libexpectb), the Rust library the
 `expectb` command is built on, as a Python extension module.
 
 > **Warning:** expectb is an alpha release. It is not fully tested, it is
@@ -15,9 +15,17 @@ says something unexpected. It is
 
     pip install expectb
 
+**PyPI publication is pending.** Until expectb is on PyPI, pip answers
+`No matching distribution found for expectb`; build the wheel from an
+[expectb](https://github.com/vomlehn/expectb) checkout instead, and
+install it, in a virtual environment:
+
+    pip install maturin
+    (cd libexpectb/python && maturin build --release)
+    pip install libexpectb/python/target/wheels/expectb-*.whl
+
 One wheel serves every Python from 3.10 on, as it uses Python's stable
-ABI. To build one from a checkout, run `maturin build --release` in
-`libexpectb/python`.
+ABI.
 
 ## Using it
 
