@@ -94,8 +94,9 @@ dual licensed as above, without any additional terms or conditions.
     published: the crate is `publish = false`). Needs:
     - a Rust toolchain: [rustup](https://rustup.rs) or the system; not
       supplied.
-    - `tcsxtce-parse`: a tcs-xtce checkout beside expectb's,
-      `../tcs-xtce`; not supplied.
+    - `tcsxtce-parse`, which reads XTCE and has its run-time codec:
+      [tcs-xtce](https://github.com/vomlehn/tcs-xtce), from crates.io;
+      Cargo fetches it.
     - `tcscrc`, CRC software, a Rust library with C/C++ and Python
       bridges, whose catalogue gives the CRC presets:
       [tcscrc](https://github.com/vomlehn/tcscrc), from crates.io; Cargo

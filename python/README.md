@@ -70,10 +70,8 @@ Licensed under either of the Apache License, Version 2.0
     - to build from source, maturin 1: PyPI; pip fetches it.
     - to build from source, `libexpectb`: the checkout this package is
       in; Cargo builds it.
-    - to build from source, a tcs-xtce checkout beside expectb's,
-      `../tcs-xtce`; not supplied.
-    - to build from source, `pyo3` and `nix`: crates.io; Cargo fetches
-      them.
+    - to build from source, `pyo3`, `nix` and, for libexpectb,
+      `tcsxtce-parse`: crates.io; Cargo fetches them.
 
 ## See also
 

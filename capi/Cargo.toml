@@ -18,7 +18,7 @@ crate-type = ["cdylib", "staticlib"]
 libexpectb = { path = ".." }
 nix = "0.24.0"
 
-# This builds on its own, not in expectb's workspace, as libexpectb,
-# which reads XTCE for it, needs tcs-xtce from a checkout beside expectb's
-# until tcs-xtce's run-time codec is on crates.io
+# This builds on its own, not in expectb's workspace, as it did while
+# tcsxtce-parse came from a tcs-xtce checkout beside expectb's; now that it
+# comes from crates.io it could join the workspace
 [workspace]
