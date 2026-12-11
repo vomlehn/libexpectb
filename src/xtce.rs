@@ -57,6 +57,9 @@ pub enum Measure {
 /// The most bytes of text an XtceError holds
 pub const XTCE_ERROR_MAX: usize = 120;
 
+// An XtceError counts its text in a u8.
+const _: () = assert!(XTCE_ERROR_MAX <= u8::MAX as usize);
+
 /// Why XTCE refused something as a script runs: a value that isn't one of
 /// a type, or bytes that aren't a container, such as a packet whose CRC
 /// is wrong. Its text, which names the field when there is one, is held
@@ -68,8 +71,9 @@ pub const XTCE_ERROR_MAX: usize = 120;
 pub struct XtceError {
     /// The text's bytes, of which the first `len` are used
     text: [u8; XTCE_ERROR_MAX],
-    /// How many bytes of `text` are used
-    len: usize,
+    /// How many bytes of `text` are used: a u8, which XTCE_ERROR_MAX fits
+    /// in, so that the error stays small enough to return by value
+    len: u8,
     /// What kind of failure it is
     kind: XtceErrorKind,
 }
@@ -174,20 +178,22 @@ impl XtceError {
     /// The text.
     pub fn as_str(&self) -> &str {
         // Only whole characters are ever written
-        std::str::from_utf8(&self.text[..self.len]).unwrap_or("")
+        std::str::from_utf8(&self.text[..usize::from(self.len)]).unwrap_or("")
     }
 }
 
 impl std::fmt::Write for XtceError {
     /// Add text, as much of it as fits, cut at a character's start.
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        let room = XTCE_ERROR_MAX - self.len;
+        let used = usize::from(self.len);
+        let room = XTCE_ERROR_MAX - used;
         let mut n = s.len().min(room);
         while !s.is_char_boundary(n) {
             n -= 1;
         }
-        self.text[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
-        self.len += n;
+        self.text[used..used + n].copy_from_slice(&s.as_bytes()[..n]);
+        // No more than XTCE_ERROR_MAX, which fits in a u8
+        self.len = (used + n) as u8;
         match n == s.len() {
             true => Ok(()),
             false => Err(std::fmt::Error),

@@ -219,10 +219,7 @@ pub fn extra_cmd<'input>(
     line: usize,
     after: bool,
     clauses: Vec<(TokLoc<'input>, ExtraClause)>,
-) -> Result<
-    CmdResult,
-    ParseError<TokLoc<'input>, Tok<'input>, LexicalError<'input>>,
-> {
+) -> GrammarResult<'input, CmdResult> {
     let mut tries = Vec::new();
     let mut timeout = None;
     let mut eof = None;
@@ -243,7 +240,7 @@ pub fn extra_cmd<'input>(
             },
             ExtraClause::Timeout(name, cmds) => {
                 if timeout.is_some() {
-                    return Err(twice());
+                    return Err(Box::new(twice()));
                 }
                 match cmds {
                     Ok(cmds) => timeout = Some(Clause::new(name, cmds)),
@@ -252,7 +249,7 @@ pub fn extra_cmd<'input>(
             }
             ExtraClause::Eof(name, cmds) => {
                 if eof.is_some() {
-                    return Err(twice());
+                    return Err(Box::new(twice()));
                 }
                 match cmds {
                     Ok(cmds) => eof = Some(Clause::new(name, cmds)),
@@ -261,7 +258,7 @@ pub fn extra_cmd<'input>(
             }
             ExtraClause::Overrun(name, cmds) => {
                 if overrun.is_some() {
-                    return Err(twice());
+                    return Err(Box::new(twice()));
                 }
                 match cmds {
                     Ok(cmds) => overrun = Some(Clause::new(name, cmds)),
@@ -280,6 +277,29 @@ pub fn extra_cmd<'input>(
 /// The type of a parse error from an action of the grammar
 pub type GrammarError<'input> =
     ParseError<TokLoc<'input>, Tok<'input>, LexicalError<'input>>;
+
+/// What the grammar's helpers return: a value, or a parse error, boxed as
+/// the error is several times the size of most values, and is made only
+/// while a script is parsed. The grammar's actions unbox it with
+/// [`unbox`], as lalrpop takes the error itself.
+pub type GrammarResult<'input, T> = Result<T, Box<GrammarError<'input>>>;
+
+/// Take a helper's boxed parse error out of its box, for an action of the
+/// grammar, which lalrpop has return the error itself.
+///
+/// # Arguments
+///
+/// * `result` - What the helper returned
+///
+/// # Returns
+///
+/// The same value, or the same error unboxed.
+// lalrpop has an action return its error unboxed, so this must return
+// what clippy calls too large; every other helper returns it boxed.
+#[allow(clippy::result_large_err)]
+pub fn unbox<T>(result: GrammarResult<'_, T>) -> Result<T, GrammarError<'_>> {
+    result.map_err(|e| *e)
+}
 
 /// Make a parse error for an action of the grammar.
 ///
@@ -446,7 +466,7 @@ impl<'input> Pratt<'input> {
     ///
     /// Returns an error for an operator with nothing after it, or
     /// comparisons written one after another.
-    fn expr(&mut self, min: u8) -> Result<Piece, GrammarError<'input>> {
+    fn expr(&mut self, min: u8) -> GrammarResult<'input, Piece> {
         let mut lhs = self.unary()?;
         loop {
             match self.items.peek() {
@@ -463,11 +483,11 @@ impl<'input> Pratt<'input> {
                         (op.is_comparison(), self.items.peek())
                     {
                         if binop(next).is_some_and(|o| o.is_comparison()) {
-                            return Err(invalid(
+                            return Err(Box::new(invalid(
                                 "comparisons can't follow one another: use \
                                  && or parentheses",
                                 loc,
-                            ));
+                            )));
                         }
                     }
                     lhs = Piece::Binary(
@@ -511,14 +531,14 @@ impl<'input> Pratt<'input> {
     ///
     /// Returns an error for a binary operator with no value before it, or
     /// nothing at all.
-    fn unary(&mut self) -> Result<Piece, GrammarError<'input>> {
+    fn unary(&mut self) -> GrammarResult<'input, Piece> {
         let item = match self.items.next() {
             Some(item) => item,
             None => {
-                return Err(invalid(
+                return Err(Box::new(invalid(
                     "a value is wanted after the operator",
                     self.end,
-                ))
+                )))
             }
         };
         let op = match &item {
@@ -585,16 +605,13 @@ impl<'input> Pratt<'input> {
     /// # Errors
     ///
     /// Returns an error for an item that is no value by itself.
-    fn primary(
-        &mut self,
-        item: Item<'input>,
-    ) -> Result<Piece, GrammarError<'input>> {
+    fn primary(&mut self, item: Item<'input>) -> GrammarResult<'input, Piece> {
         match item {
             Item::Operand(piece, _) => Ok(piece),
             Item::Text(tok, loc) => tok
                 .text_string_bytes(loc)
                 .map(Piece::Literal)
-                .map_err(|error| ParseError::User { error }),
+                .map_err(|error| Box::new(ParseError::User { error })),
             Item::Paren(items, loc) => {
                 let line = loc.lineno();
                 let v = value(items, loc)?;
@@ -611,18 +628,22 @@ impl<'input> Pratt<'input> {
                 }
                 Ok(Piece::Array(elems, line))
             }
-            Item::Bracket(Bracket::Range(..), loc) => {
-                Err(invalid("a range can only index, as in $a[1..3]", loc))
+            Item::Bracket(Bracket::Range(..), loc) => Err(Box::new(invalid(
+                "a range can only index, as in $a[1..3]",
+                loc,
+            ))),
+            Item::As(_, loc) => {
+                Err(Box::new(invalid("as needs a value before it", loc)))
             }
-            Item::As(_, loc) => Err(invalid("as needs a value before it", loc)),
             Item::AsText(_, loc) => {
-                Err(invalid("text(...) can only be printed", loc))
+                Err(Box::new(invalid("text(...) can only be printed", loc)))
             }
-            Item::Op(_, loc) => {
-                Err(invalid("an operator needs a value before it", loc))
-            }
+            Item::Op(_, loc) => Err(Box::new(invalid(
+                "an operator needs a value before it",
+                loc,
+            ))),
             Item::Member(_, loc) => {
-                Err(invalid("a field needs a value before it", loc))
+                Err(Box::new(invalid("a field needs a value before it", loc)))
             }
         }
     }
@@ -677,18 +698,18 @@ fn index<'input>(
     base: Piece,
     bracket: Bracket<'input>,
     loc: TokLoc<'input>,
-) -> Result<Piece, GrammarError<'input>> {
+) -> GrammarResult<'input, Piece> {
     let line = loc.lineno();
     match bracket {
         Bracket::List(mut lists) if lists.len() == 1 => {
             let i = single(lists.remove(0), loc)?;
             Ok(Piece::Index(Box::new(base), Box::new(i), line))
         }
-        Bracket::List(_) => Err(invalid(
+        Bracket::List(_) => Err(Box::new(invalid(
             "an index is one value; to join an array after a value, write \
              it in parentheses, as $a ([1, 2])",
             loc,
-        )),
+        ))),
         Bracket::Range(from, to, inclusive) => {
             let bound = |items: Option<Vec<Item<'input>>>| match items {
                 Some(items) => single(items, loc).map(|p| Some(Box::new(p))),
@@ -725,7 +746,7 @@ pub fn made<'input>(
     items: Vec<Item<'input>>,
     print: bool,
     end: TokLoc<'input>,
-) -> Result<Vec<Made>, GrammarError<'input>> {
+) -> GrammarResult<'input, Vec<Made>> {
     let mut pratt = Pratt {
         items: items.into_iter().peekable(),
         end,
@@ -774,7 +795,7 @@ pub fn made<'input>(
 pub fn value<'input>(
     items: Vec<Item<'input>>,
     loc: TokLoc<'input>,
-) -> Result<ValueExpr, GrammarError<'input>> {
+) -> GrammarResult<'input, ValueExpr> {
     let line = items.first().map_or(loc.lineno(), |i| i.loc().lineno());
     let pieces = made(items, false, loc)?
         .into_iter()
@@ -806,15 +827,15 @@ pub fn value<'input>(
 pub fn single<'input>(
     items: Vec<Item<'input>>,
     loc: TokLoc<'input>,
-) -> Result<Piece, GrammarError<'input>> {
+) -> GrammarResult<'input, Piece> {
     let mut v = value(items, loc)?;
     match v.pieces.len() {
         1 => Ok(v.pieces.remove(0)),
-        _ => Err(invalid(
+        _ => Err(Box::new(invalid(
             "one value is wanted here, not pieces joined: put them in \
              parentheses to join them",
             loc,
-        )),
+        ))),
     }
 }
 
@@ -835,7 +856,7 @@ pub fn single<'input>(
 pub fn print_items<'input>(
     items: Vec<Item<'input>>,
     loc: TokLoc<'input>,
-) -> Result<PrintExpr, GrammarError<'input>> {
+) -> GrammarResult<'input, PrintExpr> {
     let line = loc.lineno();
     let pieces = made(items, true, loc)?
         .into_iter()
@@ -868,7 +889,7 @@ pub fn print_items<'input>(
 pub fn number<'input>(
     tok: Tok<'input>,
     loc: TokLoc<'input>,
-) -> Result<Num, GrammarError<'input>> {
+) -> GrammarResult<'input, Num> {
     let (text, radix) = match tok {
         Tok::Integer(t) if t.starts_with("0b") => (&t[2..], 2),
         Tok::Integer(t) => (&t[2..], 16),
@@ -880,13 +901,14 @@ pub fn number<'input>(
         return digits
             .parse::<f64>()
             .map(Num::float)
-            .map_err(|_| invalid("this isn't a number", loc));
+            .map_err(|_| Box::new(invalid("this isn't a number", loc)));
     }
     i128::from_str_radix(&digits, radix)
         .ok()
         .filter(|n| *n <= u64::MAX as i128)
         .map(Num::int)
         .ok_or_else(|| invalid("an integer can be at most 2^64 - 1", loc))
+        .map_err(Box::new)
 }
 
 /// Work out a constant number, as `within`, `max` and `sleep` take, as
@@ -908,10 +930,10 @@ pub fn constant<'input>(
     items: Vec<Item<'input>>,
     loc: TokLoc<'input>,
     budget: &std::cell::RefCell<crate::budget::Budget>,
-) -> Result<f64, GrammarError<'input>> {
+) -> GrammarResult<'input, f64> {
     constant_num(items, loc, budget)?
         .as_f64()
-        .map_err(|m| invalid_owned(m, loc))
+        .map_err(|m| Box::new(invalid_owned(m, loc)))
 }
 
 /// Work out a constant number as the script is parsed, as constant()
@@ -934,11 +956,11 @@ pub fn constant_num<'input>(
     items: Vec<Item<'input>>,
     loc: TokLoc<'input>,
     budget: &std::cell::RefCell<crate::budget::Budget>,
-) -> Result<Num, GrammarError<'input>> {
+) -> GrammarResult<'input, Num> {
     let budget = budget.borrow();
     single(items, loc)?
         .constant_with(&|name| budget.constant(name))
-        .map_err(|m| invalid_owned(m, loc))
+        .map_err(|m| Box::new(invalid_owned(m, loc)))
 }
 
 /// Work out a repetition count written as a constant, `{(n),(m)}`: a
@@ -961,14 +983,14 @@ pub fn repeat_count<'input>(
     items: Vec<Item<'input>>,
     loc: TokLoc<'input>,
     budget: &std::cell::RefCell<crate::budget::Budget>,
-) -> Result<u32, GrammarError<'input>> {
+) -> GrammarResult<'input, u32> {
     match constant_num(items, loc, budget)?.raw {
         crate::expr::Raw::Int(n) if (0..=u32::MAX as i128).contains(&n) => {
             Ok(n as u32)
         }
-        _ => Err(invalid(
+        _ => Err(Box::new(invalid(
             "a repetition count is a whole number, less than 2^32",
             loc,
-        )),
+        ))),
     }
 }

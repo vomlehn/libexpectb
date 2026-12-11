@@ -23,7 +23,7 @@ use crate::functions::CrcParams;
 use crate::value::{NameRef, Piece, PrintExpr, Value};
 use crate::expr::{BinOp, Num, Type};
 use crate::pattern::{ByteAtom, Pattern};
-use crate::grammar_help::{constant, else_chain, extra_cmd, invalid,
+use crate::grammar_help::{unbox, constant, else_chain, extra_cmd, invalid,
     invalid_owned, name_ref, name_text, number, one, print_expr, print_items,
     repeat_count, single, value,
     Bracket,
@@ -219,7 +219,7 @@ SpaceSystemCmd: Result<Box<dyn Cmd>, ParsingError> = {
 // ${path} = value; sets an XTCE parameter's current value
 XtceSetCmd: Result<Box<dyn Cmd>, ParsingError> = {
     <loc:@L> <x:XtceRef> Equals <vloc:@L> <items:Items> Semicolon=>? {
-        Ok(Ok(Box::new(XtceSet::new(x, value(items, vloc)?))))
+        Ok(Ok(Box::new(XtceSet::new(x, unbox(value(items, vloc))?))))
     },
     // A whole aggregate, by its members
     <x:XtceRef> Equals LBrace <members:PackEntries> RBrace Semicolon=>
@@ -233,7 +233,7 @@ UnpackStmt: Result<Box<dyn Cmd>, ParsingError> = {
 
 UnpackExpr: Unpack = {
     Unpack <x:XtceRef> <loc:@L> <items:Items>=>? {
-        Ok(Unpack::new(x, value(items, loc)?))
+        Ok(Unpack::new(x, unbox(value(items, loc))?))
     },
 }
 
@@ -251,7 +251,10 @@ PackEntry: Vec<(XtceRef, crate::value::ValueExpr)> = {
     // An entry, or a member or element of one, or a scalar's value as
     // sent, by its path, as Count, Att.x, Pair[1].PairB or Delay.raw
     <loc:@L> <path:PackPath> Equals <vloc:@L> <items:Items> Semicolon=>? {
-        Ok(vec![(XtceRef::new(&path, loc.lineno()), value(items, vloc)?)])
+        Ok(vec![(
+            XtceRef::new(&path, loc.lineno()),
+            unbox(value(items, vloc))?,
+        )])
     },
     // One that is an aggregate, by its members, each named by its path
     // and their own, as Att.x
@@ -321,9 +324,9 @@ ExpectContinueCmd: Result<Box<dyn Cmd>, ParsingError> = {
 // clauses
 ExpectExtraCmd: Result<Box<dyn Cmd>, ParsingError> = {
     <loc:@L> ExpectBefore LBrace <clauses:ExtraClause*> RBrace=>?
-        extra_cmd(loc.lineno(), false, clauses),
+        unbox(extra_cmd(loc.lineno(), false, clauses)),
     <loc:@L> ExpectAfter LBrace <clauses:ExtraClause*> RBrace=>?
-        extra_cmd(loc.lineno(), true, clauses),
+        unbox(extra_cmd(loc.lineno(), true, clauses)),
 }
 
 ExtraClause: (TokLoc<'input>, ExtraClause) = {
@@ -337,7 +340,7 @@ ExtraClause: (TokLoc<'input>, ExtraClause) = {
 BreakCmd: Result<Box<dyn Cmd>, ParsingError> = {
     <loc:@L> Break <items:Items?> Semicolon=>? {
         let value = match items {
-            Some(items) => Some(value(items, loc.clone())?),
+            Some(items) => Some(unbox(value(items, loc.clone()))?),
             None => None,
         };
         Ok(Ok(Box::new(Break::with_value(value, loc.lineno()))))
@@ -453,7 +456,7 @@ Param: (NameRef, Option<Decl>) = {
 ReturnStmt: Result<Box<dyn Cmd>, ParsingError> = {
     <loc:@L> Return <items:Items?> Semicolon=>? {
         let value = match items {
-            Some(items) => Some(value(items, loc.clone())?),
+            Some(items) => Some(unbox(value(items, loc.clone()))?),
             None => None,
         };
         Ok(Ok(Box::new(ReturnCmd::new(value, loc.lineno()))))
@@ -505,7 +508,7 @@ AssignCmd: Result<Box<dyn Cmd>, ParsingError> = {
     // $x += 1 is $x = $x + 1, binding $x anew with the same type
     <loc:@L> <name:Name> <op:AssignOp> <rloc:@L> <items:Items> Semicolon=>? {
         let target = name_ref(name, loc.clone());
-        let rhs = single(items, rloc)?;
+        let rhs = unbox(single(items, rloc))?;
         Ok(Ok(Box::new(Assign::compound(target, op, rhs, loc.lineno()))))
     },
 }
@@ -606,7 +609,7 @@ DeclType: Decl = {
 // Where an assignment's value comes from
 Source: Result<Source, ParsingError> = {
     <loc:@L> <items:Items> Semicolon=>? {
-        let mut v = value(items, loc)?;
+        let mut v = unbox(value(items, loc))?;
         // A call alone stores its result straight in the name
         if let [Piece::Call(..)] = v.pieces.as_slice() {
             let Some(Piece::Call(call, _)) = v.pieces.pop() else {
@@ -678,7 +681,7 @@ CallExpr: CallExpr = {
 }
 
 CallArg: CallArg = {
-    <loc:@L> <items:Items>=>? Ok(CallArg::Value(value(items, loc)?)),
+    <loc:@L> <items:Items>=>? Ok(CallArg::Value(unbox(value(items, loc))?)),
     <word:Id>=>match word {
         Tok::Id(w)=>CallArg::Word(w.to_string()),
         _=>unreachable!(),
@@ -751,7 +754,7 @@ IfExpectElse: Result<IfExpectChain, ParsingError> = {
 Cond: Cond = {
     <loc:@L> <items:Items>=>? {
         let line = loc.lineno();
-        let piece = single(items, loc)?;
+        let piece = unbox(single(items, loc))?;
         Ok(Cond::new(crate::value::ValueExpr::at_line(vec![piece], line)))
     },
 }
@@ -781,10 +784,10 @@ Item: Item<'input> = {
     <loc:@L> True=>Item::Operand(Piece::Number(Num::bool(true)), loc),
     <loc:@L> False=>Item::Operand(Piece::Number(Num::bool(false)), loc),
     <loc:@L> <n:Float>=>? {
-        Ok(Item::Operand(Piece::Number(number(n, loc.clone())?), loc))
+        Ok(Item::Operand(Piece::Number(unbox(number(n, loc.clone()))?), loc))
     },
     <loc:@L> <n:Integer>=>? {
-        Ok(Item::Operand(Piece::Number(number(n, loc.clone())?), loc))
+        Ok(Item::Operand(Piece::Number(unbox(number(n, loc.clone()))?), loc))
     },
     <loc:@L> <call:CallExpr>=>
         Item::Operand(Piece::Call(Box::new(call), usize::MAX), loc),
@@ -968,7 +971,7 @@ MaxOpt: Limit = {
     },
     Max Unbounded=>Limit::Unbounded,
     <loc:@L> Max LParen <items:Items> RParen=>? {
-        let n = constant(items, loc.clone(), budget)?;
+        let n = unbox(constant(items, loc.clone(), budget))?;
         match n.fract() == 0.0 && n >= 1.0 && n <= u64::MAX as f64 {
             true => Ok(Limit::Bytes(n as u64)),
             false => Err(invalid(
@@ -1006,7 +1009,8 @@ WithinOpt: Duration = {
         }
     },
     <loc:@L> Within LParen <items:Items> RParen=>? {
-        match Duration::try_from_secs_f64(constant(items, loc.clone(), budget)?).ok()
+        let seconds = unbox(constant(items, loc.clone(), budget))?;
+        match Duration::try_from_secs_f64(seconds).ok()
             .filter(|d| !d.is_zero()) {
             Some(duration)=>Ok(duration),
             None=>Err(invalid(
@@ -1081,16 +1085,16 @@ Quantifier: (u32, Option<u32>, bool) = {
     // A count worked out from constants: {(n)}, {(n),} or {(n), (m)},
     // perhaps followed by ? to make it lazy
     <loc:@L> RepeatOpen <n:Items> RParen RBrace <lazy:Question?>=>? {
-        let n = repeat_count(n, loc, budget)?;
+        let n = unbox(repeat_count(n, loc, budget))?;
         Ok((n, Some(n), lazy.is_some()))
     },
     <loc:@L> RepeatOpen <n:Items> RParen Comma RBrace <lazy:Question?>=>? {
-        Ok((repeat_count(n, loc, budget)?, None, lazy.is_some()))
+        Ok((unbox(repeat_count(n, loc, budget))?, None, lazy.is_some()))
     },
     <loc:@L> RepeatOpen <n:Items> RParen Comma LParen <m:Items> RParen RBrace
             <lazy:Question?>=>? {
-        let n = repeat_count(n, loc.clone(), budget)?;
-        let m = repeat_count(m, loc.clone(), budget)?;
+        let n = unbox(repeat_count(n, loc.clone(), budget))?;
+        let m = unbox(repeat_count(m, loc.clone(), budget))?;
         if n > m {
             return Err(invalid("a repetition's least count is more than its most", loc));
         }
@@ -1258,29 +1262,29 @@ TryClause: Result<(Option<NameRef>, Pattern, Cmds), ParsingError> = {
 PrintCmd: Result<Box<dyn Cmd>, ParsingError> = {
     Print <loc:@L> <items:Items> Semicolon=>?
         Ok(Ok(Box::new(PrintCmd::new(PrintTo::Print,
-                                     print_items(items, loc)?)))),
+                                     unbox(print_items(items, loc))?)))),
     Println <loc:@L> <items:Items> Semicolon=>?
         Ok(Ok(Box::new(PrintCmd::new(PrintTo::Println,
-                                     print_items(items, loc)?)))),
+                                     unbox(print_items(items, loc))?)))),
     Eprint <loc:@L> <items:Items> Semicolon=>?
         Ok(Ok(Box::new(PrintCmd::new(PrintTo::Eprint,
-                                     print_items(items, loc)?)))),
+                                     unbox(print_items(items, loc))?)))),
     Eprintln <loc:@L> <items:Items> Semicolon=>?
         Ok(Ok(Box::new(PrintCmd::new(PrintTo::Eprintln,
-                                     print_items(items, loc)?)))),
+                                     unbox(print_items(items, loc))?)))),
     SendTty <loc:@L> <items:Items> Semicolon=>?
         Ok(Ok(Box::new(PrintCmd::new(PrintTo::SendTty,
-                                     print_items(items, loc)?)))),
+                                     unbox(print_items(items, loc))?)))),
     SendLog <loc:@L> <items:Items> Semicolon=>?
         Ok(Ok(Box::new(PrintCmd::new(PrintTo::SendLog,
-                                     print_items(items, loc)?)))),
+                                     unbox(print_items(items, loc))?)))),
 }
 
 
 // The prompt of expect_tty and expect_tty_secret, which may be empty
 Prompt: PrintExpr = {
     <loc:@L> <items:Items?>=>? match items {
-        Some(items)=>print_items(items, loc),
+        Some(items)=>unbox(print_items(items, loc)),
         None=>Ok(print_expr(Vec::new())),
     },
 }
@@ -1288,7 +1292,7 @@ Prompt: PrintExpr = {
 
 SendCmd: Result<Box<dyn Cmd>, ParsingError> = {
     <loc:@L> Send <items:Items> Semicolon=>?
-        Ok(Ok(Box::new(Send::value(value(items, loc)?)))),
+        Ok(Ok(Box::new(Send::value(unbox(value(items, loc))?)))),
     // send slow and send human, paced by config slow and config human
     <ploc:@L> Send <pace:Id> <loc:@L> <items:Items> Semicolon=>? {
         let pace = match pace {
@@ -1297,7 +1301,7 @@ SendCmd: Result<Box<dyn Cmd>, ParsingError> = {
             _=>return Err(invalid("send takes slow or human before what it \
                                    sends, or neither", ploc)),
         };
-        Ok(Ok(Box::new(Send::paced(value(items, loc)?, pace))))
+        Ok(Ok(Box::new(Send::paced(unbox(value(items, loc))?, pace))))
     },
 }
 
@@ -1517,7 +1521,7 @@ ConfigValue: ConfigValue = {
 
 SleepCmd: Result<Box<dyn Cmd>, ParsingError> = {
     Sleep <loc:@L> <items:Items> Semicolon=>? {
-        let seconds = constant(items, loc.clone(), budget)?;
+        let seconds = unbox(constant(items, loc.clone(), budget))?;
         match Duration::try_from_secs_f64(seconds) {
             Ok(_)=>Ok(Ok(Box::new(Sleep::new(seconds)))),
             Err(_)=>Err(invalid(
