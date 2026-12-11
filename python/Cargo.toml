@@ -24,3 +24,9 @@ pyo3 = { version = "0.26", features = ["extension-module", "abi3-py310"] }
 # doesn't link libpython, so the workspace's cargo test couldn't link its
 # test harness
 [workspace]
+
+# Built outside the workspace, so the workspace's lints are stated again:
+# each argument in a doc comment's # Arguments list continues in its
+# description's column, deeper than this lint's two spaces.
+[lints.clippy]
+doc_overindented_list_items = "allow"

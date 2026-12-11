@@ -625,9 +625,9 @@ Source: Result<Source, ParsingError> = {
     <loc:@L> Match <options:MatchOpts> LBrace <tries:TryClauses> <ends:MatchEnds> RBrace=>{
         let options = MatchOptions { line: loc.lineno(), ..options };
         let (timeout, eof, overrun, otherwise) = ends?;
-        Ok(Source::Match(match_cmd(budget, loc, tries?, otherwise)
+        Ok(Source::Match(Box::new(match_cmd(budget, loc, tries?, otherwise)
                              .with_ends(timeout, eof, overrun)
-                             .with_options(options)))
+                             .with_options(options))))
     },
     Loop <cmds:Block>=>Ok(Source::Loop(Loop::new(cmds?))),
     <i:InteractExpr>=>Ok(Source::Interact(Box::new(i?))),

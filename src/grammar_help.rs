@@ -374,7 +374,7 @@ impl<'input> Item<'input> {
             | Item::Paren(_, loc)
             | Item::Bracket(_, loc)
             | Item::AsText(_, loc)
-            | Item::Member(_, loc) => loc.clone(),
+            | Item::Member(_, loc) => *loc,
         }
     }
 }
@@ -456,7 +456,7 @@ impl<'input> Pratt<'input> {
                     if p < min {
                         break;
                     }
-                    let loc = loc.clone();
+                    let loc = *loc;
                     self.items.next();
                     let rhs = self.expr(p + 1)?;
                     if let (true, Some(Item::Op(next, _))) =
@@ -517,7 +517,7 @@ impl<'input> Pratt<'input> {
             None => {
                 return Err(invalid(
                     "a value is wanted after the operator",
-                    self.end.clone(),
+                    self.end,
                 ))
             }
         };
@@ -607,7 +607,7 @@ impl<'input> Pratt<'input> {
                 let line = loc.lineno();
                 let mut elems = Vec::new();
                 for items in lists {
-                    elems.push(single(items, loc.clone())?);
+                    elems.push(single(items, loc)?);
                 }
                 Ok(Piece::Array(elems, line))
             }
@@ -691,9 +691,7 @@ fn index<'input>(
         )),
         Bracket::Range(from, to, inclusive) => {
             let bound = |items: Option<Vec<Item<'input>>>| match items {
-                Some(items) => {
-                    single(items, loc.clone()).map(|p| Some(Box::new(p)))
-                }
+                Some(items) => single(items, loc).map(|p| Some(Box::new(p))),
                 None => Ok(None),
             };
             Ok(Piece::Slice(
@@ -809,7 +807,7 @@ pub fn single<'input>(
     items: Vec<Item<'input>>,
     loc: TokLoc<'input>,
 ) -> Result<Piece, GrammarError<'input>> {
-    let mut v = value(items, loc.clone())?;
+    let mut v = value(items, loc)?;
     match v.pieces.len() {
         1 => Ok(v.pieces.remove(0)),
         _ => Err(invalid(
@@ -911,7 +909,7 @@ pub fn constant<'input>(
     loc: TokLoc<'input>,
     budget: &std::cell::RefCell<crate::budget::Budget>,
 ) -> Result<f64, GrammarError<'input>> {
-    constant_num(items, loc.clone(), budget)?
+    constant_num(items, loc, budget)?
         .as_f64()
         .map_err(|m| invalid_owned(m, loc))
 }
@@ -938,7 +936,7 @@ pub fn constant_num<'input>(
     budget: &std::cell::RefCell<crate::budget::Budget>,
 ) -> Result<Num, GrammarError<'input>> {
     let budget = budget.borrow();
-    single(items, loc.clone())?
+    single(items, loc)?
         .constant_with(&|name| budget.constant(name))
         .map_err(|m| invalid_owned(m, loc))
 }
@@ -964,7 +962,7 @@ pub fn repeat_count<'input>(
     loc: TokLoc<'input>,
     budget: &std::cell::RefCell<crate::budget::Budget>,
 ) -> Result<u32, GrammarError<'input>> {
-    match constant_num(items, loc.clone(), budget)?.raw {
+    match constant_num(items, loc, budget)?.raw {
         crate::expr::Raw::Int(n) if (0..=u32::MAX as i128).contains(&n) => {
             Ok(n as u32)
         }

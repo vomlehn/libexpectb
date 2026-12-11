@@ -15,7 +15,7 @@ pub struct SendByte {
 
 impl SendByte {
     pub fn new(byte: u8) -> SendByte {
-        SendByte { byte: byte }
+        SendByte { byte }
     }
 }
 
@@ -47,6 +47,12 @@ impl SendLiteral {
     }
 }
 
+impl Default for SendLiteral {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 // Expression holding data used for the send command
 #[derive(Clone, Debug)]
 pub struct SendExpr {
@@ -69,6 +75,11 @@ impl SendExpr {
         self.bytes.len()
     }
 
+    // Whether there are no bytes to send
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
     pub fn write(
         &self,
         expectb: &mut Expectb,
@@ -81,6 +92,12 @@ impl SendExpr {
             ));
         }
         Ok(size)
+    }
+}
+
+impl Default for SendExpr {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

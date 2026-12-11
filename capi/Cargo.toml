@@ -22,3 +22,9 @@ nix = "0.24.0"
 # tcsxtce-parse came from a tcs-xtce checkout beside expectb's; now that it
 # comes from crates.io it could join the workspace
 [workspace]
+
+# Built outside the workspace, so the workspace's lints are stated again:
+# each argument in a doc comment's # Arguments list continues in its
+# description's column, deeper than this lint's two spaces.
+[lints.clippy]
+doc_overindented_list_items = "allow"

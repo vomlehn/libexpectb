@@ -233,7 +233,7 @@ pub fn open(
                 "" => Vec::new(),
                 attrs => attrs.split(',').map(str::trim).collect(),
             };
-            ("socket", Socket::new(&attrs, args)?)
+            ("socket", Socket::open(&attrs, args)?)
         }
         "file" => ("file", FdIo::file(attrs, args)?),
         "fifo" => ("fifo", FdIo::fifo(attrs, args)?),

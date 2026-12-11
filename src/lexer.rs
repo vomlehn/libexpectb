@@ -586,7 +586,7 @@ pub(crate) const PUNCTUATION: &[(&str, &str)] = &[
 // * col:       Column number of a character, starting at 1
 //
 // * input:     Input string
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct TokLoc<'input> {
     offset: usize,
     lineno: usize,
@@ -600,7 +600,7 @@ impl<'input> TokLoc<'input> {
             offset: 0,
             lineno: 1,
             col: 1,
-            input: input,
+            input,
         }
     }
 }
@@ -622,16 +622,10 @@ impl<'input> fmt::Display for TokLoc<'input> {
     }
 }
 
-impl<'input> Default for TokLoc<'input> {
-    fn default() -> TokLoc<'input> {
-        TokLoc {
-            offset: 0,
-            lineno: 0,
-            col: 0,
-            input: "",
-        }
-    }
-}
+/// Makes a token of one kind from the text it was lexed from, such as
+/// `Tok::Arrow`: what the lexer's operator helpers are given, to say which
+/// token each spelling makes.
+type MakeTok<'input> = fn(&'input str) -> Tok<'input>;
 
 // Parse information
 // * chars      Holds indices into the UTF-8 charactgers in input
@@ -679,7 +673,7 @@ impl<'input> Lexer<'input> {
             cur_char: Some(None),
             prev_char: None,
             in_bytes: None,
-            cur_loc: cur_loc.clone(),
+            cur_loc,
             start_loc: cur_loc,
             after_as: false,
         }
@@ -701,7 +695,7 @@ impl<'input> Lexer<'input> {
 
     // Record the starting location of a token
     pub fn start(&mut self) {
-        self.start_loc = self.cur_loc.clone()
+        self.start_loc = self.cur_loc
     }
 
     // Retrieve the current character.
@@ -762,7 +756,7 @@ impl<'input> Lexer<'input> {
 
     // Return the location of the start of the token
     pub fn tok_loc(&mut self) -> TokLoc<'input> {
-        self.start_loc.clone()
+        self.start_loc
     }
 
     // Return the token string and location for a single character token
@@ -830,8 +824,8 @@ impl<'input> Lexer<'input> {
     /// The token, ready for the parser.
     fn one_or_two(
         parts: (&'input str, TokLoc<'input>, bool),
-        one: fn(&'input str) -> Tok<'input>,
-        two: fn(&'input str) -> Tok<'input>,
+        one: MakeTok<'input>,
+        two: MakeTok<'input>,
     ) -> ParserItem<'input> {
         let (token, tok_loc, both) = parts;
         let tok = match both {
@@ -977,7 +971,7 @@ impl<'input> Lexer<'input> {
     /// The token, ready for the parser.
     fn made(
         &mut self,
-        make: fn(&'input str) -> Tok<'input>,
+        make: MakeTok<'input>,
     ) -> Option<ParserItem<'input>> {
         Some(ParserItem::from(LexerItem {
             res: Ok((make(self.token()), self.tok_loc())),
@@ -999,9 +993,9 @@ impl<'input> Lexer<'input> {
     /// The token, ready for the parser.
     fn operator(
         &mut self,
-        one: fn(&'input str) -> Tok<'input>,
-        assign: Option<fn(&'input str) -> Tok<'input>>,
-        longer: Option<(char, fn(&'input str) -> Tok<'input>)>,
+        one: MakeTok<'input>,
+        assign: Option<MakeTok<'input>>,
+        longer: Option<(char, MakeTok<'input>)>,
     ) -> Option<ParserItem<'input>> {
         self.start();
         if let Some((c, make)) = longer {
@@ -1525,10 +1519,10 @@ impl<'input> Lexer<'input> {
                 Some(c @ ('<' | '>')) => {
                     self.start();
                     let (one, eq, two, two_eq): (
-                        fn(&'input str) -> Tok<'input>,
-                        fn(&'input str) -> Tok<'input>,
-                        fn(&'input str) -> Tok<'input>,
-                        fn(&'input str) -> Tok<'input>,
+                        MakeTok<'input>,
+                        MakeTok<'input>,
+                        MakeTok<'input>,
+                        MakeTok<'input>,
                     ) = match c {
                         '<' => (Tok::Lt, Tok::Le, Tok::Shl, Tok::ShlEq),
                         _ => (Tok::Gt, Tok::Ge, Tok::Shr, Tok::ShrEq),
@@ -1801,9 +1795,8 @@ mod test {
     #[test]
     fn test_lexer_tokens() {
         let input = "break;";
-        let lexer = Lexer::new(&input);
-        let mut i = 0;
-        for tok in lexer {
+        let lexer = Lexer::new(input);
+        for (i, tok) in lexer.enumerate() {
             println!("actual token {:?}", tok);
             assert!(tok.is_ok());
             let actual = tok.unwrap();
@@ -1817,7 +1810,7 @@ mod test {
                             offset: 0,
                             lineno: 1,
                             col: 1,
-                            input: &input,
+                            input,
                         },
                     ),
                 ),
@@ -1829,13 +1822,12 @@ mod test {
                             offset: 5,
                             lineno: 1,
                             col: 6,
-                            input: &input,
+                            input,
                         },
                     ),
                 ),
-                _ => assert!(false),
+                _ => panic!("break; makes two tokens, not {}", i + 1),
             }
-            i = i + 1;
         }
     }
 
@@ -2018,7 +2010,7 @@ mod test {
     #[test]
     fn test_lexer_hex_string_brackets() {
         let input = "send 0x[];";
-        let lexer = Lexer::new(&input);
+        let lexer = Lexer::new(input);
         let expected = [
             (Tok::Send("send"), 0, 1),
             (Tok::BytesStart("0x"), 5, 6),
@@ -2036,14 +2028,14 @@ mod test {
                 (
                     tok,
                     TokLoc {
-                        offset: offset,
+                        offset,
                         lineno: 1,
-                        col: col,
-                        input: &input,
+                        col,
+                        input,
                     },
                 ),
             );
-            i = i + 1;
+            i += 1;
         }
         assert_eq!(i, expected.len());
     }
@@ -2051,7 +2043,7 @@ mod test {
     #[test]
     fn test_lexer_hex_bytes() {
         let input = "expect 0x[f0:F0 a\n 0123];";
-        let lexer = Lexer::new(&input);
+        let lexer = Lexer::new(input);
         let expected = [
             (Tok::Expect("expect"), 0, 1, 1),
             (Tok::BytesStart("0x"), 7, 1, 8),
@@ -2074,14 +2066,14 @@ mod test {
                 (
                     tok,
                     TokLoc {
-                        offset: offset,
-                        lineno: lineno,
-                        col: col,
-                        input: &input,
+                        offset,
+                        lineno,
+                        col,
+                        input,
                     },
                 ),
             );
-            i = i + 1;
+            i += 1;
         }
         assert_eq!(i, expected.len());
     }
@@ -2089,7 +2081,7 @@ mod test {
     #[test]
     fn test_lexer_hex_invalid() {
         let input = "0x[zz:ff]";
-        let tokens: Vec<_> = Lexer::new(&input).collect();
+        let tokens: Vec<_> = Lexer::new(input).collect();
         println!("tokens {:?}", tokens);
         assert_eq!(tokens.len(), 5);
         assert!(matches!(tokens[0], Ok((_, Tok::BytesStart("0x"), _))));
@@ -2153,7 +2145,7 @@ mod test {
     fn test_lexer_pattern_tokens() {
         let input = "( | ) . * *? + +? ? ?? {2} {2,}? { 0x[30-39] .5 +1";
         let tokens: Vec<Tok> =
-            Lexer::new(&input).map(|t| t.unwrap().1).collect();
+            Lexer::new(input).map(|t| t.unwrap().1).collect();
         assert_eq!(
             tokens,
             vec![
@@ -2187,7 +2179,7 @@ mod test {
         let input = "- -= + += * *= / /= % %= & && &= | || |= ^ ^= ! != \
                      < <= << <<= > >= >> >>= .. ..= [ as 1..2 0x_ff 0b10 1_000";
         let tokens: Vec<Tok> =
-            Lexer::new(&input).map(|t| t.unwrap().1).collect();
+            Lexer::new(input).map(|t| t.unwrap().1).collect();
         assert_eq!(
             tokens,
             vec![

@@ -548,10 +548,19 @@ impl Codec {
         &self,
         slots: &[SlotId],
     ) -> Vec<(Vec<(usize, usize)>, usize)> {
-        // Each array: its path, its scalars, how many elements it has, and
-        // the index the XTCE gives its latest, as a subset's start from 2
-        let mut arrays: Vec<(&str, Vec<(usize, usize)>, usize, &str)> =
-            Vec::new();
+        /// One array of the container, as its scalars are found.
+        struct Array<'a> {
+            /// Its path, up to the index of its elements.
+            path: &'a str,
+            /// Its scalars' places in slots, with the element each is of.
+            scalars: Vec<(usize, usize)>,
+            /// How many elements it has.
+            elements: usize,
+            /// The index the XTCE gives its latest element, as a subset's
+            /// start from 2.
+            last: &'a str,
+        }
+        let mut arrays: Vec<Array> = Vec::new();
         for (i, slot) in slots.iter().enumerate() {
             let path = self.mission.path_of_slot(*slot);
             // The first index after the entry's name is the element's
@@ -565,17 +574,22 @@ impl Codec {
             let array = &path[..open];
             // Elements are counted in the order they come, from 0
             match arrays.last_mut() {
-                Some((a, scalars, n, last)) if *a == array => {
-                    if *last != index {
-                        *n += 1;
-                        *last = index;
+                Some(a) if a.path == array => {
+                    if a.last != index {
+                        a.elements += 1;
+                        a.last = index;
                     }
-                    scalars.push((i, *n - 1));
+                    a.scalars.push((i, a.elements - 1));
                 }
-                _ => arrays.push((array, vec![(i, 0)], 1, index)),
+                _ => arrays.push(Array {
+                    path: array,
+                    scalars: vec![(i, 0)],
+                    elements: 1,
+                    last: index,
+                }),
             }
         }
-        arrays.into_iter().map(|(_, s, n, _)| (s, n)).collect()
+        arrays.into_iter().map(|a| (a.scalars, a.elements)).collect()
     }
 
     /// Say how much of a container is laid out the same whatever its data:
@@ -1835,7 +1849,7 @@ mod tests {
     use crate::script::Script;
     use crate::test_util::TestDir;
     use crate::{Expectb, RunOptions};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     /// Give the directory expectb's examples are in.
     fn examples() -> PathBuf {
@@ -1890,7 +1904,7 @@ mod tests {
     ///
     /// What it sent, and what it printed, logged to a file.
     fn run_logged(
-        xtce: &PathBuf,
+        xtce: &Path,
         script: &str,
         input: &[u8],
     ) -> (Vec<u8>, String) {
@@ -1910,7 +1924,7 @@ mod tests {
     ///
     /// What it printed, logged to a file.
     fn run_logged_datagrams(
-        xtce: &PathBuf,
+        xtce: &Path,
         script: &str,
         datagrams: &[&[u8]],
     ) -> String {
@@ -2017,7 +2031,7 @@ mod tests {
     ///
     /// What it sent, and what it printed, logged to a file.
     fn run_logged_with(
-        xtce: &PathBuf,
+        xtce: &Path,
         script: &str,
         input: &[u8],
         read_size: Option<usize>,

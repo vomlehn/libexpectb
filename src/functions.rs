@@ -341,7 +341,7 @@ impl Functions {
         let valid = name
             .chars()
             .next()
-            .map_or(false, |c| c.is_ascii_alphabetic() || c == '_')
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         if !valid {
             return Err(AddError(format!("\"{}\" isn't a valid name", name)));
@@ -470,7 +470,7 @@ impl CrcParams {
     ///
     /// The number of bytes.
     pub fn bytes(&self) -> usize {
-        (self.width as usize + 7) / 8
+        (self.width as usize).div_ceil(8)
     }
 
     /// Compute a CRC, a bit at a time, for any width, as tcscrc does.

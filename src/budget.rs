@@ -166,7 +166,7 @@ impl Budget {
         let insts = Program::size(horns);
         self.sizing
             .combine(&MatchSizing::for_program(insts, horns.len() as u64));
-        if self.largest.map_or(true, |largest| insts > largest.insts) {
+        if self.largest.is_none_or(|largest| insts > largest.insts) {
             self.largest = Some(Largest { kind, line, insts });
         }
 
@@ -204,7 +204,7 @@ impl Budget {
             .saturating_add(input.insts)
             .saturating_add(output.insts);
         for insts in [input.insts, output.insts] {
-            if self.largest.map_or(true, |largest| insts > largest.insts) {
+            if self.largest.is_none_or(|largest| insts > largest.insts) {
                 self.largest = Some(Largest {
                     kind: "interact",
                     line,
@@ -242,7 +242,7 @@ impl Budget {
     ///
     /// True if it fits.
     pub fn fits(&self) -> bool {
-        self.limit.map_or(true, |limit| self.bytes() <= limit)
+        self.limit.is_none_or(|limit| self.bytes() <= limit)
     }
 
     /// Describe the command with the largest program.

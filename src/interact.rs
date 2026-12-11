@@ -102,7 +102,7 @@ pub fn interact(
             Ok(_) => {}
         }
         let ready = |fd: &PollFd| {
-            fd.revents().map_or(false, |r| {
+            fd.revents().is_some_and(|r| {
                 r.intersects(
                     PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR,
                 )

@@ -84,7 +84,7 @@ pub fn expect_tty(
             _ if byte[0] == b'\n' => break,
             _ => {
                 line.push(byte[0]);
-                if max.map_or(false, |max| line.len() > max) {
+                if max.is_some_and(|max| line.len() > max) {
                     return Err(ExpectbExecutorError::IoSpec(format!(
                         "the line typed is longer than --expect-tty-max, {} \
                          bytes",

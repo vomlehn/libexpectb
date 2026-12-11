@@ -25,8 +25,8 @@ pub struct Socket {
     io: Box<dyn SocketIo>,
 }
 
-impl<'input> Socket {
-    pub fn new(
+impl Socket {
+    pub fn open(
         attributes: &[&str],
         address: &[&str],
     ) -> Result<Box<dyn Io>, ExpectbExecutorError> {
@@ -54,7 +54,7 @@ impl<'input> Socket {
             attributes[3]
         };
         let socket_config =
-            SocketConfig::new(&address_family, &socktype, &protocol, &flags)?;
+            SocketConfig::new(address_family, socktype, protocol, flags)?;
 
         let hints = socket_config.addrinfo_hints();
         let host_ports = host_ports(address)?;
@@ -81,8 +81,8 @@ impl<'input> Socket {
         }
 
         let io_res = match socket_config.socktype {
-            SockType::Stream => Stream::new(&socket_config, addrinfo_iters),
-            SockType::Datagram => Datagram::new(addrinfo_iters),
+            SockType::Stream => Stream::connect(&socket_config, addrinfo_iters),
+            SockType::Datagram => Datagram::open(addrinfo_iters),
             _ => panic!(
                 "Internal error: unknown socket type {:?}",
                 socket_config.socktype
@@ -248,21 +248,21 @@ impl SocketConfig {
         protocol_str: &str,
         flags_str: &str,
     ) -> Result<SocketConfig, ExpectbExecutorError> {
-        let socktype = socket_type(&socktype_str)?;
-        let protocol = protocol(&protocol_str)?;
+        let socktype = socket_type(socktype_str)?;
+        let protocol = protocol(protocol_str)?;
         check_protocol(socktype, protocol, protocol_str)?;
-        let address = address_family(&address_str)?;
-        let mut flags = flags(&flags_str)?;
+        let address = address_family(address_str)?;
+        let mut flags = flags(flags_str)?;
         // AI_ADDRCONFIG leaves out a family only loopback has an address
         // of, which is wrong if it was asked for, as for ::1
         if address != AddressFamily::Unspec {
             flags &= !AI_ADDRCONFIG;
         }
         Ok(SocketConfig {
-            address: address,
-            socktype: socktype,
-            protocol: protocol,
-            flags: flags,
+            address,
+            socktype,
+            protocol,
+            flags,
         })
     }
 
@@ -353,7 +353,7 @@ fn check_protocol(
 }
 
 fn flags(name: &str) -> Result<i32, ExpectbExecutorError> {
-    if name.len() == 0 {
+    if name.is_empty() {
         return Ok(AI_V4MAPPED | AI_ADDRCONFIG);
     }
 
@@ -382,7 +382,7 @@ Protocol
 See getprotoent(3)
 */
 fn protocol(name: &str) -> Result<i32, ExpectbExecutorError> {
-    if name.len() == 0 {
+    if name.is_empty() {
         return Ok(0);
     }
 
@@ -516,7 +516,7 @@ impl Datagram {
     ///
     /// Returns an error if there is no remote address or more than one
     /// local one, or the last failure if no address works.
-    pub fn new(
+    pub fn open(
         mut addrinfo_iters: Vec<AddrInfoIter>,
     ) -> Result<Box<dyn Io>, ExpectbExecutorError> {
         let (remotes, locals) = match addrinfo_iters.as_mut_slice() {
@@ -649,11 +649,11 @@ pub struct Stream {
 }
 
 impl Stream {
-    pub fn new(
+    pub fn connect(
         socket_config: &SocketConfig,
         mut addrinfo_iters: Vec<AddrInfoIter>,
     ) -> Result<Box<dyn Io>, ExpectbExecutorError> {
-        if addrinfo_iters.len() == 0 {
+        if addrinfo_iters.is_empty() {
             return Err(ExpectbExecutorError::TooFewAddresses);
         }
 
@@ -683,7 +683,7 @@ impl Stream {
 
                     match listener.accept() {
                         Ok((stream, _addr)) => {
-                            return Ok(Box::new(Stream { stream: stream }))
+                            return Ok(Box::new(Stream { stream }))
                         }
                         Err(e) => {
                             error =
@@ -708,9 +708,7 @@ impl Stream {
                             error =
                                 ExpectbExecutorError::ConnectFailed(sockaddr, e)
                         }
-                        Ok(stream) => {
-                            return Ok(Box::new(Stream { stream: stream }))
-                        }
+                        Ok(stream) => return Ok(Box::new(Stream { stream })),
                     };
                 }
             }
@@ -758,7 +756,7 @@ fn read_result(
 
 impl Output for Stream {
     fn write(&mut self, buf: &[u8]) -> Result<usize, ExpectbExecutorError> {
-        match self.stream.write(&buf) {
+        match self.stream.write(buf) {
             Err(e) => Err(ExpectbExecutorError::IoError(e)),
             Ok(size) => Ok(size),
         }

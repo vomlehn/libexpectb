@@ -4061,8 +4061,10 @@ pub enum Source {
     Value(ValueExpr),
     /// An expect: the bytes it matched, or why it didn't
     Expect(Expect),
-    /// A match: the winning try's bytes, or why none won
-    Match(Match),
+    /// A match: the winning try's bytes, or why none won. Boxed, as it
+    /// is many times the size of the others, and made only as the script
+    /// is parsed.
+    Match(Box<Match>),
     /// A loop: the value its break gives
     Loop(Loop),
     /// An interact, whose break gives the value
