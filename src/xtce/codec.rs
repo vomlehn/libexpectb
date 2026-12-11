@@ -589,7 +589,10 @@ impl Codec {
                 }),
             }
         }
-        arrays.into_iter().map(|a| (a.scalars, a.elements)).collect()
+        arrays
+            .into_iter()
+            .map(|a| (a.scalars, a.elements))
+            .collect()
     }
 
     /// Say how much of a container is laid out the same whatever its data:

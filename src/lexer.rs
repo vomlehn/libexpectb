@@ -969,10 +969,7 @@ impl<'input> Lexer<'input> {
     /// # Returns
     ///
     /// The token, ready for the parser.
-    fn made(
-        &mut self,
-        make: MakeTok<'input>,
-    ) -> Option<ParserItem<'input>> {
+    fn made(&mut self, make: MakeTok<'input>) -> Option<ParserItem<'input>> {
         Some(ParserItem::from(LexerItem {
             res: Ok((make(self.token()), self.tok_loc())),
         }))
