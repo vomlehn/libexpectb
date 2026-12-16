@@ -70,6 +70,9 @@ impl XtceDoc {
     /// Returns a message if a document can't be read, or they can't be
     /// resolved together.
     pub fn read_all(texts: &[&[u8]]) -> Result<XtceDoc, String> {
+        for (i, text) in texts.iter().enumerate() {
+            refuse_active_parts(i + 1, text)?;
+        }
         let mission = Mission::read_from(texts.iter().copied())
             .map_err(|e| e.to_string())?;
         Ok(XtceDoc {
@@ -96,7 +99,6 @@ impl XtceDoc {
             out: Mutex::new(Buffer::with_capacity(0)),
             handles: Mutex::new(Vec::new()),
             types: Mutex::new(Vec::new()),
-            rooms: Mutex::new(Vec::new()),
         }
     }
 }
@@ -126,10 +128,6 @@ pub struct Codec {
     /// of it needs, made when it is looked up; a Handle::Type holds the
     /// index
     types: Mutex<Vec<TypeRoom>>,
-    /// The calibrated parameters a script sends alone, each with the
-    /// place in types of the room encoding its value needs, made when
-    /// the script is parsed
-    rooms: Mutex<Vec<(SlotId, usize)>>,
 }
 
 /// A parameter type a script's name is declared with, and what checking a
@@ -148,10 +146,8 @@ struct TypeRoom {
 /// What a handle libexpectb holds stands for.
 #[derive(Clone, Debug)]
 enum Handle {
-    /// A parameter's slot, the type of its value, and whether that value
-    /// is the one sent, before any calibrator, as `.raw` names it, rather
-    /// than its physical one
-    Parameter(SlotId, XtceType, bool),
+    /// A parameter's slot, and the type of its value
+    Parameter(SlotId, XtceType),
     /// A container
     Container(NodeId),
     /// A SpaceSystem
@@ -326,7 +322,6 @@ impl Codec {
                     _ => random() as usize % (longest + 1),
                 };
                 let fixed = fixed_bits(vt.model()).is_some();
-                let calibrated = vt.model().calibrator.is_some();
                 // An integer is drawn as an i128, so one wider can't be
                 if let Encoding::Int(e) = &vt.model().enc {
                     if e.bits > 127 {
@@ -359,11 +354,8 @@ impl Codec {
                         continue;
                     }
                     // 0.0 and the NaN whose bits are all ones differ in
-                    // every bit, as an integer's zeros and ones do. A
-                    // calibrated value is set as sent, whatever its kind
-                    (kind, Encoding::Float(e))
-                        if kind == "float" || calibrated =>
-                    {
+                    // every bit, as an integer's zeros and ones do
+                    ("float", Encoding::Float(e)) => {
                         let bits = match k {
                             0 => 0,
                             1 => u64::MAX,
@@ -381,7 +373,7 @@ impl Codec {
                             .map_err(|e| trial(e.to_string()))?;
                         continue;
                     }
-                    (kind, Encoding::Int(e)) if kind == "int" || calibrated => {
+                    ("int", Encoding::Int(e)) => {
                         let ones = (1i128 << e.bits) - 1;
                         let n = match k {
                             0 => 0,
@@ -399,9 +391,7 @@ impl Codec {
                         // that counts others is read as it is, not raw,
                         // so one in its valid range is set as it is
                         match (ranged, vt.model().valid_range) {
-                            (true, Some((lo, hi)))
-                                if lo <= hi && !calibrated =>
-                            {
+                            (true, Some((lo, hi))) if lo <= hi => {
                                 let span = (hi - lo) as u64 + 1;
                                 let n = lo as i128 + (random() % span) as i128;
                                 store.set(*slot, Datum::Int(n))
@@ -718,8 +708,7 @@ impl Codec {
     ///
     /// # Errors
     ///
-    /// Returns a message if the value isn't one of the type, as when its
-    /// calibrator has no inverse.
+    /// Returns a message if the value isn't one of the type.
     fn encode_in<'v>(
         &self,
         index: usize,
@@ -743,16 +732,7 @@ impl Codec {
                 space,
                 out,
             )
-            .map_err(|e| match e {
-                // Said without the field it is of, as a type has none
-                SetError::Encode(e) if e.kind() == "NotInvertible" => {
-                    XtceError::from(
-                        "its calibrator has no inverse, so a physical value \
-                         of it can't be encoded",
-                    )
-                }
-                e => XtceError::new(e),
-            })?;
+            .map_err(XtceError::new)?;
         bytes(&out[..len]);
         Ok(())
     }
@@ -780,11 +760,10 @@ impl Codec {
     ///
     /// # Returns
     ///
-    /// The slot, the type, and whether it is the value as sent, or None
-    /// if it isn't a parameter's.
-    fn parameter_of(&self, id: XtceId) -> Option<(SlotId, XtceType, bool)> {
+    /// The slot and the type, or None if it isn't a parameter's.
+    fn parameter_of(&self, id: XtceId) -> Option<(SlotId, XtceType)> {
         match locked(&self.handles).get(id.0)? {
-            Handle::Parameter(slot, ty, raw) => Some((*slot, *ty, *raw)),
+            Handle::Parameter(slot, ty) => Some((*slot, *ty)),
             _ => None,
         }
     }
@@ -848,36 +827,7 @@ impl Codec {
     /// Returns a message for a type a script can't hold.
     fn slot_handle(&self, slot: SlotId) -> Result<(XtceId, XtceType), String> {
         let ty = script_type(self.mission.slot_type(slot).model())?;
-        Ok((self.handle(Handle::Parameter(slot, ty, false)), ty))
-    }
-
-    /// Give a handle for a parameter's value as it is sent, before any
-    /// calibrator, when a path ends in `.raw` after a scalar's: a scalar
-    /// has no members, so `raw` can't be the name of one.
-    ///
-    /// # Arguments
-    ///
-    /// * `path`   - The path, as the script names it
-    /// * `lookup` - Gives the slot of a scalar's path
-    ///
-    /// # Returns
-    ///
-    /// The handle and type, or None if the path doesn't end in `.raw`
-    /// after a scalar's.
-    ///
-    /// # Errors
-    ///
-    /// Returns a message for an encoding a script can't hold.
-    fn raw_handle(
-        &self,
-        path: &str,
-        lookup: impl FnOnce(&str) -> Option<SlotId>,
-    ) -> Option<Result<(XtceId, XtceType), String>> {
-        let slot = lookup(path.strip_suffix(".raw")?)?;
-        Some(
-            encoded_type(self.mission.slot_type(slot).model())
-                .map(|ty| (self.handle(Handle::Parameter(slot, ty, true)), ty)),
-        )
+        Ok((self.handle(Handle::Parameter(slot, ty)), ty))
     }
 
     /// Give a handle for an element of an array, as `Arr[i]`, by its place
@@ -1056,9 +1006,8 @@ impl Codec {
     }
 }
 
-/// Give the type a script holds a value of an XTCE type as: a calibrated
-/// value's physical value, as its calibrator makes it, and any other the
-/// value it is encoded as.
+/// Give the type a script holds a value of an XTCE type as: the value it
+/// is encoded as, which is what is sent.
 ///
 /// # Arguments
 ///
@@ -1073,56 +1022,6 @@ impl Codec {
 /// Returns a message for a type a script can't hold, such as an
 /// aggregate, an array, or a number of a size expectb has no type of.
 fn script_type(vt: &model::VType) -> Result<XtceType, String> {
-    if vt.calibrator.is_none() {
-        return encoded_type(vt);
-    }
-    // Its own byte order, should it be sent alone: little-endian if its
-    // encoding is, and otherwise the network's
-    let le = match &vt.enc {
-        Encoding::Int(e) => e.bits > 8 && e.order == model::Order::Le,
-        Encoding::Float(e) => e.bits > 8 && e.order == model::Order::Le,
-        _ => false,
-    };
-    let order = |bits: i64| match (le, bits) {
-        (_, ..=8) => Ok::<_, String>(None),
-        (true, _) => Ok(Some(Order::Le)),
-        (false, _) => Ok(Some(Order::Be)),
-    };
-    let num = |prim, order| Ok(XtceType::Num(NumType { prim, order }));
-    match vt.kind.as_str() {
-        // A calibrated integer has a size of its own, which its
-        // calibrator's results are rounded to fit
-        "int" => {
-            let (bits, signed) = vt.eng.unwrap_or((64, true));
-            num(int_prim(vt, bits, signed)?, order(bits)?)
-        }
-        // A calibrator's result is a float of 64 bits, whatever the size
-        // of the float it is
-        "float" => num(Prim::F64, order(64)?),
-        kind => Err(format!(
-            "{}: a calibrated {} parameter isn't supported",
-            vt.key, kind
-        )),
-    }
-}
-
-/// Give the type a script holds a value of an XTCE type as it is encoded:
-/// what is sent, before any calibrator, which `.raw` after a calibrated
-/// field's name reads and sets.
-///
-/// # Arguments
-///
-/// * `vt` - The XTCE type, as tcs-xtce's model gives it
-///
-/// # Returns
-///
-/// The type.
-///
-/// # Errors
-///
-/// Returns a message for a type a script can't hold, such as an
-/// aggregate, an array, or a number of a size expectb has no type of.
-fn encoded_type(vt: &model::VType) -> Result<XtceType, String> {
     let order = |o: &model::Order, bits: i64| match (o, bits) {
         (_, ..=8) => Ok(None),
         (model::Order::Be, _) => Ok(Some(Order::Be)),
@@ -1130,15 +1029,12 @@ fn encoded_type(vt: &model::VType) -> Result<XtceType, String> {
         _ => Err(format!("{}: its byte order has no expectb type", vt.key)),
     };
     let num = |prim, order| Ok(XtceType::Num(NumType { prim, order }));
-    let calibrated = vt.calibrator.is_some();
     match (vt.kind.as_str(), &vt.enc) {
-        // A calibrated float may be encoded as an integer, and a
-        // calibrated integer as a float: either is sent as its encoding is
-        (kind, Encoding::Int(e)) if kind == "int" || calibrated => {
+        ("int", Encoding::Int(e)) => {
             let prim = int_prim(vt, e.bits, e.signed())?;
             num(prim, order(&e.order, e.bits)?)
         }
-        (kind, Encoding::Float(e)) if kind == "float" || calibrated => {
+        ("float", Encoding::Float(e)) => {
             let prim = match e.bits {
                 32 => Prim::F32,
                 64 => Prim::F64,
@@ -1173,6 +1069,84 @@ fn encoded_type(vt: &model::VType) -> Result<XtceType, String> {
     }
 }
 
+/// The active parts of an XTCE document, which expectb refuses: the
+/// elements that calibrate, monitor or act on values rather than lay them
+/// out, each with what it is, in the words a message gives. A
+/// structure-only tcs-xtce will refuse them itself, and this list then
+/// goes.
+const ACTIVE_PARTS: &[(&str, &str)] = &[
+    ("AlgorithmSet", "a set of algorithms"),
+    ("ContextAlarmList", "a list of alarms"),
+    ("ContextCalibratorList", "a list of calibrators"),
+    ("CustomAlgorithm", "an algorithm"),
+    ("DefaultAlarm", "an alarm"),
+    ("DefaultCalibrator", "a calibrator"),
+    ("FromBinaryTransformAlgorithm", "an algorithm"),
+    ("InputAlgorithm", "an algorithm"),
+    ("InputOutputAlgorithm", "an algorithm"),
+    ("InputOutputTriggerAlgorithm", "an algorithm"),
+    ("MathAlgorithm", "an algorithm"),
+    ("ParametersToSuspendAlarmsOnSet", "a suspension of alarms"),
+    ("ToBinaryTransformAlgorithm", "an algorithm"),
+    ("VerifierSet", "a set of command verifiers"),
+];
+
+/// Refuse an XTCE document that has an active part: a calibrator, an
+/// alarm, an algorithm or a command verifier. expectb uses only what lays
+/// packets out, and gives values as they are sent.
+///
+/// # Arguments
+///
+/// * `number` - The document's place among those given, from 1
+/// * `text`   - The document
+///
+/// # Errors
+///
+/// Returns a message naming the first active part and where it is. A
+/// document that stops being well-formed XML before any active part
+/// passes, for reading it to refuse in its own words.
+fn refuse_active_parts(number: usize, text: &[u8]) -> Result<(), String> {
+    use tcsxtce_parse::xml::{Event, Lines, Reader};
+    let Ok(mut reader) = Reader::new(text) else {
+        return Ok(());
+    };
+    if reader.root().is_err() {
+        return Ok(());
+    }
+    let mut depth = 1usize;
+    while depth > 0 {
+        let tag = match reader.next_event() {
+            Ok(Event::Start(tag)) => tag,
+            Ok(Event::End) => {
+                depth -= 1;
+                continue;
+            }
+            Ok(_) => continue,
+            Err(_) => return Ok(()),
+        };
+        depth += 1;
+        let name = tag.local_name();
+        let Some((_, what)) =
+            ACTIVE_PARTS.iter().find(|(part, _)| *part == name)
+        else {
+            continue;
+        };
+        // The reader has checked that the text is UTF-8, and its offsets
+        // count from after a byte order mark
+        let text = std::str::from_utf8(text).unwrap_or("");
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let (line, column) = Lines::new(text).at(tag.offset());
+        return Err(format!(
+            "document {}: {}:{}: <{}> is {}, which expectb doesn't support: \
+             expectb uses only how an XTCE document lays packets out, not \
+             what calibrates, monitors or acts on their values; remove it, \
+             or use a copy of the document without it",
+            number, line, column, name, what
+        ));
+    }
+    Ok(())
+}
+
 /// Give expectb's error for one the codec gave when packing or unpacking:
 /// what went wrong, and the field it went wrong in, by name, so that a
 /// script's user sees which field a packet failed in. Making it allocates
@@ -1188,23 +1162,6 @@ fn encoded_type(vt: &model::VType) -> Result<XtceType, String> {
 /// The error.
 fn codec_error(mission: &Mission, error: &RunError) -> XtceError {
     match error {
-        // A custom algorithm needs a function expectb has no way to give
-        RunError::Packet(e) if e.kind() == "NoAlgorithm" => {
-            XtceError::unsupported(format_args!(
-                "the custom algorithm {} needs a function, which expectb \
-                 can't supply",
-                mission.field_name(e)
-            ))
-        }
-        // A physical value given for a field whose calibrator has no
-        // inverse isn't sent: its value as sent must be given instead
-        RunError::Packet(e) if e.kind() == "NotInvertible" => {
-            XtceError::new(format_args!(
-                "{0}: its calibrator has no inverse, so its physical value \
-                 can't be sent: give its value as sent, as {0}.raw",
-                mission.field_name(e)
-            ))
-        }
         // The error holds the field's number, looked up in the mission,
         // as Mission::describe does, but written in place
         RunError::Packet(e) => XtceError::new(format_args!(
@@ -1348,8 +1305,6 @@ fn to_datum<'v>(
 /// * `store` - The store
 /// * `slot`  - The parameter's slot
 /// * `ty`    - The type a script holds it as
-/// * `raw`   - Whether it is the value as sent, before any calibrator,
-///             rather than the physical one
 ///
 /// # Returns
 ///
@@ -1359,17 +1314,12 @@ fn value_of(
     store: &Store,
     slot: SlotId,
     ty: XtceType,
-    raw: bool,
 ) -> Option<XtceValue<'_>> {
     let num = |n: Num| match ty {
         XtceType::Num(t) => n.fit(t).ok().map(XtceValue::Num),
         _ => None,
     };
-    let datum = match raw {
-        true => store.get_raw(slot)?,
-        false => store.get(slot)?,
-    };
-    match datum {
+    match store.get(slot)? {
         Datum::Int(n) | Datum::Enum(n) => num(Num::int(n)),
         Datum::Float(x) => num(Num::float(x)),
         Datum::Bool(b) => Some(XtceValue::Num(Num::bool(b))),
@@ -1422,9 +1372,7 @@ impl Xtce for Codec {
                         (0..slots.len()).filter_map(|i| slots.get(i)).collect();
                     self.whole(path, &slots, false)
                 }
-                _ => self
-                    .raw_handle(path, |p| self.mission.parameter(base, p).ok())
-                    .unwrap_or_else(|| Err(e.to_string())),
+                _ => Err(e.to_string()),
             },
         }
     }
@@ -1492,61 +1440,6 @@ impl Xtce for Codec {
         self.encode_in(index, count, value, &mut |_| ())
     }
 
-    /// A calibrated value is sent as encoded: a type's, or a parameter's
-    /// physical value, whose room is made now, as the script is parsed.
-    fn encoded_size(&self, id: XtceId) -> Option<usize> {
-        let index = match locked(&self.handles).get(id.0)? {
-            Handle::Type(index) => *index,
-            Handle::Parameter(slot, _, false) => {
-                let slot = *slot;
-                let found = locked(&self.rooms)
-                    .iter()
-                    .find(|(s, _)| *s == slot)
-                    .map(|(_, i)| *i);
-                match found {
-                    Some(index) => index,
-                    None => {
-                        let ty = self.mission.slot_type(slot);
-                        let kind = ty.kind().to_string();
-                        let index = self.room(ty, kind)?;
-                        locked(&self.rooms).push((slot, index));
-                        index
-                    }
-                }
-            }
-            _ => return None,
-        };
-        let types = locked(&self.types);
-        let room = &types[index];
-        match room.ty.calibrated() {
-            true => Some(room.out.len()),
-            false => None,
-        }
-    }
-
-    fn encode(
-        &self,
-        id: XtceId,
-        value: XtceValue<'_>,
-        out: &mut [u8],
-    ) -> Result<usize, XtceError> {
-        let index = match locked(&self.handles).get(id.0) {
-            Some(Handle::Type(index)) => Some(*index),
-            Some(Handle::Parameter(slot, _, false)) => locked(&self.rooms)
-                .iter()
-                .find(|(s, _)| s == slot)
-                .map(|(_, i)| *i),
-            _ => None,
-        };
-        let index = index.ok_or(XtceError::from("it isn't sent as encoded"))?;
-        let mut len = 0;
-        self.encode_in(index, 1, &mut |_| value, &mut |bytes| {
-            len = bytes.len().min(out.len());
-            out[..len].copy_from_slice(&bytes[..len]);
-        })?;
-        Ok(len)
-    }
-
     fn container(
         &self,
         base: Option<XtceId>,
@@ -1596,16 +1489,14 @@ impl Xtce for Codec {
                     let varies = !self.static_bits(node)?.1;
                     self.whole(name, &slots, varies)
                 }
-                _ => self
-                    .raw_handle(name, |p| self.mission.entry(node, p).ok())
-                    .unwrap_or_else(|| Err(e.to_string())),
+                _ => Err(e.to_string()),
             },
         }
     }
 
     fn get(&self, parameter: XtceId) -> Option<XtceValue<'_>> {
-        let (slot, ty, raw) = self.parameter_of(parameter)?;
-        value_of(&self.store, slot, ty, raw)
+        let (slot, ty) = self.parameter_of(parameter)?;
+        value_of(&self.store, slot, ty)
     }
 
     fn set(
@@ -1613,18 +1504,14 @@ impl Xtce for Codec {
         parameter: XtceId,
         value: XtceValue<'_>,
     ) -> Result<(), XtceError> {
-        let (slot, _, raw) = self
+        let (slot, _) = self
             .parameter_of(parameter)
             .ok_or(XtceError::from("not a parameter"))?;
         // The kind is borrowed from the mission, as copying it would
         // allocate each time a parameter is set
         let ty = self.mission.slot_type(slot);
         let datum = to_datum(ty.kind(), value).map_err(XtceError::new)?;
-        match raw {
-            true => self.store.set_raw(slot, datum),
-            false => self.store.set(slot, datum),
-        }
-        .map_err(XtceError::new)
+        self.store.set(slot, datum).map_err(XtceError::new)
     }
 
     fn count_varies(&self, array: XtceId) -> bool {
@@ -1800,7 +1687,7 @@ impl Xtce for Codec {
         entry: XtceId,
     ) -> Result<XtceValue<'_>, XtceError> {
         let node = self.container_of(container)?;
-        let (slot, ty, raw) = self
+        let (slot, ty) = self
             .parameter_of(entry)
             .ok_or(XtceError::from("not a field"))?;
         let (mission, scratch) = (&self.mission, &mut self.scratch);
@@ -1815,7 +1702,7 @@ impl Xtce for Codec {
         self.decoded.commit(&self.scratch).map_err(XtceError::new)?;
         // A field the container fixes, such as one its restriction
         // criteria give, isn't decoded: its value is the fixed one
-        if let Some(value) = value_of(&self.decoded, slot, ty, raw)
+        if let Some(value) = value_of(&self.decoded, slot, ty)
             .or_else(|| self.fixed(node, slot, ty))
         {
             return Ok(value);
@@ -2552,7 +2439,6 @@ mod tests {
             ("${/SC/Count} = 70000;", "70000 doesn't fit in a u16be"),
             ("$m: /SC/ModeType = 3;", "isn't one of /SC/ModeType"),
             ("$x: /SC/AttType = 1;", "aggregate type isn't a value"),
-            ("$x: /SC/SquareType = 9.0;", "its calibrator has no inverse"),
             ("$x: /SC/NoSuchType = 1;", "neither an XTCE container"),
             ("$x = 1 as /SC/NoSuchType;", "/SC/NoSuchType"),
             ("$x = 1 as /SC/ArrType;", "as gives a number or bytes"),
@@ -2613,78 +2499,95 @@ mod tests {
         assert_eq!(sent, vec![0, 2, 0, 3]);
     }
 
+    /// Wrap the inside of a SpaceSystem in a whole XTCE document.
+    ///
+    /// # Arguments
+    ///
+    /// * `inside` - What the SpaceSystem holds
+    ///
+    /// # Returns
+    ///
+    /// The document.
+    fn space_system(inside: &str) -> String {
+        format!(
+            "<SpaceSystem xmlns=\"http://www.omg.org/spec/XTCE/20250214\" \
+             name=\"SC\">\n{}</SpaceSystem>\n",
+            inside
+        )
+    }
+
     #[test]
-    fn test_calibrated_values() {
-        // A calibrated field is given and read as its physical value, and
-        // as its value as sent with .raw: Fine is eighths, so 1.5 is sent
-        // as 12, and Square, the square of what is sent, is given raw, as
-        // its calibrator has no inverse
-        let sent = run_typed(
-            "$c: /SC/Cal = { Fine = 1.5; Square = { raw = 3; }; }; \
-             send $c;",
-        )
-        .unwrap();
-        assert_eq!(sent, vec![12, 3]);
-        // Received, each is read either way, and checked against
-        // ones a script works out
-        let sent = run_typed_on(
-            "$c: /SC/Cal = expect within 1; \
-             if $c.Fine != 1.5 { exit 1; } \
-             if $c.Fine.raw != 12 { exit 1; } \
-             if $c.Square != 25.0 { exit 1; } \
-             if $c.Square.raw != 5 { exit 1; } \
-             $p: /SC/Cal = { Fine = $c.Fine; Square = { raw = 5; }; }; \
-             send $p;",
-            &[12, 5],
-        )
-        .unwrap();
-        assert_eq!(sent, vec![12, 5]);
-        // Expected as a pattern, its calibrated fields may be anything
-        let sent = run_typed_on(
-            "$c: /SC/Cal = expect within 1; send $c;",
-            &[0xff, 0x80],
-        )
-        .unwrap();
-        assert_eq!(sent, vec![0xff, 0x80]);
-        // A physical value whose calibrator has no inverse isn't sent:
-        // the error says to give its value as sent
-        let error =
-            run_typed("$c: /SC/Cal = { Fine = 1.5; Square = 9.0; }; send $c;")
-                .unwrap_err();
-        assert!(error.contains("Square: its calibrator has no inverse"));
-        assert!(error.contains("give its value as sent, as Square.raw"));
-        // A value as sent may be given by its path, and .raw names only a
-        // scalar's: Cal is a container, not a scalar
-        let sent = run_typed(
-            "$c: /SC/Cal = { Fine.raw = 12; Square.raw = 3; }; \
-                       send $c;",
-        )
-        .unwrap();
-        assert_eq!(sent, vec![12, 3]);
-        let error = run_typed(
-            "$c: /SC/Cal = { Fine = 1.5; Square.raw = 3; \
-                               }; $r = ${/SC/Cal.raw};",
-        )
-        .unwrap_err();
-        assert!(error.contains("Cal.raw"), "{}", error);
-        // A name declared with a calibrated type holds a physical value,
-        // and a calibrated field is one; sent alone or joined, each is
-        // sent as encoded, and its .raw as it is
-        let sent = run_typed_on(
-            "$x: /SC/CalType = 1.5; send 0x[aa] $x 0x[bb]; \
-             $c: /SC/Cal = expect within 1; \
-             send $c.Fine $c.Fine.raw $c.Square.raw;",
-            &[16, 5],
-        )
-        .unwrap();
-        assert_eq!(sent, vec![0xaa, 12, 0xbb, 16, 16, 5]);
-        // But not one whose calibrator has no inverse
-        let error = run_typed_on(
-            "$c: /SC/Cal = expect within 1; send $c.Square;",
-            &[16, 5],
-        )
-        .unwrap_err();
-        assert!(error.contains("$c.Square can't be sent"), "{}", error);
+    fn test_active_parts_refused() {
+        // Each active part is refused, named with where it starts
+        let calibrated = "<TelemetryMetaData><ParameterTypeSet>\n\
+             <FloatParameterType name=\"T\">\
+             <IntegerDataEncoding sizeInBits=\"8\">\n  <DefaultCalibrator>\
+             <PolynomialCalibrator><Term coefficient=\"2\" exponent=\"1\"/>\
+             </PolynomialCalibrator></DefaultCalibrator>\
+             </IntegerDataEncoding></FloatParameterType>\
+             </ParameterTypeSet></TelemetryMetaData>\n";
+        let alarmed = "<TelemetryMetaData><ParameterTypeSet>\n\
+             <IntegerParameterType name=\"T\"><IntegerDataEncoding/>\
+             <DefaultAlarm><StaticAlarmRanges>\
+             <WarningRange maxInclusive=\"10\"/></StaticAlarmRanges>\
+             </DefaultAlarm></IntegerParameterType>\
+             </ParameterTypeSet></TelemetryMetaData>\n";
+        let algorithm = "<TelemetryMetaData>\n<AlgorithmSet>\
+             <CustomAlgorithm name=\"A\"/></AlgorithmSet>\
+             </TelemetryMetaData>\n";
+        let verified = "<CommandMetaData><MetaCommandSet>\n\
+             <MetaCommand name=\"C\"><VerifierSet/></MetaCommand>\
+             </MetaCommandSet></CommandMetaData>\n";
+        for (inside, at) in [
+            (
+                calibrated,
+                "document 1: 4:3: <DefaultCalibrator> is a calibrator",
+            ),
+            (alarmed, "document 1: 3:54: <DefaultAlarm> is an alarm"),
+            (
+                algorithm,
+                "document 1: 3:1: <AlgorithmSet> is a set of algo",
+            ),
+            (
+                verified,
+                "document 1: 3:23: <VerifierSet> is a set of command",
+            ),
+        ] {
+            let error = XtceDoc::read(space_system(inside).as_bytes())
+                .err()
+                .expect(inside);
+            assert!(error.starts_with(at), "{}", error);
+            assert!(
+                error.contains("which expectb doesn't support"),
+                "{}",
+                error
+            );
+        }
+        // A byte order mark doesn't move the place given
+        let mut text = vec![0xef, 0xbb, 0xbf];
+        text.extend_from_slice(space_system(algorithm).as_bytes());
+        let error = XtceDoc::read(&text).err().unwrap();
+        assert!(
+            error.starts_with("document 1: 3:1: <AlgorithmSet>"),
+            "{}",
+            error
+        );
+        // The document is named by its place among several
+        let plain = space_system("");
+        let active = space_system(verified);
+        let error = XtceDoc::read_all(&[plain.as_bytes(), active.as_bytes()])
+            .err()
+            .unwrap();
+        assert!(
+            error.starts_with("document 2: 3:23: <VerifierSet>"),
+            "{}",
+            error
+        );
+        // One that stops being well-formed before its active parts is
+        // refused as reading it refuses it
+        let broken = space_system(&format!("<A></B>{}", algorithm));
+        let error = XtceDoc::read(broken.as_bytes()).err().unwrap();
+        assert!(!error.contains("<AlgorithmSet>"), "{}", error);
     }
 
     #[test]

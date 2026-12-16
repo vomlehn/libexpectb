@@ -651,21 +651,6 @@ impl<'f> Resolver<'f> {
         self.xtce
     }
 
-    /// Say how many bytes a value of an XTCE parameter, field or type is
-    /// sent as, when it is sent as the XTCE encodes it, as a calibrated
-    /// one is, rather than as the built-in type a script holds it as.
-    ///
-    /// # Arguments
-    ///
-    /// * `x` - The parameter, field or type, resolved
-    ///
-    /// # Returns
-    ///
-    /// The most bytes, or None if it is sent as its built-in type.
-    pub fn xtce_encoded_size(&self, x: &crate::xtce::XtceRef) -> Option<usize> {
-        self.xtce?.encoded_size(x.id)
-    }
-
     /// Say whether a whole XTCE array's count may vary, so that it may be
     /// given fewer elements than it may hold.
     ///
