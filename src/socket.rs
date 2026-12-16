@@ -671,7 +671,6 @@ impl Stream {
                         Err(_) => continue,
                         Ok(addrinfo) => addrinfo.sockaddr,
                     };
-                    crate::debug!("listening on {}", sockaddr);
                     let listener = match TcpListener::bind(sockaddr) {
                         Err(e) => {
                             error =
@@ -680,6 +679,9 @@ impl Stream {
                         }
                         Ok(listener) => listener,
                     };
+                    // Said only once it is so, so that a peer may wait
+                    // for it and then connect
+                    crate::debug!("listening on {}", sockaddr);
 
                     match listener.accept() {
                         Ok((stream, _addr)) => {

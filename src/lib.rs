@@ -24,6 +24,7 @@ pub mod budget;
 pub mod buffer;
 pub mod cmd;
 pub mod debug;
+pub mod exit_watch;
 pub mod expr;
 pub mod fdio;
 pub mod functions;
@@ -3509,14 +3510,13 @@ mod tests {
         );
         assert!(matches!(&ending, Ok(e) if e.success()), "{:?}", ending);
         // A datagram written at a rate of 1 isn't sent, though the send
-        // succeeds; at 0 it is
-        b.set_nonblocking(true).unwrap();
+        // succeeds; at 0 it is. Datagrams on loopback keep their order, so
+        // the first to arrive, waited for once, is the one sent at 0
         run_on_fd("config output_ber = 1; send \"lost\";", a.as_raw_fd())
             .unwrap();
-        let mut buf = [0u8; 16];
-        assert!(b.recv(&mut buf).is_err());
         run_on_fd("send \"kept\";", a.as_raw_fd()).unwrap();
-        std::thread::sleep(Duration::from_millis(50));
+        b.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let mut buf = [0u8; 16];
         assert_eq!(b.recv(&mut buf).unwrap(), 4);
         assert_eq!(&buf[..4], b"kept");
     }

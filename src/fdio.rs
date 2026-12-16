@@ -8,6 +8,7 @@
 //! settings are colon-separated, as in `115200:8:n:1`, and may be written
 //! together, as in `115200:8n1`.
 
+use crate::exit_watch::ExitWatch;
 use crate::io::{Input, Io, Output};
 use crate::ExpectbExecutorError;
 use nix::errno::Errno;
@@ -788,7 +789,8 @@ impl Drop for FdIo {
     /// Close the I/O object. For a pipe, the program's standard input is
     /// closed, which tells most programs to finish; one that hasn't
     /// finished a second later is killed, so that no program is left
-    /// running.
+    /// running. The second is waited out asleep, on the program's pidfd;
+    /// without one, as before Linux 5.3, the program is killed at once.
     fn drop(&mut self) {
         let mut child = match self.child.take() {
             None => return,
@@ -796,13 +798,12 @@ impl Drop for FdIo {
         };
         self.sink = Sink::Discard;
         let deadline = Instant::now() + Duration::from_secs(1);
-        while Instant::now() < deadline {
-            match child.try_wait() {
-                Ok(Some(_)) | Err(_) => return,
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            }
+        let exited = ExitWatch::new(&child)
+            .and_then(|watch| watch.wait(deadline))
+            .unwrap_or(false);
+        if !exited {
+            let _ = child.kill();
         }
-        let _ = child.kill();
         let _ = child.wait();
     }
 }
@@ -1107,19 +1108,23 @@ mod tests {
 
     #[test]
     fn test_fifo() {
+        use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify};
         let dir = test_dir();
         let ours_in = dir.file("in");
         let ours_out = dir.file("out");
         assert!(FdIo::fifo("", &[&ours_in, &ours_out]).is_err());
 
         // The other end, in a thread: it echoes a line back. It opens its
-        // FIFOs only once they exist, which "create" makes them
+        // FIFOs only once they exist, which "create" makes them: it is
+        // told of each as it is made, by inotify, watching from before
         let (peer_in, peer_out) = (ours_out.clone(), ours_in.clone());
+        let made = Inotify::init(InitFlags::empty()).unwrap();
+        made.add_watch(dir.path.as_path(), AddWatchFlags::IN_CREATE)
+            .unwrap();
         let peer = std::thread::spawn(move || {
-            while fs::metadata(&peer_in).is_err()
-                || fs::metadata(&peer_out).is_err()
-            {
-                std::thread::sleep(Duration::from_millis(10));
+            let mut left = 2;
+            while left > 0 {
+                left -= made.read_events().unwrap().len();
             }
             let mut reader = fs::File::open(&peer_in).unwrap();
             let mut writer =
@@ -1198,6 +1203,13 @@ mod tests {
             Some(0)
         );
         drop(io);
+
+        // One that finishes when its input closes is waited for only
+        // until it does, not for the second one that doesn't is given
+        let io = FdIo::pipe("", &["cat"]).unwrap();
+        let started = std::time::Instant::now();
+        drop(io);
+        assert!(started.elapsed() < Duration::from_millis(500));
 
         // A program that doesn't finish when its input closes is killed
         let io = FdIo::pipe("", &["sleep", "60"]).unwrap();
