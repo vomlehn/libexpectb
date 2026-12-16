@@ -496,8 +496,7 @@ pub trait Xtce: Send {
     /// # Errors
     ///
     /// Returns a message if there is no such type, or it is one a script
-    /// can't hold, such as a calibrated one; by default, that parameter
-    /// types aren't supported.
+    /// can't hold; by default, that parameter types aren't supported.
     fn parameter_type(
         &self,
         base: Option<XtceId>,
@@ -530,52 +529,6 @@ pub trait Xtce: Send {
     ) -> Result<(), XtceError> {
         let _ = (ty, count, value);
         Ok(())
-    }
-
-    /// Say how many bytes a value of a parameter or type is sent as, when
-    /// sent alone it is sent as the XTCE encodes it rather than as the
-    /// built-in type a script holds it as: a calibrated value, whose
-    /// physical value is sent through its calibrator's inverse. Called
-    /// when a script is parsed, so it may make the room encoding needs.
-    ///
-    /// # Arguments
-    ///
-    /// * `id` - The handle of a parameter, a field, or a parameter type
-    ///
-    /// # Returns
-    ///
-    /// The most bytes, or None if it is sent as its built-in type; by
-    /// default, everything is.
-    fn encoded_size(&self, id: XtceId) -> Option<usize> {
-        let _ = id;
-        None
-    }
-
-    /// Encode a value of a parameter or type that encoded_size() said is
-    /// sent as the XTCE encodes it.
-    ///
-    /// # Arguments
-    ///
-    /// * `id`    - The handle given to encoded_size()
-    /// * `value` - The value, as a script holds it
-    /// * `out`   - Where the bytes go, at least encoded_size() long
-    ///
-    /// # Returns
-    ///
-    /// How many bytes it is.
-    ///
-    /// # Errors
-    ///
-    /// Returns a message if the value can't be encoded, as when its
-    /// calibrator has no inverse; by default, none can be.
-    fn encode(
-        &self,
-        id: XtceId,
-        value: XtceValue<'_>,
-        out: &mut [u8],
-    ) -> Result<usize, XtceError> {
-        let _ = (id, value, out);
-        Err("it isn't sent as encoded".into())
     }
 
     /// Give an aggregate's members, in order.
