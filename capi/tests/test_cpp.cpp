@@ -30,6 +30,22 @@ static void check(bool ok, const char *what)
 	}
 }
 
+/**
+ * Check a status's code, showing its text if it is wrong.
+ *
+ * @param status	The status
+ * @param code		The code it should have
+ * @param what		What was checked
+ */
+static void check_status(const eb_status &status, int code, const char *what)
+{
+	if (status.code != code) {
+		std::cerr << "FAILED: " << what << ": " << expectb::text(status)
+			  << "\n";
+		failures++;
+	}
+}
+
 int main()
 {
 	char dir[] = "/tmp/libexpectb-cpp-XXXXXX";
@@ -42,55 +58,55 @@ int main()
 	std::string out = std::string(dir) + "/out";
 	std::ofstream(in) << "hello\r\n";
 
-	// A syntax error is an exception
-	try {
-		expectb::Script bad("expect");
-		check(false, "bad script parses");
-	} catch (const expectb::Error &e) {
-		check(std::string(e.what()).find("Parse error") !=
-		      std::string::npos, "parse error message");
-	}
+	// A syntax error is a status, at its place, with its text
+	expectb::Script bad;
+	eb_status status = bad.parse("send \"a\";\n  send send;");
+	check_status(status, EB_ERR_SYNTAX, "a syntax error");
+	check(status.line == 2 && status.column == 8,
+	      "a syntax error's place");
+	check(expectb::text(status) ==
+		      "a syntax error in the script: line 2, column 8",
+	      "a syntax error's text");
 
 	expectb::Options options;
 	options.log_user = false;
-	expectb::Script script("expect \"hello\" 0x[0d 0a]; send \"ok\";");
+	expectb::Script script;
+	check_status(script.parse("expect \"hello\" 0x[0d 0a]; send \"ok\";"),
+		     EB_OK, "parse");
 	check(script.match_memory() > 0, "match memory");
-	check(script.run("file", {in, out}, options), "run");
+	check_status(script.run("file", {in, out}, options), EB_OK, "run");
 	std::stringstream got;
 	got << std::ifstream(out).rdbuf();
 	check(got.str() == "ok", "reply");
 
 	// Checked without running: what an expect keeps allocates nothing,
 	// unless it has no limit
-	expectb::Script kept("$l = expect \"hello\";");
-	kept.check(options);
-	try {
-		expectb::Options unbounded = options;
-		unbounded.match_max = -1;
-		kept.check(unbounded);
-		check(false, "check unbounded");
-	} catch (const expectb::Error &e) {
-		check(std::string(e.what()).find("line 1") != std::string::npos,
-		      "check unbounded message");
-	}
+	expectb::Script kept;
+	kept.parse("$l = expect \"hello\";");
+	check_status(kept.check(options), EB_OK, "check");
+	expectb::Options unbounded = options;
+	unbounded.match_max = -1;
+	status = kept.check(unbounded);
+	check_status(status, EB_ERR_ALLOCATION, "check unbounded");
+	check(status.line == 1, "check unbounded's line");
 
-	check(!expectb::Script("exit failure;").run("file", {in}, options),
-	      "exit failure");
+	expectb::Script failing;
+	failing.parse("exit failure;");
+	check_status(failing.run("file", {in}, options), EB_FAILURE,
+		     "exit failure");
 
-	expectb::Script with("if $n == 2 { send $host; }",
-			     { expectb::Variable::bytes("host", "ok2"),
-			       expectb::Variable::number("$n", 2) });
-	check(with.run("file", {in, out}, options), "run with variables");
+	expectb::Script with;
+	check_status(with.parse("if $n == 2 { send $host; }",
+				{ expectb::Variable::bytes("host", "ok2"),
+				  expectb::Variable::number("$n", 2) }),
+		     EB_OK, "parse with variables");
+	check_status(with.run("file", {in, out}, options), EB_OK,
+		     "run with variables");
 	std::stringstream sent;
 	sent << std::ifstream(out).rdbuf();
 	check(sent.str() == "ok2", "variable sent");
-	try {
-		script.run("serial", {in}, options);
-		check(false, "unknown I/O type runs");
-	} catch (const expectb::Error &e) {
-		check(std::string(e.what()).find("Unknown I/O type") !=
-		      std::string::npos, "unknown I/O type message");
-	}
+	check_status(script.run("serial", {in}, options), EB_ERR_IO_SPEC,
+		     "unknown I/O type");
 
 	// Functions the program gives, and an XTCE document
 	{
@@ -98,67 +114,81 @@ int main()
 		// runs under the default, EB_MEM_ALLOC_PARSING_ONLY
 		std::vector<expectb::Function> functions = {
 			{ "twice", { EB_ARG_VALUE }, 1, 8,
-			  [](const std::vector<expectb::Arg> &args) {
-				  return args[0].bytes + args[0].bytes;
+			  [](const std::vector<expectb::Arg> &args,
+			     std::string &result) {
+				  result = args[0].bytes + args[0].bytes;
+				  return 0;
 			  },
 			  nullptr },
-			{ "throws", {}, 0, 0,
-			  [](const std::vector<expectb::Arg> &) -> std::string {
-				  throw std::runtime_error("thrown");
-			  },
+			{ "fails", {}, 0, 0,
+			  [](const std::vector<expectb::Arg> &,
+			     std::string &) { return 3; },
 			  nullptr },
 		};
-		expectb::Xtce xtce(
-			"<SpaceSystem "
-			"xmlns=\"http://www.omg.org/spec/XTCE/20250214\" "
-			"name=\"M\"><TelemetryMetaData><ParameterTypeSet>"
-			"<IntegerParameterType name=\"W\" signed=\"false\">"
-			"<IntegerDataEncoding sizeInBits=\"8\"/>"
-			"</IntegerParameterType></ParameterTypeSet>"
-			"<ParameterSet><Parameter name=\"N\" "
-			"parameterTypeRef=\"W\"/></ParameterSet>"
-			"<ContainerSet><SequenceContainer name=\"Msg\">"
-			"<EntryList><ParameterRefEntry parameterRef=\"N\"/>"
-			"</EntryList></SequenceContainer></ContainerSet>"
-			"</TelemetryMetaData></SpaceSystem>");
+		expectb::Xtce xtce;
+		check_status(
+			xtce.parse(
+				"m.xtce",
+				"<SpaceSystem xmlns="
+				"\"http://www.omg.org/spec/XTCE/20250214\" "
+				"name=\"M\"><TelemetryMetaData>"
+				"<ParameterTypeSet>"
+				"<IntegerParameterType name=\"W\" "
+				"signed=\"false\">"
+				"<IntegerDataEncoding sizeInBits=\"8\"/>"
+				"</IntegerParameterType></ParameterTypeSet>"
+				"<ParameterSet><Parameter name=\"N\" "
+				"parameterTypeRef=\"W\"/></ParameterSet>"
+				"<ContainerSet><SequenceContainer name=\"Msg\">"
+				"<EntryList><ParameterRefEntry "
+				"parameterRef=\"N\"/></EntryList>"
+				"</SequenceContainer></ContainerSet>"
+				"</TelemetryMetaData></SpaceSystem>"),
+			EB_OK, "an XTCE document");
 		eb_parse_options parse;
 		eb_parse_options_init(&parse);
-		expectb::Script calls(
-			"$m: /M/Msg = { N = 0x41; }; "
-			"send call twice($m); send call twice(\"b\");",
-			{}, parse, functions, &xtce);
-		check(calls.run("file", {in, out}, options),
-		      "run with functions and XTCE");
+		expectb::Script calls;
+		check_status(calls.parse("$m: /M/Msg = { N = 0x41; }; "
+					 "send call twice($m); "
+					 "send call twice(\"b\");",
+					 {}, parse, functions, &xtce),
+			     EB_OK, "parse with functions and XTCE");
+		check_status(calls.run("file", {in, out}, options), EB_OK,
+			     "run with functions and XTCE");
 		std::stringstream both;
 		both << std::ifstream(out).rdbuf();
 		check(both.str() == "AAbb", "functions and XTCE");
-		expectb::Script throws("call throws();", {}, parse, functions,
-				       nullptr);
-		try {
-			throws.run("file", {in, out}, options);
-			check(false, "a function that throws succeeds");
-		} catch (const expectb::Error &e) {
-			check(std::string(e.what()).find("thrown") !=
-			      std::string::npos, "a function that throws");
-		}
+		expectb::Script fails;
+		fails.parse("call fails();", {}, parse, functions, nullptr);
+		check_status(fails.run("file", {in, out}, options),
+			     EB_ERR_FUNCTION, "a function that fails");
+		// A document that isn't XTCE is named by the name given
+		expectb::Xtce nope;
+		status = nope.parse("nope.xtce", "<nope/>");
+		check_status(status, EB_ERR_XTCE_READ, "not XTCE");
+		check(std::string(status.document) == "nope.xtce" &&
+			      nope.c() == nullptr,
+		      "not XTCE's name");
 	}
 
 	// A function that gives true or false, which a condition tests
 	{
 		bool latest = false;
 		expectb::Function flips{ "flips", {}, 0, 0, nullptr, nullptr };
-		flips.condition = [&latest](const std::vector<expectb::Arg> &) {
+		flips.condition = [&latest](const std::vector<expectb::Arg> &,
+					    bool &result) {
 			latest = !latest;
-			return latest;
+			result = latest;
+			return 0;
 		};
 		eb_parse_options parse;
 		eb_parse_options_init(&parse);
-		expectb::Script tests(
-			"if call flips() { send \"t\"; } "
-			"if !call flips() { send \"f\"; }",
-			{}, parse, { flips }, nullptr);
-		check(tests.run("file", {in, out}, options),
-		      "run with a boolean function");
+		expectb::Script tests;
+		tests.parse("if call flips() { send \"t\"; } "
+			    "if !call flips() { send \"f\"; }",
+			    {}, parse, { flips }, nullptr);
+		check_status(tests.run("file", {in, out}, options), EB_OK,
+			     "run with a boolean function");
 		std::stringstream both;
 		both << std::ifstream(out).rdbuf();
 		check(both.str() == "tf", "a boolean function's results");

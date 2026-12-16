@@ -5,7 +5,9 @@
 
 TARGET = ../../target/debug
 CFLAGS = -std=c11 -Wall -Wextra -Werror -Iinclude
-CXXFLAGS = -std=c++11 -Wall -Wextra -Werror -Iinclude
+# Built without exceptions, as the C++ interface throws none: a throw in
+# the header would fail to build
+CXXFLAGS = -std=c++11 -fno-exceptions -Wall -Wextra -Werror -Iinclude
 LDFLAGS = -L$(TARGET) -Wl,-rpath,$(abspath $(TARGET)) -lexpectb
 TESTS = $(TARGET)/test_c $(TARGET)/test_cpp
 

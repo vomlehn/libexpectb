@@ -282,6 +282,8 @@ pub struct RunRoom {
     /// What makes the script as a whole allocate while it runs, as
     /// --mem-alloc=parsing-only reports it
     pub notes: Vec<String>,
+    /// The line the first of the notes is at
+    pub note_line: Option<usize>,
     /// If the script has an interact, what the room for one needs
     pub interact: Option<InteractNeeds>,
 }
@@ -454,6 +456,8 @@ pub struct Resolver<'f> {
     functions: &'f Functions,
     /// The errors found, each with its line
     errors: Vec<String>,
+    /// The line of each of the errors
+    error_lines: Vec<usize>,
     /// The warnings given, each with its line
     warnings: Vec<String>,
     /// The most bytes a command joins in the scratch buffer, as a send of
@@ -523,6 +527,7 @@ impl<'f> Resolver<'f> {
             loops: Vec::new(),
             functions,
             errors: Vec::new(),
+            error_lines: Vec::new(),
             warnings: Vec::new(),
             controls: Vec::new(),
             scratch_size: Size::default(),
@@ -1364,13 +1369,16 @@ impl<'f> Resolver<'f> {
                     room.capture = room.capture.most(most);
                     room.truncating = room.truncating.most(trunc);
                 }
-                None => room.notes.push(format!(
-                    "the expect_before or expect_after at line {} keeps \
+                None => {
+                    room.note_line = room.note_line.or(Some(line));
+                    room.notes.push(format!(
+                        "the expect_before or expect_after at line {} keeps \
                      what came for every expect and match, but the one at \
                      line {} keeps it all, with max unbounded",
-                    line,
-                    self.keeps_all.unwrap_or(0)
-                )),
+                        line,
+                        self.keeps_all.unwrap_or(0)
+                    ))
+                }
             }
         }
         // A command with expect_before's and expect_after's tries added
@@ -2202,6 +2210,16 @@ impl<'f> Resolver<'f> {
     /// * `message` - What is wrong
     pub fn error(&mut self, line: usize, message: &str) {
         self.errors.push(format!("line {}: {}", line, message));
+        self.error_lines.push(line);
+    }
+
+    /// Give the line of the first error found.
+    ///
+    /// # Returns
+    ///
+    /// The line, or None if there are no errors.
+    pub fn first_error_line(&self) -> Option<usize> {
+        self.error_lines.first().copied()
     }
 
     /// Give the errors found.

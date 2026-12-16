@@ -701,8 +701,12 @@ impl Expectb {
             );
             let room = self.cmds.run_room().clone();
             if !wrong.is_empty() {
+                let line = self
+                    .cmds
+                    .first_problem_line(match_max, self.expect_tty_max);
                 return Err(ExpectbExecutorError::CantKeepParsingOnly(
                     wrong.join("; "),
+                    line.unwrap_or(0),
                 ));
             }
             // Room for each name's longest value, and for joining and
@@ -3117,13 +3121,14 @@ pub enum ExpectbExecutorError {
     #[error("{0}")]
     Control(String),
     /// Something would allocate while the script runs, under
-    /// --mem-alloc=parsing-only
+    /// --mem-alloc=parsing-only; the line is the first of them that is
+    /// at one, or 0
     #[error(
         "--mem-alloc=parsing-only can't be kept: these would allocate while \
          the script runs: {0}; give each a limit, or allow memory to be \
          allocated while the script runs with --mem-alloc=any"
     )]
-    CantKeepParsingOnly(String),
+    CantKeepParsingOnly(String, usize),
     /// A checked run without the counting allocator
     #[error(
         "the run can't be checked: install libexpectb::alloc::Counting as \
@@ -3145,6 +3150,72 @@ pub enum ExpectbExecutorError {
         /// The allocations it made
         count: u64,
     },
+    /// An error of a command on a line, of a kind that doesn't say its
+    /// line itself: Cmds::execute adds the line as the error leaves the
+    /// command. Boxed, as an error may allocate
+    #[error("line {0}: {1}")]
+    Line(usize, Box<ExpectbExecutorError>),
+}
+
+impl ExpectbExecutorError {
+    /// Give the error with the line of the command it came from, unless
+    /// it says its line already, the line is 0 for none, or it isn't a
+    /// failure but how the script goes on: an exit, a return or an
+    /// expect continue.
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The command's line
+    ///
+    /// # Returns
+    ///
+    /// The error.
+    pub fn at_line(self, line: usize) -> ExpectbExecutorError {
+        match self {
+            ExpectbExecutorError::Continue(_)
+            | ExpectbExecutorError::Exit(_)
+            | ExpectbExecutorError::Return => self,
+            // A command made with no line, as a program may make one
+            e if line == 0 => e,
+            e if e.line().is_some() => e,
+            e => ExpectbExecutorError::Line(line, Box::new(e)),
+        }
+    }
+
+    /// Give the kind of error, without the line a command added.
+    ///
+    /// # Returns
+    ///
+    /// The error itself, or the one inside a Line.
+    pub fn kind(&self) -> &ExpectbExecutorError {
+        match self {
+            ExpectbExecutorError::Line(_, e) => e.kind(),
+            e => e,
+        }
+    }
+
+    /// Give the line of the script the error is at.
+    ///
+    /// # Returns
+    ///
+    /// The line, from 1, or None for an error not at a command, as one
+    /// in opening the I/O object is.
+    pub fn line(&self) -> Option<usize> {
+        match self {
+            ExpectbExecutorError::Line(line, _)
+            | ExpectbExecutorError::AtLine(line, _)
+            | ExpectbExecutorError::FunctionFailed(_, line, _)
+            | ExpectbExecutorError::TooDeep(_, line)
+            | ExpectbExecutorError::StackShort(_, line)
+            | ExpectbExecutorError::Allocated { line, .. } => Some(*line),
+            ExpectbExecutorError::CantKeepParsingOnly(_, line)
+                if *line != 0 =>
+            {
+                Some(*line)
+            }
+            _ => None,
+        }
+    }
 }
 
 /*
@@ -3874,11 +3945,54 @@ mod tests {
             Some(alone),
         );
         match over {
-            Err(CompileError::MatchMemory(message)) => {
+            Err(CompileError::MatchMemory(message, _)) => {
                 assert!(message.contains("--max-match-memory"), "{}", message)
             }
             other => panic!("{:?}", other.map(|_| ())),
         }
+    }
+
+    #[test]
+    fn test_errors_give_their_place() {
+        use crate::parse::{compile, compile_with_limit, Place};
+        use std::os::unix::io::AsRawFd;
+        let place = |script: &str| compile(script).err().unwrap().place();
+        // A syntax error is at the token it is found at
+        assert_eq!(
+            place("send \"a\";\n  send send;"),
+            Some(Place { line: 2, column: 8 })
+        );
+        // So is a lexical one
+        let bad_byte = place("send \"a\";\nsend 0x[1g];").unwrap();
+        assert_eq!(bad_byte.line, 2);
+        assert!(bad_byte.column > 0);
+        // A name that isn't bound is at its line
+        assert_eq!(
+            place("send \"a\";\n\nsend $nope;"),
+            Some(Place { line: 3, column: 0 })
+        );
+        // Matching that needs too much memory is at the largest command
+        let over = compile_with_limit("send \"a\";\nexpect \"ab\";", Some(1));
+        assert_eq!(
+            over.err().unwrap().place(),
+            Some(Place { line: 2, column: 0 })
+        );
+        // A command that fails as the script runs gives its own line, not
+        // that of the block it is in, and its kind is kept
+        let (a, b) = udp_pair();
+        b.send(b"y").unwrap();
+        let ended = run_on_fd(
+            "send \"a\";\nloop {\n    expect ^ \"x\";\n}",
+            a.as_raw_fd(),
+        );
+        let e = ended.err().unwrap();
+        assert_eq!(e.line(), Some(3), "{:?}", e);
+        assert!(
+            matches!(e.kind(), ExpectbExecutorError::ExpectMismatch(..)),
+            "{:?}",
+            e
+        );
+        assert!(e.to_string().starts_with("line 3: "), "{}", e);
     }
 
     #[test]
@@ -3939,7 +4053,7 @@ mod tests {
         ];
         for (script, want) in refused {
             match compile(script) {
-                Err(CompileError::Resolve(message)) => {
+                Err(CompileError::Resolve(message, _)) => {
                     assert_eq!(message, want, "{}", script)
                 }
                 Err(e) => panic!("{}: {}", script, e),
@@ -4383,7 +4497,7 @@ mod tests {
                     ..test_options(None)
                 }
             ),
-            Err(ExpectbExecutorError::CantKeepParsingOnly(_))
+            Err(ExpectbExecutorError::CantKeepParsingOnly(..))
         ));
         let mut expectb = quiet(cmds.clone(), true);
         match expectb.execute() {
@@ -4438,6 +4552,18 @@ mod tests {
                 "the assignment to $y at line 1"
             ]
         );
+        // The refusal gives the line of the first problem: a command that
+        // allocates, else one whose keeping has no limit
+        let compiled = crate::parse::compile(
+            "send \"a\";\n$x = expect max unbounded .*;\n$y = \"b\" $x;",
+        )
+        .unwrap();
+        assert_eq!(compiled.first_problem_line(Some(100), Some(100)), Some(2));
+        let compiled =
+            crate::parse::compile("send \"a\";\n$x = expect .*? \"a\";")
+                .unwrap();
+        assert_eq!(compiled.first_problem_line(None, Some(100)), Some(2));
+        assert_eq!(compiled.first_problem_line(Some(100), Some(100)), None);
     }
 
     #[test]

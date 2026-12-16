@@ -145,6 +145,27 @@ impl Cmds {
         }
     }
 
+    /// Give the line of the first command, here or in the blocks inside,
+    /// that would allocate memory while the script runs, as allocating()
+    /// lists them.
+    ///
+    /// # Returns
+    ///
+    /// The line, or None if none would.
+    pub fn first_allocating_line(&self) -> Option<usize> {
+        for (cmd, (line, _)) in self.cmds.iter().zip(&self.places) {
+            if !cmd.runs_without_allocating() {
+                return Some(*line);
+            }
+            for block in cmd.blocks() {
+                if let Some(line) = block.first_allocating_line() {
+                    return Some(line);
+                }
+            }
+        }
+        None
+    }
+
     /// Find every match_max these commands, and those inside them, set.
     ///
     /// # Arguments
@@ -201,7 +222,7 @@ impl Cmds {
             // The trace above is expectb's, not the script's, so what it
             // allocates isn't counted against the command
             let mark = expectb.alloc_mark();
-            let left = cmd.execute(expectb)?;
+            let left = cmd.execute(expectb).map_err(|e| e.at_line(*line))?;
             if let Some(mark) = mark {
                 expectb.check_alloc(mark, *line, keyword)?;
             }
@@ -475,6 +496,36 @@ impl Cmds {
             ));
         }
         wrong
+    }
+
+    /// Give the line of the first of parsing_only_problems(), in the
+    /// order it lists them, that is at a line.
+    ///
+    /// # Arguments
+    ///
+    /// * `match_max`      - As for parsing_only_problems()
+    /// * `expect_tty_max` - As for parsing_only_problems()
+    ///
+    /// # Returns
+    ///
+    /// The line, or None if no problem is at one.
+    pub fn first_problem_line(
+        &self,
+        match_max: Option<usize>,
+        expect_tty_max: Option<usize>,
+    ) -> Option<usize> {
+        let room = &self.run_room;
+        let unlimited = |uses: Option<usize>, max: Option<usize>| match max {
+            None => uses,
+            Some(_) => None,
+        };
+        self.first_allocating_line()
+            .or(room.note_line)
+            .or(unlimited(
+                room.uses_match_max,
+                self.most_match_max(match_max),
+            ))
+            .or(unlimited(room.uses_tty_max, expect_tty_max))
     }
 
     /// Give what the run needs besides the names' buffers.

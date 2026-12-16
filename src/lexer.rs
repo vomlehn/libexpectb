@@ -522,6 +522,40 @@ pub enum LexicalError<'input> {
     InvalidConfigValue(&'input str, &'input str, TokLoc<'input>, &'static str),
 }
 
+impl LexicalError<'_> {
+    /// Give where the error is.
+    ///
+    /// # Returns
+    ///
+    /// The line and column of the text it is at, or 0 for both at an end
+    /// of the script that has no place.
+    pub fn place(&self) -> crate::parse::Place {
+        use LexicalError::*;
+        let loc = match self {
+            UnexpectedEOF => return crate::parse::Place::default(),
+            InvalidInput(_, loc)
+            | InvalidKeyword(_, loc)
+            | InvalidByte(_, loc)
+            | InvalidEscape(_, loc)
+            | InvalidSleepTime(_, loc)
+            | InvalidRepeat(_, loc)
+            | InvalidRange(_, _, loc)
+            | EmptyAlternative(loc)
+            | EmptyGroup(loc)
+            | ReservedInPrint(_, loc)
+            | XtceName(loc)
+            | UnsetEnv(_, loc)
+            | Invalid(_, loc)
+            | InvalidOwned(_, loc)
+            | InvalidConfigValue(_, _, loc, _) => loc,
+        };
+        crate::parse::Place {
+            line: loc.lineno(),
+            column: loc.col(),
+        }
+    }
+}
+
 /// The punctuation tokens' names and spellings. The lexer recognizes
 /// them a character at a time and so spells them nowhere else; syntax
 /// errors name tokens by these, and docs/lalrpop2bnf.py reads this table
@@ -613,6 +647,15 @@ impl<'input> TokLoc<'input> {
     /// The line number, starting at 1.
     pub fn lineno(&self) -> usize {
         self.lineno
+    }
+
+    /// Give the column the location is at.
+    ///
+    /// # Returns
+    ///
+    /// The column number, starting at 1.
+    pub fn col(&self) -> usize {
+        self.col
     }
 }
 

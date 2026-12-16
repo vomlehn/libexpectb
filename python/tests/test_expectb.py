@@ -251,7 +251,10 @@ class TestFunctionsAndXtce(unittest.TestCase):
             xtce=xtce)
         self.assertEqual(self.sent(script), b"ABcdcd")
         self.assertEqual(self.sent(script), b"ABcdcd")
-        with self.assertRaisesRegex(expectb.Error, "XTCE document"):
+        # A document's messages call it by its name, or by "<string>"
+        with self.assertRaisesRegex(expectb.Error, "^nope.xtce: "):
+            expectb.Xtce("<nope/>", "nope.xtce")
+        with self.assertRaisesRegex(expectb.Error, "^<string>: "):
             expectb.Xtce("<nope/>")
         with self.assertRaisesRegex(expectb.Error, "no XTCE document"):
             expectb.Script("${/M/Seq} = 1;")
