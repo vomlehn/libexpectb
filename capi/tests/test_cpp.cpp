@@ -169,6 +169,32 @@ int main()
 		check(std::string(status.document) == "nope.xtce" &&
 			      nope.c() == nullptr,
 		      "not XTCE's name");
+		// A point XTCE leaves open is read as a reading given says,
+		// and an unknown reading is an error
+		const std::string open =
+			"<SpaceSystem xmlns="
+			"\"http://www.omg.org/spec/XTCE/20250214\" "
+			"name=\"E\"><TelemetryMetaData><ParameterTypeSet>"
+			"<EnumeratedParameterType name=\"T\">"
+			"<IntegerDataEncoding sizeInBits=\"8\"/>"
+			"<EnumerationList><Enumeration value=\"0\" "
+			"label=\"OFF\"/></EnumerationList>"
+			"</EnumeratedParameterType></ParameterTypeSet>"
+			"<ParameterSet><Parameter name=\"P\" "
+			"parameterTypeRef=\"T\"/></ParameterSet>"
+			"<ContainerSet><SequenceContainer name=\"C\">"
+			"<EntryList><ParameterRefEntry parameterRef=\"P\"/>"
+			"</EntryList></SequenceContainer></ContainerSet>"
+			"</TelemetryMetaData></SpaceSystem>";
+		expectb::Xtce read;
+		check_status(read.parse("open.xtce", open,
+					"unlisted-enum:runtime-error"),
+			     EB_OK, "an open point read as given");
+		check(read.c() != nullptr, "an open point's document");
+		expectb::Xtce bad;
+		status = bad.parse("open.xtce", open, "no-such-issue:reject");
+		check(status.code == EB_ERR_OPTION && status.argument == 4,
+		      "an unknown reading is an error");
 	}
 
 	// A function that gives true or false, which a condition tests

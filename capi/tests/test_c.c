@@ -74,6 +74,21 @@ static const char active_text[] =
 	"name=\"A\"><TelemetryMetaData>\n"
 	"<AlgorithmSet/></TelemetryMetaData></SpaceSystem>";
 
+/** An XTCE document with a point XTCE leaves open: an 8-bit
+ *  enumeration whose one label leaves other values unlisted */
+static const char open_text[] =
+	"<SpaceSystem xmlns=\"http://www.omg.org/spec/XTCE/20250214\" "
+	"name=\"E\"><TelemetryMetaData><ParameterTypeSet>"
+	"<EnumeratedParameterType name=\"T\">"
+	"<IntegerDataEncoding sizeInBits=\"8\"/><EnumerationList>"
+	"<Enumeration value=\"0\" label=\"OFF\"/></EnumerationList>"
+	"</EnumeratedParameterType></ParameterTypeSet><ParameterSet>"
+	"<Parameter name=\"P\" parameterTypeRef=\"T\"/></ParameterSet>"
+	"<ContainerSet><SequenceContainer name=\"C\"><EntryList>"
+	"<ParameterRefEntry parameterRef=\"P\"/></EntryList>"
+	"</SequenceContainer></ContainerSet></TelemetryMetaData>"
+	"</SpaceSystem>";
+
 /**
  * A function scripts call as shout(value, word): the value's bytes, in
  * upper case when the word is up, then the function's data, a string.
@@ -457,6 +472,31 @@ int main(void)
 			      status.document == name && status.line == 2 &&
 			      status.column == 1,
 		      "an XTCE document with an active part");
+		/* A point XTCE leaves open is refused, unless a reading of
+		 * it is given */
+		status = eb_xtce_parse(name, open_text, strlen(open_text),
+				       &xtce);
+		check(status.code == EB_ERR_XTCE_UNSUPPORTED &&
+			      status.document == name && status.line == 1 &&
+			      status.column > 1,
+		      "an open point is refused by default, at its place");
+		xtce = NULL;
+		check_status(eb_xtce_parse_with(name, open_text,
+						strlen(open_text),
+						"unlisted-enum:runtime-error",
+						NULL, &xtce),
+			     EB_OK, 0, "an open point read as given");
+		check(xtce != NULL, "an open point's document");
+		eb_xtce_free(xtce);
+		status = eb_xtce_parse_with(name, open_text, strlen(open_text),
+					    "no-such-issue:reject", NULL,
+					    &xtce);
+		check(status.code == EB_ERR_OPTION && status.argument == 4,
+		      "an unknown issue");
+		status = eb_xtce_parse_with(name, open_text, strlen(open_text),
+					    NULL, "no-such:thing", &xtce);
+		check(status.code == EB_ERR_OPTION && status.argument == 5,
+		      "an unknown implementation");
 		/* Without one, an XTCE name is an error */
 		check_status(eb_script_parse_with("${/M/Seq} = 1;", NULL, NULL,
 						  0, &script),

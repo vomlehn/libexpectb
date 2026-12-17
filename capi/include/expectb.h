@@ -347,6 +347,32 @@ eb_status eb_xtce_parse(const char *name, const char *text, size_t len,
 	eb_xtce **xtce);
 
 /**
+ * Read and resolve an XTCE document, as eb_xtce_parse() does, reading
+ * what XTCE leaves open as tcs-xtce's --resolve-open and
+ * --match-implementation options say. By default each point XTCE leaves
+ * open that the document relies on is refused, as EB_ERR_XTCE_INVALID or
+ * EB_ERR_XTCE_UNSUPPORTED, at the place that relies on it.
+ *
+ * @param name			The document's name, as for eb_xtce_parse()
+ * @param text			The document's text
+ * @param len			The length of the text, in bytes
+ * @param resolve_open		A comma-separated list of issue:reading, or
+ *				all:tcsxtce-0 for tcs-xtce 0's readings; NULL
+ *				for none
+ * @param match_implementation	A comma-separated list of
+ *				departure:implementation, to read as another
+ *				implementation does; NULL for none
+ * @param xtce			Where the document goes, to be freed with
+ *				eb_xtce_free()
+ * @return			EB_OK; EB_ERR_OPTION, at argument 4 or 5,
+ *				for a value tcs-xtce doesn't take; or as
+ *				eb_xtce_parse() returns
+ */
+eb_status eb_xtce_parse_with(const char *name, const char *text, size_t len,
+	const char *resolve_open, const char *match_implementation,
+	eb_xtce **xtce);
+
+/**
  * Free an XTCE document. Scripts parsed with it keep what they need of
  * it, so it may be freed before them.
  *
@@ -621,10 +647,35 @@ public:
 	 */
 	eb_status parse(const std::string &name, const std::string &text)
 	{
+		return parse(name, text, "", "");
+	}
+
+	/**
+	 * Read and resolve an XTCE document, in place of any this held,
+	 * reading what XTCE leaves open as tcs-xtce's --resolve-open and
+	 * --match-implementation options say, as eb_xtce_parse_with() does.
+	 *
+	 * @param name			The document's name, as for parse()
+	 * @param text			The document's text
+	 * @param resolve_open		A comma-separated list of
+	 *				issue:reading, or "" for none
+	 * @param match_implementation	A comma-separated list of
+	 *				departure:implementation, or "" for
+	 *				none
+	 * @return			As eb_xtce_parse_with() returns
+	 */
+	eb_status parse(const std::string &name, const std::string &text,
+		const std::string &resolve_open,
+		const std::string &match_implementation = "")
+	{
 		eb_xtce *xtce = nullptr;
 		name_ = name;
-		eb_status status = eb_xtce_parse(name_.c_str(), text.data(),
-						 text.size(), &xtce);
+		eb_status status = eb_xtce_parse_with(name_.c_str(),
+			text.data(), text.size(),
+			resolve_open.empty() ? nullptr : resolve_open.c_str(),
+			match_implementation.empty() ?
+				nullptr : match_implementation.c_str(),
+			&xtce);
 		if (status.code == EB_OK) {
 			eb_xtce_free(xtce_);
 			xtce_ = xtce;

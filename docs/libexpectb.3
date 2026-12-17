@@ -47,6 +47,8 @@ install.
 .Fn eb_run "const eb_script *script" "const char *io" "const char *const *args" "size_t nargs" "const eb_options *options"
 .Ft eb_status
 .Fn eb_xtce_parse "const char *name" "const char *text" "size_t len" "eb_xtce **xtce"
+.Ft eb_status
+.Fn eb_xtce_parse_with "const char *name" "const char *text" "size_t len" "const char *resolve_open" "const char *match_implementation" "eb_xtce **xtce"
 .Ft void
 .Fn eb_xtce_free "eb_xtce *xtce"
 .Ft eb_status
@@ -273,6 +275,36 @@ bytes and resolves it into
 names it, as its file's path, in the status of an error in it; the
 status points to this very string, so it must stay valid while the
 status is used.
+The document may be UTF-8 or UTF-16, as XML 1.0 has every reader take.
+A point XTCE leaves open that the document relies on is refused, at the
+place that relies on it.
+.Fn eb_xtce_parse_with
+reads it as
+.Fn eb_xtce_parse
+does, but with
+.Fa resolve_open
+and
+.Fa match_implementation ,
+each
+.Dv NULL
+for none, saying how to read such points as
+.Xr expectb 1 Ns 's
+.Fl Fl resolve-open
+and
+.Fl Fl match-implementation
+do: a comma-separated list of
+.Ar issue : Ns Ar reading ,
+or
+.Li all:tcsxtce-0 ,
+and of
+.Ar departure : Ns Ar implementation ;
+a value tcs-xtce doesn't take gives
+.Dv EB_ERR_OPTION
+at its argument.
+The C++
+.Vt Xtce Ns 's
+.Fn parse
+takes them as its third and fourth arguments.
 Any number of scripts may be parsed with one; each keeps its own copy of
 the parameters' current values, from run to run, so
 .Fn eb_xtce_free

@@ -22,7 +22,7 @@ use libexpectb::parse::{
 use libexpectb::script::Script;
 use libexpectb::settings::timeout_from_secs;
 use libexpectb::value::Value;
-use libexpectb::xtce::{XtceDoc, XtceReadKind};
+use libexpectb::xtce::{XtceDoc, XtceReadKind, XtceReadOptions};
 use libexpectb::{
     ExpectbExecutorError, RunOptions, DEFAULT_EXPECT_TTY_MAX, DEFAULT_MATCH_MAX,
 };
@@ -601,32 +601,128 @@ pub unsafe extern "C" fn eb_xtce_parse(
     xtce: *mut *mut eb_xtce,
 ) -> eb_status {
     guard(|| {
+        status_of(read_xtce(
+            name,
+            text,
+            len,
+            &XtceReadOptions::default(),
+            xtce,
+            4,
+        ))
+    })
+}
+
+/// Read and resolve an XTCE document as eb_xtce_parse() does, reading
+/// what XTCE leaves open as tcs-xtce's --resolve-open and
+/// --match-implementation options say.
+///
+/// # Arguments
+///
+/// * `name`                 - The document's name, which a status's
+///                            document points to
+/// * `text`                 - The document's text
+/// * `len`                  - Its length, in bytes
+/// * `resolve_open`         - A --resolve-open value, or NULL for none
+/// * `match_implementation` - A --match-implementation value, or NULL for
+///                            none
+/// * `xtce`                 - Where the document goes, to be freed with
+///                            eb_xtce_free()
+///
+/// # Returns
+///
+/// EB_OK; EB_ERR_OPTION at argument 4 or 5 for a value tcs-xtce doesn't
+/// take; or, as eb_xtce_parse() returns, the document's error.
+///
+/// # Safety
+///
+/// As for eb_xtce_parse(); `resolve_open` and `match_implementation` must
+/// each be NULL or point to a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn eb_xtce_parse_with(
+    name: *const c_char,
+    text: *const c_char,
+    len: usize,
+    resolve_open: *const c_char,
+    match_implementation: *const c_char,
+    xtce: *mut *mut eb_xtce,
+) -> eb_status {
+    guard(|| {
         status_of((|| {
-            let doc_name = string(name, 1)?;
-            if text.is_null() {
-                return Err(eb_status::new(EB_ERR_ARGUMENT).argument(2));
-            }
-            let out = xtce
-                .as_mut()
-                .ok_or(eb_status::new(EB_ERR_ARGUMENT).argument(4))?;
-            let bytes = std::slice::from_raw_parts(text as *const u8, len);
-            let doc = XtceDoc::read(doc_name, bytes).map_err(|e| {
-                let code = match e.kind {
-                    XtceReadKind::Read => EB_ERR_XTCE_READ,
-                    XtceReadKind::Unsupported => EB_ERR_XTCE_UNSUPPORTED,
-                    XtceReadKind::Invalid => EB_ERR_XTCE_INVALID,
-                    XtceReadKind::Cycle => EB_ERR_XTCE_CYCLE,
-                    XtceReadKind::Other => EB_ERR_XTCE,
-                };
-                eb_status {
-                    document: name,
-                    ..eb_status::new(code).at(e.line, e.column)
-                }
-            })?;
-            *out = Box::into_raw(Box::new(eb_xtce { doc }));
-            Ok(())
+            // NULL gives none of an option
+            let values = |s: *const c_char, argument| match s.is_null() {
+                true => Ok(Vec::new()),
+                false => string(s, argument).map(|s| vec![s]),
+            };
+            let resolve_open = values(resolve_open, 4)?;
+            let matched = values(match_implementation, 5)?;
+            // Each is checked alone, so that the status names which is
+            // wrong
+            XtceReadOptions::new(&resolve_open, &[])
+                .map_err(|_| eb_status::new(EB_ERR_OPTION).argument(4))?;
+            let options = XtceReadOptions::new(&resolve_open, &matched)
+                .map_err(|_| eb_status::new(EB_ERR_OPTION).argument(5))?;
+            read_xtce(name, text, len, &options, xtce, 6)
         })())
     })
+}
+
+/// Read and resolve an XTCE document, for eb_xtce_parse() and
+/// eb_xtce_parse_with().
+///
+/// # Arguments
+///
+/// * `name`     - The document's name, the call's first argument
+/// * `text`     - The document's text, its second
+/// * `len`      - Its length, in bytes
+/// * `options`  - How to read what XTCE leaves open
+/// * `xtce`     - Where the document goes
+/// * `argument` - Which argument of the call xtce is
+///
+/// # Returns
+///
+/// Nothing.
+///
+/// # Errors
+///
+/// Returns the status of a NULL argument, or of the document's error,
+/// with document pointing to name, and the line and column where they
+/// are known.
+///
+/// # Safety
+///
+/// As for eb_xtce_parse().
+unsafe fn read_xtce(
+    name: *const c_char,
+    text: *const c_char,
+    len: usize,
+    options: &XtceReadOptions,
+    xtce: *mut *mut eb_xtce,
+    argument: u32,
+) -> Result<(), eb_status> {
+    let doc_name = string(name, 1)?;
+    if text.is_null() {
+        return Err(eb_status::new(EB_ERR_ARGUMENT).argument(2));
+    }
+    let out = xtce
+        .as_mut()
+        .ok_or(eb_status::new(EB_ERR_ARGUMENT).argument(argument))?;
+    let bytes = std::slice::from_raw_parts(text as *const u8, len);
+    let doc =
+        XtceDoc::read_all_with(&[(doc_name, bytes)], options).map_err(|e| {
+            let code = match e.kind {
+                XtceReadKind::Read => EB_ERR_XTCE_READ,
+                XtceReadKind::Unsupported => EB_ERR_XTCE_UNSUPPORTED,
+                XtceReadKind::Invalid => EB_ERR_XTCE_INVALID,
+                XtceReadKind::Cycle => EB_ERR_XTCE_CYCLE,
+                XtceReadKind::Other => EB_ERR_XTCE,
+            };
+            eb_status {
+                document: name,
+                ..eb_status::new(code).at(e.line, e.column)
+            }
+        })?;
+    *out = Box::into_raw(Box::new(eb_xtce { doc }));
+    Ok(())
 }
 
 /// Free an XTCE document. Scripts parsed with it keep what they need of
