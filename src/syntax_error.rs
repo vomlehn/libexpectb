@@ -5,6 +5,7 @@
 use lalrpop_util::ParseError;
 
 use crate::lexer::{LexicalError, Tok, TokLoc, PUNCTUATION};
+use crate::parse::Place;
 
 include!(concat!(env!("OUT_DIR"), "/keywords.rs"));
 
@@ -171,6 +172,37 @@ pub(crate) fn message(
             format!("{}this isn't anything a script can hold", location)
         }
         ParseError::User { error } => error.to_string(),
+    }
+}
+
+/// Give where a syntax error is, for a program to point at.
+///
+/// # Arguments
+///
+/// * `error` - The error
+///
+/// # Returns
+///
+/// Its place: the line and column of the token it is at, or of the end
+/// of the script; both are 0 for the end of the script before any token.
+pub(crate) fn place(
+    error: &ParseError<TokLoc<'_>, Tok<'_>, LexicalError<'_>>,
+) -> Place {
+    let at = |loc: &TokLoc<'_>| Place {
+        line: loc.lineno(),
+        column: loc.col(),
+    };
+    match error {
+        ParseError::UnrecognizedToken {
+            token: (start, _, _),
+            ..
+        }
+        | ParseError::ExtraToken {
+            token: (start, _, _),
+        } => at(start),
+        ParseError::UnrecognizedEOF { location, .. }
+        | ParseError::InvalidToken { location } => at(location),
+        ParseError::User { error } => error.place(),
     }
 }
 

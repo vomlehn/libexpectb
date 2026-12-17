@@ -3,108 +3,288 @@
 //!
 //! A program parses a script once, with eb_script_parse(), and runs it as
 //! often as it likes, each time on an I/O object written as on expectb's
-//! command line, with eb_run(). Errors are reported by return values, and
-//! eb_error() gives the message of the latest one on the calling thread.
+//! command line, with eb_run(). Each call that can fail returns an
+//! eb_status: a code, and where the error is, as far as that is known;
+//! what it makes is given through an out-parameter. eb_status_text() makes
+//! text from a status, into the caller's buffer. Nothing about a call is
+//! kept for a later one to fetch.
 //!
 //! No Rust panic unwinds into C: every function catches one and reports
-//! it as an error.
+//! it as EB_ERR_INTERNAL.
 
 #![allow(non_camel_case_types)]
 
 use libexpectb::alloc::MemAlloc;
 use libexpectb::functions::{Arg, ArgKind, Context, Functions};
-use libexpectb::parse::{CompileOptions, Recursion, DEFAULT_MAX_MATCH_MEMORY};
+use libexpectb::parse::{
+    CompileError, CompileOptions, Recursion, DEFAULT_MAX_MATCH_MEMORY,
+};
 use libexpectb::script::Script;
 use libexpectb::settings::timeout_from_secs;
 use libexpectb::value::Value;
-use libexpectb::xtce::XtceDoc;
-use libexpectb::{RunOptions, DEFAULT_EXPECT_TTY_MAX, DEFAULT_MATCH_MAX};
-use std::cell::RefCell;
+use libexpectb::xtce::{XtceDoc, XtceReadKind};
+use libexpectb::{
+    ExpectbExecutorError, RunOptions, DEFAULT_EXPECT_TTY_MAX, DEFAULT_MATCH_MAX,
+};
 use std::ffi::{CStr, CString};
+use std::fmt::Write as _;
 use std::os::raw::c_void;
 use std::os::raw::{c_char, c_double, c_int};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-/// The script succeeded
+// What a status says, the eb_code of the header: success, the script's
+// failure, or the kind of error. They are in the order a program meets
+// them: its arguments, then parsing, then XTCE, then the I/O object, then
+// running. They are numbers, not a Rust enum, as C may give any int.
+
+/// It succeeded; for eb_run(), the script succeeded
 pub const EB_OK: c_int = 0;
-/// The script ran `exit failure`
+/// The script ran `exit failure`, which is how it ended, not an error
 pub const EB_FAILURE: c_int = 1;
-/// Something went wrong; eb_error() says what
-pub const EB_ERROR: c_int = -1;
+/// An argument is NULL, or isn't one the call takes; argument says
+/// which, and index which element of an array argument
+pub const EB_ERR_ARGUMENT: c_int = 2;
+/// A string argument isn't UTF-8
+pub const EB_ERR_NOT_UTF8: c_int = 3;
+/// A field of an options struct isn't one of its values; field names it
+pub const EB_ERR_OPTION: c_int = 4;
+/// A function the program gives is wrong: no name, no body, an argument
+/// kind that isn't one, or a name that can't be used; index says which
+pub const EB_ERR_FUNCTION_DEF: c_int = 5;
+/// A variable's name isn't one a script could use; index says which
+pub const EB_ERR_VARIABLE: c_int = 6;
+/// The script has a syntax error, at line and column
+pub const EB_ERR_SYNTAX: c_int = 7;
+/// The script uses a name that isn't bound, calls something wrongly, or
+/// has a capture with no limit, at line, the first of them
+pub const EB_ERR_SCRIPT: c_int = 8;
+/// The script's matching needs more memory than its limit; line is the
+/// command that needs the most
+pub const EB_ERR_MATCH_MEMORY: c_int = 9;
+/// An XTCE document isn't XTCE, isn't well-formed XML, or can't be read
+pub const EB_ERR_XTCE_READ: c_int = 10;
+/// An XTCE document has something expectb or tcs-xtce doesn't support,
+/// such as an active part
+pub const EB_ERR_XTCE_UNSUPPORTED: c_int = 11;
+/// An XTCE document has a mistake in it
+pub const EB_ERR_XTCE_INVALID: c_int = 12;
+/// An XTCE document defines something in terms of itself
+pub const EB_ERR_XTCE_CYCLE: c_int = 13;
+/// An XTCE document can't be read, for a reason this version of
+/// libexpectb doesn't know
+pub const EB_ERR_XTCE: c_int = 14;
+/// The I/O type, its attributes or its arguments aren't ones expectb
+/// takes
+pub const EB_ERR_IO_SPEC: c_int = 15;
+/// The I/O object couldn't be opened: a file, a connection, an address
+pub const EB_ERR_IO_OPEN: c_int = 16;
+/// Reading, writing or controlling the I/O object failed
+pub const EB_ERR_IO: c_int = 17;
+/// An expect met what its pattern can't match
+pub const EB_ERR_EXPECT_MISMATCH: c_int = 18;
+/// An expect's time ran out, or its reads did
+pub const EB_ERR_EXPECT_TIMEOUT: c_int = 19;
+/// More came than an expect keeps
+pub const EB_ERR_EXPECT_OVERRUN: c_int = 20;
+/// A function the script called failed
+pub const EB_ERR_FUNCTION: c_int = 21;
+/// Under EB_MEM_ALLOC_PARSING_ONLY, something would allocate while the
+/// script runs
+pub const EB_ERR_ALLOCATION: c_int = 22;
+/// Another error running the script, at line
+pub const EB_ERR_RUN: c_int = 23;
+/// A bug in libexpectb
+pub const EB_ERR_INTERNAL: c_int = 24;
 
-thread_local! {
-    /// The message of the latest error on this thread
-    static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
+/// What a call gives back: whether it succeeded, and if not, what kind
+/// of error it met and where, as far as that is known. It holds no
+/// message: eb_status_text() makes one from it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct eb_status {
+    /// EB_OK, EB_FAILURE, or the EB_ERR_ kind of error
+    pub code: c_int,
+    /// The argument of the call the error is in, from 1, or 0
+    pub argument: u32,
+    /// The element of that argument, an array, the error is in, from 1,
+    /// or 0
+    pub index: u32,
+    /// The field of a struct the error is in, as "timeout", or NULL; a
+    /// static string
+    pub field: *const c_char,
+    /// The name of the XTCE document the error is in, the string the
+    /// program gave, or NULL
+    pub document: *const c_char,
+    /// The line of the script or document the error is at, from 1, or 0
+    pub line: u32,
+    /// The column, in characters, from 1, or 0
+    pub column: u32,
 }
 
-/// Record an error's message for eb_error().
+impl eb_status {
+    /// Make a status with a code and no place.
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - The code
+    ///
+    /// # Returns
+    ///
+    /// The status.
+    const fn new(code: c_int) -> eb_status {
+        eb_status {
+            code,
+            argument: 0,
+            index: 0,
+            field: std::ptr::null(),
+            document: std::ptr::null(),
+            line: 0,
+            column: 0,
+        }
+    }
+
+    /// Give the status, at an argument of the call.
+    ///
+    /// # Arguments
+    ///
+    /// * `argument` - The argument, from 1
+    ///
+    /// # Returns
+    ///
+    /// The status.
+    fn argument(self, argument: u32) -> eb_status {
+        eb_status { argument, ..self }
+    }
+
+    /// Give the status, at an element of the argument.
+    ///
+    /// # Arguments
+    ///
+    /// * `index` - The element, from 0, as Rust counts
+    ///
+    /// # Returns
+    ///
+    /// The status, with the element counted from 1.
+    fn index(self, index: usize) -> eb_status {
+        eb_status {
+            index: count(index + 1),
+            ..self
+        }
+    }
+
+    /// Give the status, at a field of a struct.
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - The field's name
+    ///
+    /// # Returns
+    ///
+    /// The status.
+    fn field(self, field: &'static CStr) -> eb_status {
+        eb_status {
+            field: field.as_ptr(),
+            ..self
+        }
+    }
+
+    /// Give the status, at a line and column.
+    ///
+    /// # Arguments
+    ///
+    /// * `line`   - The line, from 1, or 0
+    /// * `column` - The column, from 1, or 0
+    ///
+    /// # Returns
+    ///
+    /// The status.
+    fn at(self, line: usize, column: usize) -> eb_status {
+        eb_status {
+            line: count(line),
+            column: count(column),
+            ..self
+        }
+    }
+}
+
+/// Give a count as C holds it, the largest it can hold if it is larger.
 ///
 /// # Arguments
 ///
-/// * `message` - The message
-fn set_error(message: &str) {
-    let message =
-        CString::new(message.replace('\0', "\\0")).unwrap_or_default();
-    LAST_ERROR.with(|last| *last.borrow_mut() = message);
-}
-
-/// Run a function, turning a panic into an error, so that no panic
-/// unwinds into C.
-///
-/// # Arguments
-///
-/// * `failed` - What to return if it panics
-/// * `f`      - The function
+/// * `n` - The count
 ///
 /// # Returns
 ///
-/// What the function returns, or `failed`.
-fn guard<T>(failed: T, f: impl FnOnce() -> T) -> T {
-    match catch_unwind(AssertUnwindSafe(f)) {
-        Ok(value) => value,
-        Err(panic) => {
-            let what = panic
-                .downcast_ref::<&str>()
-                .map(|s| s.to_string())
-                .or_else(|| panic.downcast_ref::<String>().cloned())
-                .unwrap_or_default();
-            set_error(&format!("internal error: {}", what));
-            failed
-        }
-    }
+/// The count.
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// A status saying a call succeeded
+const OK: eb_status = eb_status::new(EB_OK);
+
+/// Run a function, turning a panic into EB_ERR_INTERNAL, so that no
+/// panic unwinds into C.
+///
+/// # Arguments
+///
+/// * `f` - The function
+///
+/// # Returns
+///
+/// The function's status, or EB_ERR_INTERNAL.
+fn guard(f: impl FnOnce() -> eb_status) -> eb_status {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(eb_status::new(EB_ERR_INTERNAL))
+}
+
+/// Give a status from a function that gives one, or a value.
+///
+/// # Arguments
+///
+/// * `result` - What the function gave
+///
+/// # Returns
+///
+/// EB_OK, or the error's status.
+fn status_of(result: Result<(), eb_status>) -> eb_status {
+    result.err().unwrap_or(OK)
 }
 
 /// Turn a C string into a Rust one.
 ///
 /// # Arguments
 ///
-/// * `s`    - The C string
-/// * `what` - What it is, for the error message
+/// * `s`        - The C string
+/// * `argument` - The argument of the call it is, from 1, for the status
 ///
 /// # Returns
 ///
-/// The string, or None, with the error set, if it is NULL or not UTF-8.
+/// The string.
+///
+/// # Errors
+///
+/// Returns EB_ERR_ARGUMENT if it is NULL, or EB_ERR_NOT_UTF8 if it isn't
+/// UTF-8, at the argument.
 ///
 /// # Safety
 ///
 /// `s` must be NULL or point to a NUL-terminated string.
-unsafe fn string<'a>(s: *const c_char, what: &str) -> Option<&'a str> {
+unsafe fn string<'a>(
+    s: *const c_char,
+    argument: u32,
+) -> Result<&'a str, eb_status> {
     if s.is_null() {
-        set_error(&format!("{} is NULL", what));
-        return None;
+        return Err(eb_status::new(EB_ERR_ARGUMENT).argument(argument));
     }
-    match CStr::from_ptr(s).to_str() {
-        Ok(s) => Some(s),
-        Err(_) => {
-            set_error(&format!("{} isn't UTF-8", what));
-            None
-        }
-    }
+    CStr::from_ptr(s)
+        .to_str()
+        .map_err(|_| eb_status::new(EB_ERR_NOT_UTF8).argument(argument))
 }
 
 /// The settings for running a script, which a program sets as expectb's
 /// command line options do.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct eb_options {
     /// The size of a read, or 0 for the I/O object's default, as -m
     pub read_size: usize,
@@ -184,8 +364,6 @@ pub struct eb_xtce {
 pub struct eb_result {
     /// The bytes the function gives
     out: *mut Vec<u8>,
-    /// Why it failed, if it did
-    error: Option<String>,
     /// True if the function gives true or false, with eb_result_bool(),
     /// rather than bytes
     boolean: bool,
@@ -195,8 +373,8 @@ pub struct eb_result {
 
 /// The body of a function a program gives scripts: given its data, its
 /// arguments and where its result goes, it writes the result with
-/// eb_result_write(), and returns 0, or reports why it failed with
-/// eb_result_error(), or returns non-zero.
+/// eb_result_write(), or eb_result_bool(), and returns 0; non-zero makes
+/// the script's call of it fail, with EB_ERR_FUNCTION.
 pub type eb_function_body = Option<
     unsafe extern "C" fn(
         data: *mut c_void,
@@ -327,10 +505,15 @@ fn c_value(arg: &Arg) -> eb_value {
 ///
 /// # Returns
 ///
-/// The table, or a message saying why one can't be added.
-fn functions(host: &[HostFunction]) -> Result<Functions, String> {
+/// The table.
+///
+/// # Errors
+///
+/// Returns EB_ERR_FUNCTION_DEF, at the function, if one can't be added,
+/// as one whose name isn't one a script can use can't.
+fn functions(host: &[HostFunction]) -> Result<Functions, eb_status> {
     let mut table = Functions::builtin();
-    for f in host {
+    for (i, f) in host.iter().enumerate() {
         let (body, data, boolean) = (f.body, f.data, f.boolean);
         // Call the body, with where its bytes go, giving the true or false
         // it gave, if any
@@ -343,7 +526,6 @@ fn functions(host: &[HostFunction]) -> Result<Functions, String> {
             let values: Vec<eb_value> = args.iter().map(c_value).collect();
             let mut result = eb_result {
                 out,
-                error: None,
                 boolean,
                 truth: None,
             };
@@ -352,10 +534,9 @@ fn functions(host: &[HostFunction]) -> Result<Functions, String> {
             let status = unsafe {
                 body(data, values.as_ptr(), values.len(), &mut result)
             };
-            match (status, result.error) {
-                (_, Some(message)) => Err(message),
-                (0, None) => Ok(result.truth),
-                (status, None) => Err(format!("it returned {}", status)),
+            match status {
+                0 => Ok(result.truth),
+                status => Err(format!("it returned {}", status)),
             }
         };
         let added = match boolean {
@@ -383,7 +564,11 @@ fn functions(host: &[HostFunction]) -> Result<Functions, String> {
                 }),
             ),
         };
-        added.map_err(|e| e.to_string())?;
+        added.map_err(|_| {
+            eb_status::new(EB_ERR_FUNCTION_DEF)
+                .field(c"functions")
+                .index(i)
+        })?;
     }
     Ok(table)
 }
@@ -391,27 +576,56 @@ fn functions(host: &[HostFunction]) -> Result<Functions, String> {
 /// Read and resolve an XTCE document, for scripts to be parsed with, as
 /// eb_parse_options.xtce.
 ///
+/// # Arguments
+///
+/// * `name` - The document's name, which a status's document points to
+/// * `text` - The document's text
+/// * `len`  - Its length, in bytes
+/// * `xtce` - Where the document goes, to be freed with eb_xtce_free()
+///
+/// # Returns
+///
+/// EB_OK, or the error, with document pointing to name, and the line and
+/// column where they are known.
+///
 /// # Safety
 ///
-/// `text` must point to `len` bytes.
+/// `name` must be a NUL-terminated string, which the program keeps while
+/// it uses the status, `text` must point to `len` bytes, and `xtce` to
+/// where a pointer goes.
 #[no_mangle]
 pub unsafe extern "C" fn eb_xtce_parse(
+    name: *const c_char,
     text: *const c_char,
     len: usize,
-) -> *mut eb_xtce {
-    guard(std::ptr::null_mut(), || {
-        if text.is_null() {
-            set_error("the XTCE document is NULL");
-            return std::ptr::null_mut();
-        }
-        let bytes = std::slice::from_raw_parts(text as *const u8, len);
-        match XtceDoc::read(bytes) {
-            Ok(doc) => Box::into_raw(Box::new(eb_xtce { doc })),
-            Err(message) => {
-                set_error(&format!("the XTCE document: {}", message));
-                std::ptr::null_mut()
+    xtce: *mut *mut eb_xtce,
+) -> eb_status {
+    guard(|| {
+        status_of((|| {
+            let doc_name = string(name, 1)?;
+            if text.is_null() {
+                return Err(eb_status::new(EB_ERR_ARGUMENT).argument(2));
             }
-        }
+            let out = xtce
+                .as_mut()
+                .ok_or(eb_status::new(EB_ERR_ARGUMENT).argument(4))?;
+            let bytes = std::slice::from_raw_parts(text as *const u8, len);
+            let doc = XtceDoc::read(doc_name, bytes).map_err(|e| {
+                let code = match e.kind {
+                    XtceReadKind::Read => EB_ERR_XTCE_READ,
+                    XtceReadKind::Unsupported => EB_ERR_XTCE_UNSUPPORTED,
+                    XtceReadKind::Invalid => EB_ERR_XTCE_INVALID,
+                    XtceReadKind::Cycle => EB_ERR_XTCE_CYCLE,
+                    XtceReadKind::Other => EB_ERR_XTCE,
+                };
+                eb_status {
+                    document: name,
+                    ..eb_status::new(code).at(e.line, e.column)
+                }
+            })?;
+            *out = Box::into_raw(Box::new(eb_xtce { doc }));
+            Ok(())
+        })())
     })
 }
 
@@ -431,6 +645,17 @@ pub unsafe extern "C" fn eb_xtce_free(xtce: *mut eb_xtce) {
 
 /// Give bytes as a function's result, after any it has given already.
 ///
+/// # Arguments
+///
+/// * `result` - The result its body was given
+/// * `bytes`  - The bytes
+/// * `len`    - The number of bytes
+///
+/// # Returns
+///
+/// EB_OK, or EB_ERR_ARGUMENT at result if it is NULL or the function
+/// gives true or false, or at bytes if they are NULL but len isn't 0.
+///
 /// # Safety
 ///
 /// `result` must be the one the body was given, and `bytes` point to
@@ -440,19 +665,21 @@ pub unsafe extern "C" fn eb_result_write(
     result: *mut eb_result,
     bytes: *const c_void,
     len: usize,
-) -> c_int {
-    match (result.as_mut(), bytes.is_null() && len != 0) {
+) -> eb_status {
+    let result = match result.as_mut() {
         // A function that gives true or false gives no bytes
-        (Some(result), _) if result.boolean => EB_ERROR,
-        (Some(result), false) => {
-            if len > 0 {
-                let bytes = std::slice::from_raw_parts(bytes as *const u8, len);
-                (*result.out).extend_from_slice(bytes);
-            }
-            EB_OK
-        }
-        _ => EB_ERROR,
+        Some(result) if !result.boolean => result,
+        _ => return eb_status::new(EB_ERR_ARGUMENT).argument(1),
+    };
+    if len == 0 {
+        return OK;
     }
+    if bytes.is_null() {
+        return eb_status::new(EB_ERR_ARGUMENT).argument(2);
+    }
+    let bytes = std::slice::from_raw_parts(bytes as *const u8, len);
+    (*result.out).extend_from_slice(bytes);
+    OK
 }
 
 /// Give true or false as the result of a function whose eb_function has
@@ -465,7 +692,8 @@ pub unsafe extern "C" fn eb_result_write(
 ///
 /// # Returns
 ///
-/// EB_OK, or EB_ERROR if result is NULL or the function gives bytes.
+/// EB_OK, or EB_ERR_ARGUMENT at result if it is NULL or the function
+/// gives bytes.
 ///
 /// # Safety
 ///
@@ -474,34 +702,13 @@ pub unsafe extern "C" fn eb_result_write(
 pub unsafe extern "C" fn eb_result_bool(
     result: *mut eb_result,
     truth: bool,
-) -> c_int {
+) -> eb_status {
     match result.as_mut() {
         Some(result) if result.boolean => {
             result.truth = Some(truth);
-            EB_OK
+            OK
         }
-        _ => EB_ERROR,
-    }
-}
-
-/// Say why a function failed: the script's call of it fails with this
-/// message.
-///
-/// # Safety
-///
-/// `result` must be the one the body was given, and `message` a
-/// NUL-terminated string.
-#[no_mangle]
-pub unsafe extern "C" fn eb_result_error(
-    result: *mut eb_result,
-    message: *const c_char,
-) {
-    if let Some(result) = result.as_mut() {
-        let text = match message.is_null() {
-            true => "it failed".to_string(),
-            false => CStr::from_ptr(message).to_string_lossy().into_owned(),
-        };
-        result.error = Some(text);
+        _ => eb_status::new(EB_ERR_ARGUMENT).argument(1),
     }
 }
 
@@ -536,26 +743,28 @@ pub struct eb_variable {
 ///
 /// # Returns
 ///
-/// The value, or None, with the error set, if its kind isn't one, or its
-/// bytes are NULL but their length isn't 0.
+/// The value.
+///
+/// # Errors
+///
+/// Returns EB_ERR_ARGUMENT, for the caller to place, if its kind isn't
+/// one, or its bytes are NULL but their length isn't 0.
 ///
 /// # Safety
 ///
 /// `value.bytes` must be NULL or point to `value.len` bytes.
-unsafe fn value(value: &eb_value) -> Option<Value> {
-    let bytes = || -> Option<Vec<u8>> {
+unsafe fn value(value: &eb_value) -> Result<Value, eb_status> {
+    let bad = eb_status::new(EB_ERR_ARGUMENT);
+    let bytes = || -> Result<Vec<u8>, eb_status> {
         match (value.bytes.is_null(), value.len) {
-            (true, 0) => Some(Vec::new()),
-            (true, _) => {
-                set_error("a variable's bytes are NULL");
-                None
-            }
+            (true, 0) => Ok(Vec::new()),
+            (true, _) => Err(bad.field(c"bytes")),
             (false, len) => {
-                Some(std::slice::from_raw_parts(value.bytes, len).to_vec())
+                Ok(std::slice::from_raw_parts(value.bytes, len).to_vec())
             }
         }
     };
-    Some(match value.kind {
+    Ok(match value.kind {
         EB_VALUE_BYTES => Value::Bytes(bytes()?),
         EB_VALUE_NUMBER => Value::Number(value.number),
         EB_VALUE_NONE => Value::NoneValue,
@@ -563,10 +772,7 @@ unsafe fn value(value: &eb_value) -> Option<Value> {
         EB_VALUE_TIMEOUT => Value::Timeout(bytes()?),
         EB_VALUE_EOF => Value::Eof(bytes()?),
         EB_VALUE_OVERRUN => Value::Overrun(bytes()?),
-        kind => {
-            set_error(&format!("{} isn't a kind of value", kind));
-            return None;
-        }
+        _ => return Err(bad.field(c"kind")),
     })
 }
 
@@ -662,18 +868,22 @@ pub unsafe extern "C" fn eb_parse_options_init(options: *mut eb_parse_options) {
 ///
 /// # Returns
 ///
-/// The options, or None, with the error set, if recursion isn't one.
-fn compile_options(options: &eb_parse_options) -> Option<CompileOptions> {
+/// The options.
+///
+/// # Errors
+///
+/// Returns EB_ERR_OPTION at the recursion field if it isn't one, for the
+/// caller to give its argument.
+fn compile_options(
+    options: &eb_parse_options,
+) -> Result<CompileOptions, eb_status> {
     let recursion = match options.recursion {
         EB_RECURSION_ERROR => Recursion::Error,
         EB_RECURSION_WARN => Recursion::Warn,
         EB_RECURSION_ALLOW => Recursion::Allow,
-        n => {
-            set_error(&format!("{} isn't a recursion setting", n));
-            return None;
-        }
+        _ => return Err(eb_status::new(EB_ERR_OPTION).field(c"recursion")),
     };
-    Some(CompileOptions {
+    Ok(CompileOptions {
         max_match_memory: match options.max_match_memory {
             0 => Some(DEFAULT_MAX_MATCH_MEMORY),
             n if n < 0 => None,
@@ -685,90 +895,137 @@ fn compile_options(options: &eb_parse_options) -> Option<CompileOptions> {
 
 /// Parse a script.
 ///
+/// # Arguments
+///
+/// * `text`             - The script
+/// * `max_match_memory` - As eb_parse_options' field of that name
+/// * `script`           - Where the script goes, to be freed with
+///                        eb_script_free()
+///
+/// # Returns
+///
+/// EB_OK, or the error, as eb_script_parse_with() gives it.
+///
 /// # Safety
 ///
-/// `text` must be a NUL-terminated string.
+/// `text` must be a NUL-terminated string, and `script` point to where a
+/// pointer goes.
 #[no_mangle]
 pub unsafe extern "C" fn eb_script_parse(
     text: *const c_char,
     max_match_memory: i64,
-) -> *mut eb_script {
+    script: *mut *mut eb_script,
+) -> eb_status {
     let options = eb_parse_options {
         max_match_memory,
         ..DEFAULT_PARSE_OPTIONS
     };
-    eb_script_parse_with(text, &options, std::ptr::null(), 0)
+    let status =
+        eb_script_parse_with(text, &options, std::ptr::null(), 0, script);
+    // Its third argument is this one's script
+    match status.argument {
+        5 => status.argument(3),
+        _ => status,
+    }
 }
 
 /// Parse a script, with options, that starts with variables already set.
 ///
+/// # Arguments
+///
+/// * `text`      - The script
+/// * `options`   - How to parse it, or NULL for the defaults
+/// * `variables` - The variables it starts with, or NULL for none
+/// * `count`     - The number of variables
+/// * `script`    - Where the script goes, to be freed with
+///                 eb_script_free()
+///
+/// # Returns
+///
+/// EB_OK, or the error: at an argument, a field of the options, a
+/// variable, or a line and column of the script.
+///
 /// # Safety
 ///
 /// `text` must be a NUL-terminated string, `options` NULL or point to
-/// eb_parse_options, and `variables` NULL or point to `count` variables,
-/// each with a NUL-terminated name and bytes as its len says.
+/// eb_parse_options, `variables` NULL or point to `count` variables,
+/// each with a NUL-terminated name and bytes as its len says, and
+/// `script` point to where a pointer goes.
 #[no_mangle]
 pub unsafe extern "C" fn eb_script_parse_with(
     text: *const c_char,
     options: *const eb_parse_options,
     variables: *const eb_variable,
     count: usize,
-) -> *mut eb_script {
-    guard(std::ptr::null_mut(), || {
-        let text = match string(text, "the script") {
-            Some(text) => text,
-            None => return std::ptr::null_mut(),
-        };
-        let given = options.as_ref().unwrap_or(&DEFAULT_PARSE_OPTIONS);
-        let options = match compile_options(given) {
-            Some(options) => options,
-            None => return std::ptr::null_mut(),
-        };
-        let host = match host_functions(given) {
-            Ok(host) => host,
-            Err(message) => {
-                set_error(&message);
-                return std::ptr::null_mut();
+    script: *mut *mut eb_script,
+) -> eb_status {
+    guard(|| {
+        status_of((|| {
+            let text = string(text, 1)?;
+            let out = script
+                .as_mut()
+                .ok_or(eb_status::new(EB_ERR_ARGUMENT).argument(5))?;
+            let given = options.as_ref().unwrap_or(&DEFAULT_PARSE_OPTIONS);
+            let at_options = |e: eb_status| e.argument(2);
+            let compile = compile_options(given).map_err(at_options)?;
+            let host = host_functions(given).map_err(at_options)?;
+            let table = functions(&host).map_err(at_options)?;
+            let doc = given.xtce.as_ref().map(|x| &x.doc);
+            if variables.is_null() && count != 0 {
+                return Err(eb_status::new(EB_ERR_ARGUMENT).argument(3));
             }
-        };
-        let table = match functions(&host) {
-            Ok(table) => table,
-            Err(message) => {
-                set_error(&message);
-                return std::ptr::null_mut();
+            let mut list = Vec::with_capacity(count);
+            for i in 0..count {
+                let variable = &*variables.add(i);
+                let at = |e: eb_status| e.argument(3).index(i);
+                let name = string(variable.name, 3)
+                    .map_err(|e| at(e).field(c"name"))?;
+                list.push((name, value(&variable.value).map_err(at)?));
             }
-        };
-        let doc = given.xtce.as_ref().map(|x| &x.doc);
-        if variables.is_null() && count != 0 {
-            set_error("the variables are NULL");
-            return std::ptr::null_mut();
-        }
-        let mut list = Vec::with_capacity(count);
-        for i in 0..count {
-            let variable = &*variables.add(i);
-            let name = match string(variable.name, "a variable's name") {
-                Some(name) => name,
-                None => return std::ptr::null_mut(),
-            };
-            match value(&variable.value) {
-                Some(v) => list.push((name, v)),
-                None => return std::ptr::null_mut(),
-            }
-        }
-        match Script::compile(text, &options, &table, &list, doc) {
-            Ok(script) => Box::into_raw(Box::new(eb_script {
+            let compiled = Script::compile(text, &compile, &table, &list, doc)
+                .map_err(|e| compile_status(&e, &list))?;
+            *out = Box::into_raw(Box::new(eb_script {
                 // Messages are made from the script's text, which has no NUL
-                warnings: CString::new(script.warnings().join("\n"))
+                warnings: CString::new(compiled.warnings().join("\n"))
                     .unwrap_or_default(),
-                script,
+                script: compiled,
                 functions: host,
-            })),
-            Err(e) => {
-                set_error(&e.to_string());
-                std::ptr::null_mut()
-            }
-        }
+            }));
+            Ok(())
+        })())
     })
+}
+
+/// Give the status of an error compiling a script.
+///
+/// # Arguments
+///
+/// * `error`     - The error
+/// * `variables` - The variables the script was to start with
+///
+/// # Returns
+///
+/// The status: the kind of error, at its place in the script, or, for a
+/// variable's name, at the variable.
+fn compile_status(
+    error: &CompileError,
+    variables: &[(&str, Value)],
+) -> eb_status {
+    let code = match error {
+        CompileError::Parse(..) | CompileError::Parser(_) => EB_ERR_SYNTAX,
+        CompileError::MatchMemory(..) => EB_ERR_MATCH_MEMORY,
+        CompileError::Resolve(..) => EB_ERR_SCRIPT,
+        CompileError::BadVariable(name) => {
+            let at = variables.iter().position(|(n, _)| n == name);
+            let status = eb_status::new(EB_ERR_VARIABLE).argument(3);
+            return match at {
+                Some(i) => status.index(i).field(c"name"),
+                None => status,
+            };
+        }
+    };
+    let place = error.place().unwrap_or_default();
+    eb_status::new(code).at(place.line, place.column)
 }
 
 /// Copy the functions the program gave in parse options, to keep with a
@@ -784,7 +1041,9 @@ pub unsafe extern "C" fn eb_script_parse_with(
 ///
 /// # Errors
 ///
-/// Returns a message for a function given wrongly.
+/// Returns EB_ERR_OPTION at the functions field if they are NULL but
+/// their count isn't 0, or EB_ERR_FUNCTION_DEF at a function given
+/// wrongly, for the caller to give its argument.
 ///
 /// # Safety
 ///
@@ -792,37 +1051,35 @@ pub unsafe extern "C" fn eb_script_parse_with(
 /// functions, each with a NUL-terminated name and `nargs` argument kinds.
 unsafe fn host_functions(
     options: &eb_parse_options,
-) -> Result<Vec<HostFunction>, String> {
+) -> Result<Vec<HostFunction>, eb_status> {
     if options.functions.is_null() {
         return match options.function_count {
             0 => Ok(Vec::new()),
-            _ => Err("the functions are NULL".to_string()),
+            _ => Err(eb_status::new(EB_ERR_OPTION).field(c"functions")),
         };
     }
     let mut host = Vec::with_capacity(options.function_count);
     for i in 0..options.function_count {
         let f = &*options.functions.add(i);
+        let bad =
+            |field| eb_status::new(EB_ERR_FUNCTION_DEF).index(i).field(field);
         if f.name.is_null() {
-            return Err(format!("function {} has no name", i));
+            return Err(bad(c"name"));
         }
-        let name = CStr::from_ptr(f.name).to_string_lossy().into_owned();
-        let body = f
-            .body
-            .ok_or_else(|| format!("function {} has no body", name))?;
+        let name = CStr::from_ptr(f.name)
+            .to_str()
+            .map_err(|_| bad(c"name"))?
+            .to_string();
+        let body = f.body.ok_or(bad(c"body"))?;
         if f.args.is_null() && f.nargs != 0 {
-            return Err(format!("function {}'s arguments are NULL", name));
+            return Err(bad(c"args"));
         }
         let mut args = Vec::with_capacity(f.nargs);
         for k in 0..f.nargs {
             args.push(match *f.args.add(k) {
                 EB_ARG_VALUE => ArgKind::Value,
                 EB_ARG_WORD => ArgKind::Word,
-                n => {
-                    return Err(format!(
-                        "function {}: {} isn't an argument kind",
-                        name, n
-                    ))
-                }
+                _ => return Err(bad(c"args")),
             });
         }
         host.push(HostFunction {
@@ -880,13 +1137,27 @@ pub unsafe extern "C" fn eb_script_free(script: *mut eb_script) {
     }
 }
 
-/// Run a script on an I/O object.
+/// Run a script on an I/O object, which is opened first and closed when
+/// the script ends.
+///
+/// # Arguments
+///
+/// * `script`  - The script
+/// * `io`      - The I/O type and its attributes
+/// * `args`    - The I/O object's arguments
+/// * `nargs`   - The number of arguments
+/// * `options` - The settings, or NULL for the defaults
+///
+/// # Returns
+///
+/// EB_OK if the script succeeded, EB_FAILURE if it ran exit failure, or
+/// the error, at the line of the command that failed where there is one.
 ///
 /// # Safety
 ///
-/// `script` must be from eb_script_parse(), `io` a NUL-terminated string,
-/// `args` an array of `nargs` NUL-terminated strings (NULL if `nargs` is
-/// 0), and `options` NULL or an eb_options.
+/// `script` must be from eb_script_parse(), `io` a NUL-terminated
+/// string, `args` point to `nargs` of them, and `options` be NULL or
+/// point to eb_options.
 #[no_mangle]
 pub unsafe extern "C" fn eb_run(
     script: *const eb_script,
@@ -894,43 +1165,53 @@ pub unsafe extern "C" fn eb_run(
     args: *const *const c_char,
     nargs: usize,
     options: *const eb_options,
-) -> c_int {
-    guard(EB_ERROR, || {
-        let script = match script.as_ref() {
-            Some(script) => script,
-            None => {
-                set_error("the script is NULL");
-                return EB_ERROR;
+) -> eb_status {
+    guard(|| {
+        let run_it = || -> Result<bool, eb_status> {
+            let script = script
+                .as_ref()
+                .ok_or(eb_status::new(EB_ERR_ARGUMENT).argument(1))?;
+            let io = string(io, 2)?;
+            if args.is_null() && nargs != 0 {
+                return Err(eb_status::new(EB_ERR_ARGUMENT).argument(3));
             }
+            let mut io_args = Vec::with_capacity(nargs);
+            for i in 0..nargs {
+                io_args.push(string(*args.add(i), 3).map_err(|e| e.index(i))?);
+            }
+            let options = with_defaults(options);
+            run(script, io, &io_args, &options)
         };
-        let io = match string(io, "the I/O type") {
-            Some(io) => io,
-            None => return EB_ERROR,
-        };
-        let mut io_args = Vec::with_capacity(nargs);
-        for i in 0..nargs {
-            match string(*args.add(i), "an I/O argument") {
-                Some(arg) => io_args.push(arg),
-                None => return EB_ERROR,
-            }
-        }
-        let mut defaults = std::mem::MaybeUninit::<eb_options>::uninit();
-        let options = match options.as_ref() {
-            Some(options) => options,
-            None => {
-                eb_options_init(defaults.as_mut_ptr());
-                defaults.assume_init_ref()
-            }
-        };
-        match run(script, io, &io_args, options) {
-            Ok(true) => EB_OK,
-            Ok(false) => EB_FAILURE,
-            Err(message) => {
-                set_error(&message);
-                EB_ERROR
-            }
+        match run_it() {
+            Ok(true) => OK,
+            Ok(false) => eb_status::new(EB_FAILURE),
+            Err(status) => status,
         }
     })
+}
+
+/// Give the options a program gave, or the defaults for none.
+///
+/// # Arguments
+///
+/// * `options` - The options, or NULL
+///
+/// # Returns
+///
+/// The options.
+///
+/// # Safety
+///
+/// `options` must be NULL or point to eb_options.
+unsafe fn with_defaults(options: *const eb_options) -> eb_options {
+    match options.as_ref() {
+        Some(options) => *options,
+        None => {
+            let mut defaults = std::mem::MaybeUninit::<eb_options>::uninit();
+            eb_options_init(defaults.as_mut_ptr());
+            defaults.assume_init()
+        }
+    }
 }
 
 /// Turn C run options into Rust ones.
@@ -945,23 +1226,22 @@ pub unsafe extern "C" fn eb_run(
 ///
 /// # Errors
 ///
-/// Returns the message of a setting that isn't one.
-fn run_options(options: &eb_options) -> Result<RunOptions, String> {
+/// Returns EB_ERR_OPTION at the field of a setting that isn't one, for
+/// the caller to give its argument.
+fn run_options(options: &eb_options) -> Result<RunOptions, eb_status> {
+    let bad = |field| eb_status::new(EB_ERR_OPTION).field(field);
     let timeout = match options.timeout {
         t if t < 0.0 => None,
-        t => Some(
-            timeout_from_secs(t)
-                .ok_or_else(|| format!("invalid timeout {}", t))?,
-        ),
+        t => Some(timeout_from_secs(t).ok_or(bad(c"timeout"))?),
     };
     let max_retries = match options.max_retries {
         n if n < 0 => None,
-        n => Some(u32::try_from(n).map_err(|_| "max_retries is too big")?),
+        n => Some(u32::try_from(n).map_err(|_| bad(c"max_retries"))?),
     };
     let mem_alloc = match options.mem_alloc {
         EB_MEM_ALLOC_ANY => MemAlloc::Any,
         EB_MEM_ALLOC_PARSING_ONLY => MemAlloc::ParsingOnly,
-        n => return Err(format!("{} isn't a mem_alloc setting", n)),
+        _ => return Err(bad(c"mem_alloc")),
     };
     Ok(RunOptions {
         read_size: match options.read_size {
@@ -982,6 +1262,54 @@ fn run_options(options: &eb_options) -> Result<RunOptions, String> {
     })
 }
 
+/// Give the status of an error running a script, or opening its I/O
+/// object.
+///
+/// # Arguments
+///
+/// * `error` - The error
+///
+/// # Returns
+///
+/// The status: the kind of error, at the line of the command it came
+/// from, where there is one.
+fn run_status(error: &ExpectbExecutorError) -> eb_status {
+    use ExpectbExecutorError as E;
+    let code = match error.kind() {
+        E::UnsupportedSocketType(_)
+        | E::UnknownProtocol(_)
+        | E::UnsupportedProtocol(_)
+        | E::UnsupportedAddressFamily(_)
+        | E::InvalidAddress(_)
+        | E::TooFewAddresses
+        | E::TooManyAddresses
+        | E::UnknownSocketFlag(_)
+        | E::IoSpec(_)
+        | E::UnknownIoType(_) => EB_ERR_IO_SPEC,
+        E::StreamCreateFailed
+        | E::LocalSocketCreateFailed
+        | E::RemoteSocketCreateFailed
+        | E::ConnectFailed(..)
+        | E::ListenFailed(..)
+        | E::BindFailed(..)
+        | E::DnsLookupError(..)
+        | E::OpenFailed(..) => EB_ERR_IO_OPEN,
+        E::IoSizeError(..)
+        | E::IoError(_)
+        | E::CantInteract
+        | E::Control(_) => EB_ERR_IO,
+        E::ExpectMismatch(..) => EB_ERR_EXPECT_MISMATCH,
+        E::ExpectTimeout(..) => EB_ERR_EXPECT_TIMEOUT,
+        E::ExpectOverrun(..) => EB_ERR_EXPECT_OVERRUN,
+        E::FunctionFailed(..) => EB_ERR_FUNCTION,
+        E::CantKeepParsingOnly(..) | E::NotCounting | E::Allocated { .. } => {
+            EB_ERR_ALLOCATION
+        }
+        _ => EB_ERR_RUN,
+    };
+    eb_status::new(code).at(error.line().unwrap_or(0), 0)
+}
+
 /// Run a script, once its arguments are Rust's.
 ///
 /// # Arguments
@@ -997,16 +1325,17 @@ fn run_options(options: &eb_options) -> Result<RunOptions, String> {
 ///
 /// # Errors
 ///
-/// Returns the message of what went wrong.
+/// Returns the status of what went wrong: EB_ERR_OPTION at the options,
+/// the fifth argument, or the run's error.
 fn run(
     script: &eb_script,
     io: &str,
     args: &[&str],
     options: &eb_options,
-) -> Result<bool, String> {
-    let run_options = run_options(options)?;
+) -> Result<bool, eb_status> {
+    let run_options = run_options(options).map_err(|e| e.argument(5))?;
     let io_object =
-        libexpectb::io::open(io, args).map_err(|e| e.to_string())?;
+        libexpectb::io::open(io, args).map_err(|e| run_status(&e))?;
     let ending = script
         .script
         .run(
@@ -1015,13 +1344,24 @@ fn run(
             Some(functions(&script.functions)?),
             options.interact,
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| run_status(&e))?;
     Ok(ending.success())
 }
 
 /// Check, without running a script, that under the options' mem_alloc
 /// its commands would allocate nothing while it runs, as expectb -n
 /// does. The I/O object isn't checked, as none is made.
+///
+/// # Arguments
+///
+/// * `script`  - The script
+/// * `options` - The settings it would run with, or NULL for the
+///               defaults
+///
+/// # Returns
+///
+/// EB_OK, or EB_ERR_ALLOCATION at the line of the first command that
+/// would allocate, or another error.
 ///
 /// # Safety
 ///
@@ -1031,46 +1371,140 @@ fn run(
 pub unsafe extern "C" fn eb_script_check(
     script: *const eb_script,
     options: *const eb_options,
-) -> c_int {
-    guard(EB_ERROR, || {
-        let script = match script.as_ref() {
-            Some(script) => script,
-            None => {
-                set_error("the script is NULL");
-                return EB_ERROR;
-            }
-        };
-        let mut defaults = std::mem::MaybeUninit::<eb_options>::uninit();
-        let options = match options.as_ref() {
-            Some(options) => options,
-            None => {
-                eb_options_init(defaults.as_mut_ptr());
-                defaults.assume_init_ref()
-            }
-        };
-        let checked = run_options(options).and_then(|options| {
+) -> eb_status {
+    guard(|| {
+        status_of((|| {
+            let script = script
+                .as_ref()
+                .ok_or(eb_status::new(EB_ERR_ARGUMENT).argument(1))?;
+            let options = run_options(&with_defaults(options))
+                .map_err(|e| e.argument(2))?;
             script
                 .script
                 .check_parsing_only(&options)
-                .map_err(|e| e.to_string())
-        });
-        match checked {
-            Ok(()) => EB_OK,
-            Err(message) => {
-                set_error(&message);
-                EB_ERROR
-            }
-        }
+                .map_err(|e| run_status(&e))
+        })())
     })
 }
 
-/// Give the message of the latest error on this thread.
+/// What each code says, for eb_status_text(), indexed by the code.
+const DESCRIPTIONS: [&str; 25] = [
+    "success",
+    "the script ran exit failure",
+    "an argument is NULL or not one the call takes",
+    "a string isn't UTF-8",
+    "an option isn't one of its values",
+    "a function the program gives is wrong",
+    "a variable's name isn't one a script could use",
+    "a syntax error in the script",
+    "the script uses a name that isn't bound, or calls something wrongly",
+    "the script's matching needs more memory than its limit",
+    "an XTCE document isn't XTCE, or can't be read",
+    "an XTCE document has something that isn't supported",
+    "an XTCE document has a mistake in it",
+    "an XTCE document defines something in terms of itself",
+    "an XTCE document can't be read",
+    "the I/O type, its attributes or its arguments aren't ones expectb takes",
+    "the I/O object couldn't be opened",
+    "reading, writing or controlling the I/O object failed",
+    "an expect met what its pattern can't match",
+    "an expect's time or reads ran out",
+    "more came than an expect keeps",
+    "a function the script called failed",
+    "something would allocate while the script runs",
+    "running the script failed",
+    "an internal error in libexpectb",
+];
+
+/// A writer into a caller's buffer, which keeps what fits, leaving room
+/// for a NUL, and counts all it is given.
+struct BufWriter<'a> {
+    /// The buffer
+    buf: &'a mut [u8],
+    /// The bytes given so far, whether they fit or not
+    len: usize,
+}
+
+impl std::fmt::Write for BufWriter<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let room = self.buf.len().saturating_sub(1);
+        for &b in s.as_bytes() {
+            if self.len < room {
+                self.buf[self.len] = b;
+            }
+            self.len += 1;
+        }
+        Ok(())
+    }
+}
+
+/// Make text saying what a status says, into the caller's buffer, as
+/// snprintf() does: what fits, ended with a NUL.
+///
+/// # Arguments
+///
+/// * `status` - The status
+/// * `buf`    - The buffer, or NULL to only count
+/// * `len`    - Its size, in bytes
 ///
 /// # Returns
 ///
-/// The message, valid until the next call on this thread that fails, or
-/// an empty string if there has been no error.
+/// The length of the whole text, not counting the NUL; it was cut short
+/// if this is len or more.
+///
+/// # Safety
+///
+/// `buf` must be NULL or point to `len` bytes, and the status's field and
+/// document be NULL or NUL-terminated strings.
 #[no_mangle]
-pub extern "C" fn eb_error() -> *const c_char {
-    LAST_ERROR.with(|last| last.borrow().as_ptr())
+pub unsafe extern "C" fn eb_status_text(
+    status: eb_status,
+    buf: *mut c_char,
+    len: usize,
+) -> usize {
+    let buf: &mut [u8] = match buf.is_null() {
+        true => &mut [],
+        false => std::slice::from_raw_parts_mut(buf as *mut u8, len),
+    };
+    let mut out = BufWriter { buf, len: 0 };
+    let text = |s: *const c_char| CStr::from_ptr(s).to_string_lossy();
+    let description = usize::try_from(status.code)
+        .ok()
+        .and_then(|code| DESCRIPTIONS.get(code));
+    let _ = match description {
+        Some(description) => out.write_str(description),
+        None => write!(
+            out,
+            "code {}, which isn't one libexpectb gives",
+            status.code
+        ),
+    };
+    if status.argument != 0 {
+        let _ = write!(out, ": argument {}", status.argument);
+    }
+    if status.index != 0 {
+        let _ = write!(out, ", element {}", status.index);
+    }
+    if !status.field.is_null() {
+        let _ = write!(out, ", field {}", text(status.field));
+    }
+    if !status.document.is_null() {
+        let _ = write!(out, ": {}", text(status.document));
+    }
+    if status.line != 0 {
+        let sep = if status.document.is_null() {
+            ": line"
+        } else {
+            ", line"
+        };
+        let _ = write!(out, "{} {}", sep, status.line);
+    }
+    if status.column != 0 {
+        let _ = write!(out, ", column {}", status.column);
+    }
+    if let Some(end) = out.buf.len().checked_sub(1) {
+        let at = out.len.min(end);
+        out.buf[at] = 0;
+    }
+    out.len
 }

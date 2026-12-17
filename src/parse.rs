@@ -18,26 +18,55 @@ use thiserror::Error;
 /// the default of expectb's --max-match-memory
 pub const DEFAULT_MAX_MATCH_MEMORY: u64 = 64 * 1024;
 
+/// Where in a script an error is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Place {
+    /// The line, from 1
+    pub line: usize,
+    /// The column, in characters, from 1, or 0 where only the line is
+    /// known
+    pub column: usize,
+}
+
 /// Why a script couldn't be compiled.
 #[derive(Debug, Error)]
 pub enum CompileError {
-    /// The script has a syntax error, found by the grammar
+    /// The script has a syntax error, found by the grammar, at a place
     #[error("Parse error: {0}")]
-    Parse(String),
+    Parse(String, Place),
     /// The script has an error found while its commands were built
     #[error("ParserError: {0}")]
     Parser(#[from] ParserError),
     /// The script's matching commands need more memory than allowed; the
-    /// message gives the amount needed
+    /// message gives the amount needed, and the place the line of the
+    /// command that needs the most
     #[error("{0}")]
-    MatchMemory(String),
+    MatchMemory(String, Place),
     /// A name is used where it isn't bound, a call is wrong, or a capture
-    /// has no limit; the message gives each, with its line
+    /// has no limit; the message gives each, with its line, and the place
+    /// is the first's
     #[error("{0}")]
-    Resolve(String),
+    Resolve(String, Place),
     /// A name in the variable list isn't a name a script could use
     #[error("variable list: \"{0}\" isn't a name")]
     BadVariable(String),
+}
+
+impl CompileError {
+    /// Give where in the script the error is.
+    ///
+    /// # Returns
+    ///
+    /// The place, or None for an error that isn't at one place in the
+    /// script, as a bad variable isn't.
+    pub fn place(&self) -> Option<Place> {
+        match self {
+            CompileError::Parse(_, place)
+            | CompileError::MatchMemory(_, place)
+            | CompileError::Resolve(_, place) => Some(*place),
+            CompileError::Parser(_) | CompileError::BadVariable(_) => None,
+        }
+    }
 }
 
 /// Compile a script, with the default limit on the matcher's memory.
@@ -240,7 +269,12 @@ pub fn compile_with_xtce(
 
     let parser = parser::ProgramParser::new();
     let cmds = match parser.parse(&budget, lexer) {
-        Err(e) => return Err(CompileError::Parse(syntax_error::message(&e))),
+        Err(e) => {
+            return Err(CompileError::Parse(
+                syntax_error::message(&e),
+                syntax_error::place(&e),
+            ))
+        }
         Ok(Err(e)) => return Err(CompileError::Parser(e)),
         Ok(Ok(cmds)) => cmds,
     };
@@ -254,12 +288,20 @@ pub fn compile_with_xtce(
     );
     cmds.set_match_limit(options.max_match_memory);
     if !resolver.errors().is_empty() {
-        return Err(CompileError::Resolve(resolver.errors().join("\n")));
+        let line = resolver.first_error_line().unwrap_or(0);
+        return Err(CompileError::Resolve(
+            resolver.errors().join("\n"),
+            Place { line, column: 0 },
+        ));
     }
 
     let budget = budget.into_inner();
     if !budget.fits() {
-        return Err(CompileError::MatchMemory(budget.over_message()));
+        let line = budget.largest_line().unwrap_or(0);
+        return Err(CompileError::MatchMemory(
+            budget.over_message(),
+            Place { line, column: 0 },
+        ));
     }
     Ok(Compiled {
         cmds,

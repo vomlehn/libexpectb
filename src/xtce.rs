@@ -11,7 +11,7 @@
 use crate::expr::{Num, NumType};
 
 mod codec;
-pub use codec::{Codec, XtceDoc};
+pub use codec::{Codec, XtceDoc, XtceReadError, XtceReadKind};
 
 /// A handle for a parameter, or a container, that an [`Xtce`] gives when
 /// a name is looked up, and takes back to use it.

@@ -252,6 +252,15 @@ impl Budget {
     /// A phrase such as "the largest command is the match at line 30,
     /// with 8200 instructions", or an empty string if there is no
     /// matching command.
+    /// Give the line of the command with the largest program.
+    ///
+    /// # Returns
+    ///
+    /// The line, or None if there are no matching commands.
+    pub fn largest_line(&self) -> Option<usize> {
+        self.largest.map(|largest| largest.line)
+    }
+
     fn largest_phrase(&self) -> String {
         match self.largest {
             None => String::new(),

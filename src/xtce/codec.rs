@@ -6,7 +6,7 @@
 //! compiled with, borrowed, and run with, owned:
 //!
 //! ```ignore
-//! let doc = XtceDoc::read(&std::fs::read("mission.xtce")?)?;
+//! let doc = XtceDoc::read("mission.xtce", &std::fs::read("mission.xtce")?)?;
 //! let codec = doc.codec();
 //! let compiled = compile_with_xtce(script, &options, &functions, &vars,
 //!                                  Some(&codec))?;
@@ -20,8 +20,8 @@ use crate::expr::{Num, NumKind, NumType, Order, Prim, Raw};
 use crate::xtce::{Measure, Xtce, XtceError, XtceId, XtceType, XtceValue};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tcsxtce_parse::dynxtce::{
-    Datum, Measured, Mission, NodeId, RunError, Scratch, SetError, SlotId,
-    Slots, SpaceSystemId, Store, Type, ValueSpace,
+    Datum, Error as MissionError, Measured, Mission, NodeId, RunError, Scratch,
+    SetError, SlotId, Slots, SpaceSystemId, Store, Type, ValueSpace,
 };
 use tcsxtce_parse::model::{self, Encoding};
 use tcsxtce_parse::Buffer;
@@ -35,11 +35,55 @@ pub struct XtceDoc {
     mission: Arc<Mission>,
 }
 
+/// What kind of error reading XTCE documents met.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XtceReadKind {
+    /// A document isn't XTCE, isn't well-formed XML, or can't be read
+    Read,
+    /// A document has something expectb or tcs-xtce doesn't support, such
+    /// as an active part
+    Unsupported,
+    /// The documents have a mistake in them
+    Invalid,
+    /// The documents define something in terms of itself
+    Cycle,
+    /// A kind of error tcs-xtce has that this version of expectb doesn't
+    /// know
+    Other,
+}
+
+/// Why XTCE documents couldn't be read: its kind, where it is, as far as
+/// that is known, and the message.
+#[derive(Clone, Debug, PartialEq)]
+pub struct XtceReadError {
+    /// What kind of error it is
+    pub kind: XtceReadKind,
+    /// The document it is in, from 0 in the order given, if known
+    pub document: Option<usize>,
+    /// The line it is at, from 1, or 0 if not known
+    pub line: usize,
+    /// The column it is at, in characters, from 1, or 0 if not known
+    pub column: usize,
+    /// What is wrong, with the document's name and the place where they
+    /// are known
+    pub message: String,
+}
+
+impl std::fmt::Display for XtceReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for XtceReadError {}
+
 impl XtceDoc {
     /// Read an XTCE document.
     ///
     /// # Arguments
     ///
+    /// * `name` - The document's name, for messages: its file's path, or
+    ///            what the program calls it
     /// * `text` - The document's text
     ///
     /// # Returns
@@ -48,9 +92,9 @@ impl XtceDoc {
     ///
     /// # Errors
     ///
-    /// Returns a message if the document can't be read or resolved.
-    pub fn read(text: &[u8]) -> Result<XtceDoc, String> {
-        XtceDoc::read_all(&[text])
+    /// Returns why the document can't be read or resolved.
+    pub fn read(name: &str, text: &[u8]) -> Result<XtceDoc, XtceReadError> {
+        XtceDoc::read_all(&[(name, text)])
     }
 
     /// Read the documents a mission is split across, resolved together,
@@ -58,8 +102,8 @@ impl XtceDoc {
     ///
     /// # Arguments
     ///
-    /// * `texts` - Each document's text, in the order they build on one
-    ///             another
+    /// * `docs` - Each document's name, for messages, and its text, in
+    ///            the order they build on one another
     ///
     /// # Returns
     ///
@@ -67,14 +111,14 @@ impl XtceDoc {
     ///
     /// # Errors
     ///
-    /// Returns a message if a document can't be read, or they can't be
-    /// resolved together.
-    pub fn read_all(texts: &[&[u8]]) -> Result<XtceDoc, String> {
-        for (i, text) in texts.iter().enumerate() {
-            refuse_active_parts(i + 1, text)?;
+    /// Returns why a document can't be read, or they can't be resolved
+    /// together.
+    pub fn read_all(docs: &[(&str, &[u8])]) -> Result<XtceDoc, XtceReadError> {
+        for (i, (name, text)) in docs.iter().enumerate() {
+            refuse_active_parts(i, name, text)?;
         }
-        let mission = Mission::read_from(texts.iter().copied())
-            .map_err(|e| e.to_string())?;
+        let mission = Mission::read_from(docs.iter().map(|(_, text)| *text))
+            .map_err(|e| read_error(docs, e))?;
         Ok(XtceDoc {
             mission: Arc::new(mission),
         })
@@ -1097,15 +1141,20 @@ const ACTIVE_PARTS: &[(&str, &str)] = &[
 ///
 /// # Arguments
 ///
-/// * `number` - The document's place among those given, from 1
-/// * `text`   - The document
+/// * `document` - The document's place among those given, from 0
+/// * `name`     - The document's name, for the message
+/// * `text`     - The document
 ///
 /// # Errors
 ///
-/// Returns a message naming the first active part and where it is. A
+/// Returns an error naming the first active part and where it is. A
 /// document that stops being well-formed XML before any active part
 /// passes, for reading it to refuse in its own words.
-fn refuse_active_parts(number: usize, text: &[u8]) -> Result<(), String> {
+fn refuse_active_parts(
+    document: usize,
+    name: &str,
+    text: &[u8],
+) -> Result<(), XtceReadError> {
     use tcsxtce_parse::xml::{Event, Lines, Reader};
     let Ok(mut reader) = Reader::new(text) else {
         return Ok(());
@@ -1125,9 +1174,9 @@ fn refuse_active_parts(number: usize, text: &[u8]) -> Result<(), String> {
             Err(_) => return Ok(()),
         };
         depth += 1;
-        let name = tag.local_name();
+        let tag_name = tag.local_name();
         let Some((_, what)) =
-            ACTIVE_PARTS.iter().find(|(part, _)| *part == name)
+            ACTIVE_PARTS.iter().find(|(part, _)| *part == tag_name)
         else {
             continue;
         };
@@ -1136,15 +1185,56 @@ fn refuse_active_parts(number: usize, text: &[u8]) -> Result<(), String> {
         let text = std::str::from_utf8(text).unwrap_or("");
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let (line, column) = Lines::new(text).at(tag.offset());
-        return Err(format!(
-            "document {}: {}:{}: <{}> is {}, which expectb doesn't support: \
-             expectb uses only how an XTCE document lays packets out, not \
-             what calibrates, monitors or acts on their values; remove it, \
-             or use a copy of the document without it",
-            number, line, column, name, what
-        ));
+        return Err(XtceReadError {
+            kind: XtceReadKind::Unsupported,
+            document: Some(document),
+            line,
+            column,
+            message: format!(
+                "{}: {}:{}: <{}> is {}, which expectb doesn't support: \
+                 expectb uses only how an XTCE document lays packets out, \
+                 not what calibrates, monitors or acts on their values; \
+                 remove it, or use a copy of the document without it",
+                name, line, column, tag_name, what
+            ),
+        });
     }
     Ok(())
+}
+
+/// Turn tcs-xtce's error in reading documents into expectb's, naming the
+/// document where tcs-xtce gives which one it is.
+///
+/// # Arguments
+///
+/// * `docs`  - The documents' names and texts
+/// * `error` - tcs-xtce's error
+///
+/// # Returns
+///
+/// The error.
+fn read_error(docs: &[(&str, &[u8])], error: MissionError) -> XtceReadError {
+    let (kind, document, message) = match error {
+        MissionError::Read { document, message } => {
+            let name = docs.get(document).map_or("?", |(name, _)| name);
+            (
+                XtceReadKind::Read,
+                Some(document),
+                format!("{}: {}", name, message),
+            )
+        }
+        MissionError::Unsupported(m) => (XtceReadKind::Unsupported, None, m),
+        MissionError::Invalid(m) => (XtceReadKind::Invalid, None, m),
+        MissionError::Cycle(m) => (XtceReadKind::Cycle, None, m),
+        e => (XtceReadKind::Other, None, e.to_string()),
+    };
+    XtceReadError {
+        kind,
+        document,
+        line: 0,
+        column: 0,
+        message,
+    }
 }
 
 /// Give expectb's error for one the codec gave when packing or unpacking:
@@ -1749,7 +1839,7 @@ mod tests {
     #[test]
     fn test_codec_types() {
         let xtce = std::fs::read(examples().join("ping/icmp.xtce")).unwrap();
-        let codec = XtceDoc::read(&xtce).unwrap().codec();
+        let codec = XtceDoc::read("test.xtce", &xtce).unwrap().codec();
         let word = |w| XtceType::Num(NumType::parse(w).unwrap());
         assert_eq!(codec.parameter(None, "/ICMP/Type").unwrap().1, word("u8"));
         assert_eq!(
@@ -1855,7 +1945,8 @@ mod tests {
         io: Box<dyn crate::io::Io>,
         options: RunOptions,
     ) -> Result<(), String> {
-        let doc = XtceDoc::read(&std::fs::read(xtce).unwrap()).unwrap();
+        let doc =
+            XtceDoc::read("test.xtce", &std::fs::read(xtce).unwrap()).unwrap();
         let script = Script::compile(
             script,
             &CompileOptions::default(),
@@ -2085,9 +2176,10 @@ mod tests {
         );
         // A bare expect of the container fails on it, as on any pattern
         // that doesn't match
-        let codec = XtceDoc::read(&std::fs::read(&packets).unwrap())
-            .unwrap()
-            .codec();
+        let codec =
+            XtceDoc::read("test.xtce", &std::fs::read(&packets).unwrap())
+                .unwrap()
+                .codec();
         let compiled = compile_with_xtce(
             "expect within 1 ^ ${/S/Checked};",
             &CompileOptions::default(),
@@ -2194,9 +2286,10 @@ mod tests {
         // ordinary field, as standard XTCE can't mark one as the packet's
         let packets =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("xtce/packets.xtce");
-        let codec = XtceDoc::read(&std::fs::read(&packets).unwrap())
-            .unwrap()
-            .codec();
+        let codec =
+            XtceDoc::read("test.xtce", &std::fs::read(&packets).unwrap())
+                .unwrap()
+                .codec();
         let (checked, _) = codec.container(None, "/S/Checked").unwrap();
         let pattern = codec.pattern(checked).unwrap();
         assert_eq!(pattern[..4], [(0, 0x07), (3, 0xff), (0, 0), (0, 0)]);
@@ -2231,9 +2324,10 @@ mod tests {
         // and when it ends a script
         let packets =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("xtce/packets.xtce");
-        let mut codec = XtceDoc::read(&std::fs::read(&packets).unwrap())
-            .unwrap()
-            .codec();
+        let mut codec =
+            XtceDoc::read("test.xtce", &std::fs::read(&packets).unwrap())
+                .unwrap()
+                .codec();
         let (checked, _) = codec.container(None, "/S/Checked").unwrap();
         let bad = [0x00, 0x03, 0x00, 0x04, 0x12, 0x34, 0x00, 0x00];
         let e = codec.check(checked, &bad).unwrap_err();
@@ -2286,9 +2380,10 @@ mod tests {
         // isn't
         let packets =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("xtce/packets.xtce");
-        let codec = XtceDoc::read(&std::fs::read(&packets).unwrap())
-            .unwrap()
-            .codec();
+        let codec =
+            XtceDoc::read("test.xtce", &std::fs::read(&packets).unwrap())
+                .unwrap()
+                .codec();
         let warnings = |tries: &str| {
             compile_with_xtce(
                 &format!(
@@ -2323,7 +2418,7 @@ mod tests {
         // of as many
         let types =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("xtce/types.xtce");
-        let codec = XtceDoc::read(&std::fs::read(&types).unwrap())
+        let codec = XtceDoc::read("test.xtce", &std::fs::read(&types).unwrap())
             .unwrap()
             .codec();
         for (script, message) in [
@@ -2541,21 +2636,22 @@ mod tests {
         for (inside, at) in [
             (
                 calibrated,
-                "document 1: 4:3: <DefaultCalibrator> is a calibrator",
+                "test.xtce: 4:3: <DefaultCalibrator> is a calibrator",
             ),
-            (alarmed, "document 1: 3:54: <DefaultAlarm> is an alarm"),
-            (
-                algorithm,
-                "document 1: 3:1: <AlgorithmSet> is a set of algo",
-            ),
+            (alarmed, "test.xtce: 3:54: <DefaultAlarm> is an alarm"),
+            (algorithm, "test.xtce: 3:1: <AlgorithmSet> is a set of algo"),
             (
                 verified,
-                "document 1: 3:23: <VerifierSet> is a set of command",
+                "test.xtce: 3:23: <VerifierSet> is a set of command",
             ),
         ] {
-            let error = XtceDoc::read(space_system(inside).as_bytes())
-                .err()
-                .expect(inside);
+            let error =
+                XtceDoc::read("test.xtce", space_system(inside).as_bytes())
+                    .err()
+                    .expect(inside);
+            assert_eq!(error.kind, XtceReadKind::Unsupported);
+            assert_eq!(error.document, Some(0));
+            let error = error.message;
             assert!(error.starts_with(at), "{}", error);
             assert!(
                 error.contains("which expectb doesn't support"),
@@ -2566,28 +2662,39 @@ mod tests {
         // A byte order mark doesn't move the place given
         let mut text = vec![0xef, 0xbb, 0xbf];
         text.extend_from_slice(space_system(algorithm).as_bytes());
-        let error = XtceDoc::read(&text).err().unwrap();
+        let error = XtceDoc::read("test.xtce", &text).err().unwrap();
+        assert_eq!((error.line, error.column), (3, 1));
+        let error = error.message;
         assert!(
-            error.starts_with("document 1: 3:1: <AlgorithmSet>"),
+            error.starts_with("test.xtce: 3:1: <AlgorithmSet>"),
             "{}",
             error
         );
-        // The document is named by its place among several
+        // The document is named, and its place among several given
         let plain = space_system("");
         let active = space_system(verified);
-        let error = XtceDoc::read_all(&[plain.as_bytes(), active.as_bytes()])
-            .err()
-            .unwrap();
+        let error = XtceDoc::read_all(&[
+            ("plain.xtce", plain.as_bytes()),
+            ("active.xtce", active.as_bytes()),
+        ])
+        .err()
+        .unwrap();
+        assert_eq!(error.document, Some(1));
+        let error = error.message;
         assert!(
-            error.starts_with("document 2: 3:23: <VerifierSet>"),
+            error.starts_with("active.xtce: 3:23: <VerifierSet>"),
             "{}",
             error
         );
         // One that stops being well-formed before its active parts is
         // refused as reading it refuses it
         let broken = space_system(&format!("<A></B>{}", algorithm));
-        let error = XtceDoc::read(broken.as_bytes()).err().unwrap();
-        assert!(!error.contains("<AlgorithmSet>"), "{}", error);
+        let error =
+            XtceDoc::read("test.xtce", broken.as_bytes()).err().unwrap();
+        assert_eq!(error.kind, XtceReadKind::Read);
+        assert_eq!(error.document, Some(0));
+        assert!(error.message.starts_with("test.xtce: "), "{}", error);
+        assert!(!error.message.contains("<AlgorithmSet>"), "{}", error);
     }
 
     #[test]
@@ -2598,7 +2705,7 @@ mod tests {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("xtce/expectb.xtce"),
         )
         .unwrap();
-        let codec = XtceDoc::read(&xtce).unwrap().codec();
+        let codec = XtceDoc::read("test.xtce", &xtce).unwrap().codec();
         for (path, names) in [
             ("/expectb/slow", crate::cmd::SLOW_MEMBERS),
             ("/expectb/human", crate::cmd::HUMAN_MEMBERS),
@@ -2634,7 +2741,7 @@ mod tests {
     </ParameterSet>
   </TelemetryMetaData>
 </SpaceSystem>"#;
-        let doc = XtceDoc::read(xtce.as_bytes()).unwrap();
+        let doc = XtceDoc::read("test.xtce", xtce.as_bytes()).unwrap();
         let script = std::sync::Arc::new(
             Script::compile(
                 "send ${/T/Count}; ${/T/Count} = ${/T/Count} + 1;",
@@ -2679,7 +2786,7 @@ mod tests {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("xtce/types.xtce"),
         )
         .unwrap();
-        let codec = XtceDoc::read(&xtce).unwrap().codec();
+        let codec = XtceDoc::read("test.xtce", &xtce).unwrap().codec();
         let script = "${/T/Mode} = 2; ${/T/Name} = \"abcd\"; \
             ${/T/Att.x} = 1; ${/T/Att.y} = 2; \
             ${/T/Arr[0]} = 3; ${/T/Arr[1]} = 4; ${/T/Arr[2]} = 5; \

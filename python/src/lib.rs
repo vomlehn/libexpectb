@@ -44,6 +44,9 @@ impl Xtce {
     /// # Arguments
     ///
     /// * `text` - The document's text, str or bytes
+    /// * `name` - Its name, which messages call it by, such as its file's
+    ///            path; "<string>" if not given, as Python's own
+    ///            compile() names text that has none
     ///
     /// # Returns
     ///
@@ -53,13 +56,14 @@ impl Xtce {
     ///
     /// Raises expectb.Error if it can't be read.
     #[new]
-    fn new(text: &Bound<'_, PyAny>) -> PyResult<Xtce> {
+    #[pyo3(signature = (text, name = "<string>"))]
+    fn new(text: &Bound<'_, PyAny>, name: &str) -> PyResult<Xtce> {
         let bytes: Vec<u8> = match text.downcast::<PyString>() {
             Ok(s) => s.to_str()?.as_bytes().to_vec(),
             Err(_) => text.extract::<Vec<u8>>()?,
         };
-        let doc = XtceDoc::read(&bytes)
-            .map_err(|m| Error::new_err(format!("the XTCE document: {}", m)))?;
+        let doc = XtceDoc::read(name, &bytes)
+            .map_err(|e| Error::new_err(e.message))?;
         Ok(Xtce { doc })
     }
 }

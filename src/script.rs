@@ -143,7 +143,14 @@ impl Script {
         match wrong.is_empty() {
             true => Ok(()),
             false => {
-                Err(ExpectbExecutorError::CantKeepParsingOnly(wrong.join("; ")))
+                let line = self.cmds.first_problem_line(
+                    options.match_max,
+                    options.expect_tty_max,
+                );
+                Err(ExpectbExecutorError::CantKeepParsingOnly(
+                    wrong.join("; "),
+                    line.unwrap_or(0),
+                ))
             }
         }
     }

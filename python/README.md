@@ -46,7 +46,8 @@ login = expectb.Script('expect "login: "; send $user "\r";',
   often as wanted. It takes the variables the script starts with,
   functions it may call, written in Python as `expectb.Function`s,
   whether a procedure may call itself, and an XTCE document, as
-  `expectb.Xtce(text)`, whose names the script may use.
+  `expectb.Xtce(text, name)`, whose names the script may use; the
+  name, such as the document's file, is what messages call it by.
 - **`run(io, args, ...)`** runs it on an I/O object written as on
   expectb's command line, such as `"socket:inet,stream,tcp"` with
   `["127.0.0.1:9999"]`, or `"tty:115200:8n1"` with `["/dev/ttyUSB0"]`.

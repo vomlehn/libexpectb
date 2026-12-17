@@ -28,6 +28,27 @@ static void check(int ok, const char *what)
 	}
 }
 
+/**
+ * Check a status's code and line, showing its text if they are wrong.
+ *
+ * @param status	The status
+ * @param code		The code it should have
+ * @param line		The line it should give, or 0 for none
+ * @param what		What was checked
+ */
+static void check_status(eb_status status, int code, uint32_t line,
+			 const char *what)
+{
+	char text[256];
+
+	if (status.code != code || status.line != line) {
+		eb_status_text(status, text, sizeof(text));
+		fprintf(stderr, "FAILED: %s: code %d, line %u: %s\n", what,
+			status.code, (unsigned)status.line, text);
+		failures++;
+	}
+}
+
 /** A small XTCE document: a container /M/Msg of a 16-bit Seq and two
  *  bytes of Data */
 static const char xtce_text[] =
@@ -45,6 +66,13 @@ static const char xtce_text[] =
 	"<ParameterRefEntry parameterRef=\"Data\"/></EntryList>"
 	"</SequenceContainer></ContainerSet></TelemetryMetaData>"
 	"</SpaceSystem>";
+
+/** An XTCE document with an active part, a set of algorithms, at line 2,
+ *  column 1 */
+static const char active_text[] =
+	"<SpaceSystem xmlns=\"http://www.omg.org/spec/XTCE/20250214\" "
+	"name=\"A\"><TelemetryMetaData>\n"
+	"<AlgorithmSet/></TelemetryMetaData></SpaceSystem>";
 
 /**
  * A function scripts call as shout(value, word): the value's bytes, in
@@ -80,7 +108,7 @@ static int shout(void *data, const eb_value *args, size_t nargs,
  * @param data		Unused
  * @param args		Unused
  * @param nargs		Unused
- * @param result	Where the reason goes
+ * @param result	Unused
  * @return		1
  */
 static int fails(void *data, const eb_value *args, size_t nargs,
@@ -89,7 +117,7 @@ static int fails(void *data, const eb_value *args, size_t nargs,
 	(void)data;
 	(void)args;
 	(void)nargs;
-	eb_result_error(result, "it was told to");
+	(void)result;
 	return 1;
 }
 
@@ -110,7 +138,7 @@ static int flips(void *data, const eb_value *args, size_t nargs,
 	(void)args;
 	(void)nargs;
 	*latest = !*latest;
-	return eb_result_bool(result, *latest);
+	return eb_result_bool(result, *latest).code;
 }
 
 /**
@@ -153,6 +181,9 @@ int main(void)
 	const char *args[2];
 	eb_options options;
 	eb_script *script;
+	eb_status status;
+	char text[128];
+	size_t len;
 
 	if (!mkdtemp(dir)) {
 		perror("mkdtemp");
@@ -164,30 +195,65 @@ int main(void)
 	args[0] = in;
 	args[1] = out;
 
-	/* A syntax error is reported, with nothing run */
-	check(eb_script_parse("expect", 0) == NULL, "bad script parses");
-	check(strstr(eb_error(), "Parse error") != NULL, "parse error message");
+	/* A syntax error is reported at its place, with nothing made */
+	script = NULL;
+	status = eb_script_parse("send \"a\";\n  send send;", 0, &script);
+	check_status(status, EB_ERR_SYNTAX, 2, "a syntax error");
+	check(status.column == 8, "a syntax error's column");
+	check(script == NULL, "nothing made for a syntax error");
+	/* Its text says what and where, cut short to fit, as snprintf()
+	 * does, and counted with no buffer */
+	len = eb_status_text(status, text, sizeof(text));
+	check(strcmp(text, "a syntax error in the script: line 2, "
+			   "column 8") == 0,
+	      "a syntax error's text");
+	check(eb_status_text(status, NULL, 0) == len, "text counted");
+	check(eb_status_text(status, text, 9) == len &&
+		      strcmp(text, "a syntax") == 0,
+	      "text cut short");
+	/* A NULL argument is named */
+	status = eb_script_parse(NULL, 0, &script);
+	check_status(status, EB_ERR_ARGUMENT, 0, "a NULL script text");
+	check(status.argument == 1, "the NULL argument");
+	status = eb_script_parse("send \"a\";", 0, NULL);
+	check(status.code == EB_ERR_ARGUMENT && status.argument == 3,
+	      "no place for the script");
 
 	/* A script that matches the input and sends a reply */
-	script = eb_script_parse("expect \"hello\" 0x[0d 0a]; send \"ok\";", 0);
-	check(script != NULL, "good script parses");
+	status = eb_script_parse("expect \"hello\" 0x[0d 0a]; send \"ok\";",
+				 0, &script);
+	check_status(status, EB_OK, 0, "good script parses");
 	check(eb_script_match_memory(script) > 0, "match memory");
 	eb_options_init(&options);
 	check(options.stack_check, "the stack is checked by default");
 	options.log_user = false;
-	check(eb_run(script, "file", args, 2, &options) == EB_OK, "run");
+	check_status(eb_run(script, "file", args, 2, &options), EB_OK, 0,
+		     "run");
 	check(strcmp(read_file(out, got, sizeof(got)), "ok") == 0, "reply");
+	eb_script_free(script);
 
+	/* A command that fails gives its line, inside a block too */
+	eb_script_parse("send \"a\";\nloop {\n    expect ^ \"x\";\n}", 0,
+			&script);
+	check_status(eb_run(script, "file", args, 2, &options),
+		     EB_ERR_EXPECT_MISMATCH, 3, "a command's line");
 	eb_script_free(script);
 
 	/* Checked without running: what an expect keeps allocates nothing,
 	 * unless it has no limit */
-	script = eb_script_parse("$l = expect \"hello\";", 0);
-	check(eb_script_check(script, NULL) == EB_OK, "check");
+	eb_script_parse("send \"a\";\n$l = expect \"hello\";", 0, &script);
+	check_status(eb_script_check(script, NULL), EB_OK, 0, "check");
 	options.match_max = -1;
-	check(eb_script_check(script, &options) == EB_ERROR &&
-	      strstr(eb_error(), "line 1") != NULL, "check unbounded");
+	options.mem_alloc = EB_MEM_ALLOC_PARSING_ONLY;
+	check_status(eb_script_check(script, &options), EB_ERR_ALLOCATION, 2,
+		     "check unbounded");
 	options.match_max = 2000;
+	options.timeout = 1e300;
+	status = eb_script_check(script, &options);
+	check(status.code == EB_ERR_OPTION && status.argument == 2 &&
+		      strcmp(status.field, "timeout") == 0,
+	      "an option that isn't one");
+	options.timeout = 10;
 	eb_script_free(script);
 
 	/* The script starts with the variables it is given */
@@ -197,23 +263,28 @@ int main(void)
 			{ "$n", { EB_VALUE_NUMBER, NULL, 0, 2 } },
 		};
 
-		script = eb_script_parse_with(
-			"if $n == 2 { send $host; }", NULL, variables, 2);
-		check(script != NULL, "script with variables parses");
-		check(eb_run(script, "file", args, 2, &options) == EB_OK,
-		      "run with variables");
+		status = eb_script_parse_with("if $n == 2 { send $host; }",
+					      NULL, variables, 2, &script);
+		check_status(status, EB_OK, 0, "script with variables parses");
+		check_status(eb_run(script, "file", args, 2, &options), EB_OK,
+			     0, "run with variables");
 		check(strcmp(read_file(out, got, sizeof(got)), "ok2") == 0,
 		      "variable sent");
 		eb_script_free(script);
 
-		variables[0].name = "no-name";
-		check(eb_script_parse_with("", NULL, variables, 1) == NULL,
+		variables[1].name = "no-name";
+		status = eb_script_parse_with("", NULL, variables, 2, &script);
+		check(status.code == EB_ERR_VARIABLE &&
+			      status.argument == 3 && status.index == 2,
 		      "bad variable name");
-		variables[0].name = "host";
-		variables[0].value.kind = 99;
-		check(eb_script_parse_with("", NULL, variables, 1) == NULL,
+		variables[1].name = "$n";
+		variables[1].value.kind = 99;
+		status = eb_script_parse_with("", NULL, variables, 2, &script);
+		check(status.code == EB_ERR_ARGUMENT &&
+			      status.argument == 3 && status.index == 2 &&
+			      strcmp(status.field, "kind") == 0,
 		      "bad variable kind");
-		variables[0].value.kind = EB_VALUE_BYTES;
+		variables[1].value.kind = EB_VALUE_NUMBER;
 	}
 
 	/* A procedure that calls itself is an error, unless the options
@@ -222,19 +293,21 @@ int main(void)
 		eb_parse_options parse;
 
 		eb_parse_options_init(&parse);
-		check(eb_script_parse_with("fn f() { call f(); }", &parse,
-					   NULL, 0) == NULL &&
-		      strstr(eb_error(), "recursion") != NULL,
-		      "recursion is an error");
+		check_status(eb_script_parse_with("\nfn f() { call f(); }",
+						  &parse, NULL, 0, &script),
+			     EB_ERR_SCRIPT, 2, "recursion is an error");
 		parse.recursion = EB_RECURSION_WARN;
-		script = eb_script_parse_with("fn f() { call f(); }", &parse,
-					      NULL, 0);
-		check(script && strstr(eb_script_warnings(script),
-				       "recursion") != NULL,
+		status = eb_script_parse_with("fn f() { call f(); }", &parse,
+					      NULL, 0, &script);
+		check(status.code == EB_OK &&
+			      strstr(eb_script_warnings(script),
+				     "recursion") != NULL,
 		      "recursion warns");
 		eb_script_free(script);
 		parse.recursion = 7;
-		check(eb_script_parse_with("", &parse, NULL, 0) == NULL,
+		status = eb_script_parse_with("", &parse, NULL, 0, &script);
+		check(status.code == EB_ERR_OPTION && status.argument == 2 &&
+			      strcmp(status.field, "recursion") == 0,
 		      "a recursion setting that isn't one");
 	}
 
@@ -242,26 +315,26 @@ int main(void)
 	{
 		eb_variable host = { "host", { EB_VALUE_BYTES, "h", 1, 0 } };
 
-		check(eb_script_parse_with("$host = \"x\";", NULL,
-					   &host, 1) == NULL &&
-		      strstr(eb_error(), "$host is a variable given") != NULL,
-		      "changing a variable is an error");
-		script = eb_script_parse_with("$h = $host;", NULL, &host, 1);
-		check(script != NULL, "reading a variable");
+		check_status(eb_script_parse_with("$host = \"x\";", NULL,
+						  &host, 1, &script),
+			     EB_ERR_SCRIPT, 1,
+			     "changing a variable is an error");
+		status = eb_script_parse_with("$h = $host;", NULL, &host, 1,
+					      &script);
+		check_status(status, EB_OK, 0, "reading a variable");
 		eb_script_free(script);
 	}
 
 	/* Under EB_MEM_ALLOC_PARSING_ONLY, a script that would allocate is
-	 * refused, naming the command, and one that wouldn't runs */
-	script = eb_script_parse("$x = expect max unbounded .*;", 0);
-	options.mem_alloc = EB_MEM_ALLOC_PARSING_ONLY;
-	check(eb_run(script, "file", args, 2, &options) == EB_ERROR &&
-	      strstr(eb_error(), "assignment to $x") != NULL,
-	      "parsing-only refuses an assignment");
+	 * refused, at the command, and one that wouldn't runs */
+	eb_script_parse("send \"a\";\n$x = expect max unbounded .*;", 0,
+			&script);
+	check_status(eb_run(script, "file", args, 2, &options),
+		     EB_ERR_ALLOCATION, 2, "parsing-only refuses an assignment");
 	eb_script_free(script);
-	script = eb_script_parse("send \"ok3\";", 0);
-	check(eb_run(script, "file", args, 2, &options) == EB_OK,
-	      "parsing-only runs a send");
+	eb_script_parse("send \"ok3\";", 0, &script);
+	check_status(eb_run(script, "file", args, 2, &options), EB_OK, 0,
+		     "parsing-only runs a send");
 	check(strcmp(read_file(out, got, sizeof(got)), "ok3") == 0,
 	      "parsing-only send sent");
 	eb_script_free(script);
@@ -280,26 +353,32 @@ int main(void)
 		eb_parse_options_init(&parse);
 		parse.functions = functions;
 		parse.function_count = 2;
-		script = eb_script_parse_with(
+		status = eb_script_parse_with(
 			"$r = call shout(\"ab\", up); send $r; "
 			"send call shout(\"c\");",
-			&parse, NULL, 0);
-		check(script != NULL, "a script with functions parses");
-		check(eb_run(script, "file", args, 2, &options) == EB_OK,
-		      "a script calling functions runs");
+			&parse, NULL, 0, &script);
+		check_status(status, EB_OK, 0,
+			     "a script with functions parses");
+		check_status(eb_run(script, "file", args, 2, &options), EB_OK,
+			     0, "a script calling functions runs");
 		check(strcmp(read_file(out, got, sizeof(got)), "AB!c!") == 0,
 		      "the functions' results");
 		eb_script_free(script);
-		script = eb_script_parse_with("call fails();", &parse, NULL, 0);
-		check(script && eb_run(script, "file", args, 2, &options) ==
-					EB_ERROR,
-		      "a function that fails");
-		check(strstr(eb_error(), "it was told to") != NULL,
-		      "a failing function's message");
+		eb_script_parse_with("send \"a\";\ncall fails();", &parse, NULL,
+				     0, &script);
+		check_status(eb_run(script, "file", args, 2, &options),
+			     EB_ERR_FUNCTION, 2, "a function that fails");
 		eb_script_free(script);
-		check(eb_script_parse_with("call nope();", &parse, NULL, 0) ==
-			      NULL,
-		      "an unknown function");
+		check_status(eb_script_parse_with("call nope();", &parse,
+						  NULL, 0, &script),
+			     EB_ERR_SCRIPT, 1, "an unknown function");
+		/* A function given wrongly is named */
+		functions[1].body = NULL;
+		status = eb_script_parse_with("", &parse, NULL, 0, &script);
+		check(status.code == EB_ERR_FUNCTION_DEF &&
+			      status.argument == 2 && status.index == 2 &&
+			      strcmp(status.field, "body") == 0,
+		      "a function with no body");
 	}
 
 	/* A function the program gives that gives true or false, which a
@@ -317,69 +396,84 @@ int main(void)
 		eb_parse_options_init(&parse);
 		parse.functions = functions;
 		parse.function_count = 2;
-		script = eb_script_parse_with(
+		status = eb_script_parse_with(
 			"if call flips() { send \"t\"; } "
 			"$f = call flips(); if !$f { send \"f\"; } "
 			"if call flips() == true { send \"t\"; }",
-			&parse, NULL, 0);
-		check(script != NULL, "a script with a boolean function");
-		check(eb_run(script, "file", args, 2, &options) == EB_OK,
-		      "a script calling a boolean function runs");
+			&parse, NULL, 0, &script);
+		check_status(status, EB_OK, 0,
+			     "a script with a boolean function");
+		check_status(eb_run(script, "file", args, 2, &options), EB_OK,
+			     0, "a script calling a boolean function runs");
 		check(strcmp(read_file(out, got, sizeof(got)), "tft") == 0,
 		      "a boolean function's results");
 		eb_script_free(script);
 		/* A boolean function that writes bytes gives nothing */
-		script = eb_script_parse_with("if call wrong(\"x\") { }",
-					      &parse, NULL, 0);
-		check(script && eb_run(script, "file", args, 2, &options) ==
-					EB_ERROR,
-		      "a boolean function that gives no true or false");
-		check(strstr(eb_error(), "eb_result_bool") != NULL,
-		      "its message names eb_result_bool");
+		eb_script_parse_with("if call wrong(\"x\") { }", &parse, NULL,
+				     0, &script);
+		check_status(eb_run(script, "file", args, 2, &options),
+			     EB_ERR_FUNCTION, 1,
+			     "a boolean function that gives no true or false");
 		eb_script_free(script);
 	}
 
 	/* A script that uses an XTCE document's containers */
 	{
-		eb_xtce *xtce = eb_xtce_parse(xtce_text, strlen(xtce_text));
+		static const char name[] = "m.xtce";
+		eb_xtce *xtce = NULL;
 		eb_parse_options parse;
 
-		check(xtce != NULL, "an XTCE document parses");
+		check_status(eb_xtce_parse(name, xtce_text, strlen(xtce_text),
+					   &xtce),
+			     EB_OK, 0, "an XTCE document parses");
 		eb_parse_options_init(&parse);
 		parse.xtce = xtce;
-		script = eb_script_parse_with(
+		status = eb_script_parse_with(
 			"$m: /M/Msg = { Seq = 0x4142; Data = \"cd\"; }; "
 			"send $m; send $m.Data;",
-			&parse, NULL, 0);
+			&parse, NULL, 0, &script);
 		eb_xtce_free(xtce);
-		check(script != NULL, "a script with XTCE parses");
-		check(eb_run(script, "file", args, 2, &options) == EB_OK,
-		      "a script with XTCE runs");
+		check_status(status, EB_OK, 0, "a script with XTCE parses");
+		check_status(eb_run(script, "file", args, 2, &options), EB_OK,
+			     0, "a script with XTCE runs");
 		check(strcmp(read_file(out, got, sizeof(got)), "ABcdcd") == 0,
 		      "a container packed from its fields");
-		check(eb_run(script, "file", args, 2, &options) == EB_OK,
-		      "a script with XTCE runs again");
+		check_status(eb_run(script, "file", args, 2, &options), EB_OK,
+			     0, "a script with XTCE runs again");
 		eb_script_free(script);
-		check(eb_xtce_parse("<nope/>", 7) == NULL,
+		/* A document that isn't XTCE is named as the program named it */
+		xtce = NULL;
+		status = eb_xtce_parse(name, "<nope/>", 7, &xtce);
+		check(status.code == EB_ERR_XTCE_READ &&
+			      status.document == name && xtce == NULL,
 		      "a document that isn't XTCE");
+		eb_status_text(status, text, sizeof(text));
+		check(strstr(text, ": m.xtce") != NULL,
+		      "a document's name in the text");
+		/* So is one with an active part, at its line and column */
+		status = eb_xtce_parse(name, active_text, strlen(active_text),
+				       &xtce);
+		check(status.code == EB_ERR_XTCE_UNSUPPORTED &&
+			      status.document == name && status.line == 2 &&
+			      status.column == 1,
+		      "an XTCE document with an active part");
 		/* Without one, an XTCE name is an error */
-		check(eb_script_parse_with("${/M/Seq} = 1;", NULL, NULL, 0) ==
-			      NULL,
-		      "XTCE with no document");
-		check(strstr(eb_error(), "no XTCE document") != NULL,
-		      "the message for XTCE with no document");
+		check_status(eb_script_parse_with("${/M/Seq} = 1;", NULL, NULL,
+						  0, &script),
+			     EB_ERR_SCRIPT, 1, "XTCE with no document");
 	}
 
 	/* exit failure is a status, not an error */
-	script = eb_script_parse("exit failure;", 0);
-	check(eb_run(script, "file", args, 1, &options) == EB_FAILURE,
-	      "exit failure");
+	eb_script_parse("exit failure;", 0, &script);
+	check_status(eb_run(script, "file", args, 1, &options), EB_FAILURE, 0,
+		     "exit failure");
 
-	/* An I/O object that can't be opened is an error, with a message */
-	check(eb_run(script, "serial", args, 1, NULL) == EB_ERROR,
-	      "unknown I/O type");
-	check(strstr(eb_error(), "Unknown I/O type") != NULL,
-	      "unknown I/O type message");
+	/* An I/O object that can't be opened is an error */
+	check_status(eb_run(script, "serial", args, 1, NULL), EB_ERR_IO_SPEC,
+		     0, "unknown I/O type");
+	status = eb_run(script, "file", NULL, 1, NULL);
+	check(status.code == EB_ERR_ARGUMENT && status.argument == 3,
+	      "NULL I/O arguments");
 	eb_script_free(script);
 
 	unlink(in);

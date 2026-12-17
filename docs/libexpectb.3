@@ -29,34 +29,32 @@ install.
 .Pp
 .Ft void
 .Fn eb_options_init "eb_options *options"
-.Ft eb_script *
-.Fn eb_script_parse "const char *text" "int64_t max_match_memory"
+.Ft eb_status
+.Fn eb_script_parse "const char *text" "int64_t max_match_memory" "eb_script **script"
 .Ft void
 .Fn eb_parse_options_init "eb_parse_options *options"
-.Ft eb_script *
-.Fn eb_script_parse_with "const char *text" "const eb_parse_options *options" "const eb_variable *variables" "size_t count"
+.Ft eb_status
+.Fn eb_script_parse_with "const char *text" "const eb_parse_options *options" "const eb_variable *variables" "size_t count" "eb_script **script"
 .Ft const char *
 .Fn eb_script_warnings "const eb_script *script"
 .Ft uint64_t
 .Fn eb_script_match_memory "const eb_script *script"
-.Ft int
+.Ft eb_status
 .Fn eb_script_check "const eb_script *script" "const eb_options *options"
 .Ft void
 .Fn eb_script_free "eb_script *script"
-.Ft int
+.Ft eb_status
 .Fn eb_run "const eb_script *script" "const char *io" "const char *const *args" "size_t nargs" "const eb_options *options"
-.Ft const char *
-.Fn eb_error "void"
-.Ft eb_xtce *
-.Fn eb_xtce_parse "const char *text" "size_t len"
+.Ft eb_status
+.Fn eb_xtce_parse "const char *name" "const char *text" "size_t len" "eb_xtce **xtce"
 .Ft void
 .Fn eb_xtce_free "eb_xtce *xtce"
-.Ft int
+.Ft eb_status
 .Fn eb_result_write "eb_result *result" "const void *bytes" "size_t len"
-.Ft int
+.Ft eb_status
 .Fn eb_result_bool "eb_result *result" "bool truth"
-.Ft void
-.Fn eb_result_error "eb_result *result" "const char *message"
+.Ft size_t
+.Fn eb_status_text "eb_status status" "char *buf" "size_t len"
 .Ss Python
 .Bd -literal
 import expectb
@@ -227,7 +225,8 @@ to
 .Dv EB_MEM_ALLOC_PARSING_ONLY .
 .Pp
 .Fn eb_script_parse
-parses a script;
+parses a script into
+.Fa *script ;
 .Fa max_match_memory
 is 0 for expectb's default of 64K, or negative for no limit.
 .Fn eb_script_parse_with
@@ -268,9 +267,12 @@ the default, for none, which makes any such name an error.
 .Fn eb_xtce_parse
 reads an XTCE document of
 .Fa len
-bytes and resolves it, returning
-.Dv NULL
-if it can't.
+bytes and resolves it into
+.Fa *xtce .
+.Fa name
+names it, as its file's path, in the status of an error in it; the
+status points to this very string, so it must stay valid while the
+status is used.
 Any number of scripts may be parsed with one; each keeps its own copy of
 the parameters' current values, from run to run, so
 .Fn eb_xtce_free
@@ -324,9 +326,9 @@ or, for a
 .Va boolean
 function, gives it with
 .Fn eb_result_bool ;
-it returns 0, or another value after
-.Fn eb_result_error
-gives the reason, which ends the run with an error.
+it returns 0, or another value, which ends the run with
+.Dv EB_ERR_FUNCTION
+at the line of the call.
 The arguments' bytes are valid only during the call.
 The table is copied, but
 .Va data
@@ -375,10 +377,8 @@ its commands would allocate nothing while it runs, as
 does, returning
 .Dv EB_OK ,
 or
-.Dv EB_ERROR
-with
-.Fn eb_error
-naming each command, with its line, that would.
+.Dv EB_ERR_ALLOCATION
+at the line of the first command that would.
 .Pp
 .Fn eb_run
 runs a script on the I/O object
@@ -395,27 +395,76 @@ is
 .Dv NULL .
 A script may be run any number of times, and is unchanged by running.
 .Pp
-.Fn eb_error
-gives the message of the latest error on the calling thread, valid until
-the next call on that thread that fails.
-No Rust panic unwinds into C: a panic inside the library is reported as
-an error.
+Every call that can fail returns an
+.Vt eb_status ,
+by value, and gives what it makes through its last arguments, which it
+leaves alone on an error; no state is kept between calls.
+Its
+.Va code
+is an
+.Vt eb_code :
+.Dv EB_OK ;
+.Dv EB_FAILURE ,
+from
+.Fn eb_run
+only; or an error, one of the
+.Dv EB_ERR_
+codes the header lists, such as
+.Dv EB_ERR_SYNTAX .
+The other fields say where the error is, as far as that is known, each 0
+or
+.Dv NULL
+where it isn't:
+.Va argument ,
+the call's argument, from 1;
+.Va index ,
+the element of an array argument, from 1;
+.Va field ,
+the struct field, as
+.Ql timeout ;
+.Va document ,
+the
+.Fa name
+given to
+.Fn eb_xtce_parse ;
+and
+.Va line
+and
+.Va column ,
+from 1, in the script or the document.
+.Fn eb_status_text
+writes a description of a status into
+.Fa buf ,
+as
+.Xr snprintf 3
+does, cutting it short to fit
+.Fa len
+bytes with its NUL, and returns its whole length, so that a
+.Dv NULL
+.Fa buf
+with
+.Fa len
+0 counts it.
+No Rust panic unwinds into C: a panic inside the library is returned as
+.Dv EB_ERR_INTERNAL .
 .Ss C++
 The same header gives, in the namespace
 .Li expectb ,
-the class
+classes that return the C functions'
+.Vt eb_status
+and throw nothing, so that a program may be built without exceptions:
 .Vt Script ,
-which parses a script when it is made, optionally with a vector of
+whose
+.Fn parse
+parses a script into it, optionally with a vector of
 .Vt Variable
 and an
 .Vt eb_parse_options ,
-frees it when it is destroyed, and has
+which frees it when it is destroyed, and which has
 .Fn run ,
 .Fn check ,
 as
 .Fn eb_script_check ,
-throwing
-.Vt Error ,
 and
 .Fn warnings ;
 .Vt Variable ,
@@ -429,7 +478,9 @@ an
 .Vt eb_options
 with the defaults;
 .Vt Xtce ,
-an XTCE document, read when it is made, which a
+an XTCE document, read by its
+.Fn parse ,
+given its name and its text, which a
 .Vt Script
 may be given a pointer to;
 .Vt Function ,
@@ -445,10 +496,10 @@ and its
 .Va bytes
 or
 .Va number ,
-and returning the result as a
-.Vt std::string ,
-an exception it throws ending the run with the exception's message as an
-error, or, for a function that gives
+and a
+.Vt std::string
+to put the result in, and returning 0, or another value to fail the
+call, or, for a function that gives
 .Cm true
 or
 .Cm false ,
@@ -456,28 +507,35 @@ whose
 .Va condition
 is set instead and its
 .Va body
-left empty, returning a
-.Vt bool ;
-and
-.Vt Error ,
-derived from
-.Vt std::runtime_error ,
-thrown with the message of any error.
+left empty, given a
+.Vt bool
+to put the result in; and the function
+.Fn text ,
+which gives a status's description as a
+.Vt std::string .
 .Bd -literal -offset indent
-expectb::Script script("expect \e"login: \e"; send \e"admin\er\e";");
-bool ok = script.run("socket:inet,stream,tcp", {"device:23"});
+expectb::Script script;
+eb_status status =
+	script.parse("expect \e"login: \e"; send \e"admin\er\e";");
+if (status.code == EB_OK)
+	status = script.run("socket:inet,stream,tcp", {"device:23"});
+if (status.code != EB_OK)
+	std::cerr << expectb::text(status) << "\en";
 
-expectb::Xtce xtce(document);
+expectb::Xtce xtce;
+status = xtce.parse("m.xtce", document);
 std::vector<expectb::Function> functions = {
 	{ "twice", { EB_ARG_VALUE }, 1, -1,
-	  [](const std::vector<expectb::Arg> &args) {
-		  return args[0].bytes + args[0].bytes;
+	  [](const std::vector<expectb::Arg> &args, std::string &out) {
+		  out = args[0].bytes + args[0].bytes;
+		  return 0;
 	  } },
 };
 eb_parse_options parse;
 eb_parse_options_init(&parse);
-expectb::Script with("send call twice(${/M/Name});", {}, parse,
-		     functions, &xtce);
+expectb::Script with;
+status = with.parse("send call twice(${/M/Name});", {}, parse,
+		    functions, &xtce);
 .Ed
 .Ss Python
 .Vt expectb.Script
@@ -841,38 +899,27 @@ and
 .Vt Xtce
 may be used from any thread.
 .Sh RETURN VALUES
-.Fn eb_script_parse ,
-.Fn eb_script_parse_with
-and
-.Fn eb_xtce_parse
-return
+Each function that can fail returns an
+.Vt eb_status ,
+with
+.Va code
+.Dv EB_OK
+when it succeeded.
+A
 .Dv NULL
-on an error.
+argument the call needs gives
+.Dv EB_ERR_ARGUMENT ,
+naming the argument.
 .Fn eb_result_write
 returns
-.Dv EB_OK ,
-or
-.Dv EB_ERROR
-if
-.Fa result ,
-or
-.Fa bytes
-with a length, is
-.Dv NULL ,
-or the function gives
+.Dv EB_ERR_ARGUMENT
+too if the function gives
 .Cm true
 or
-.Cm false .
+.Cm false ,
+and
 .Fn eb_result_bool
-returns
-.Dv EB_OK ,
-or
-.Dv EB_ERROR
-if
-.Fa result
-is
-.Dv NULL
-or the function gives bytes; a
+if the function gives bytes; a
 .Va boolean
 function whose body gives neither fails the call.
 A result longer than the function's
@@ -885,35 +932,40 @@ if the script succeeded,
 .Dv EB_FAILURE
 if it ran
 .Ic exit failure ,
-and
-.Dv EB_ERROR
-if the I/O object couldn't be opened or a command failed.
-After an error,
-.Fn eb_error
-gives its message.
+or an error if the I/O object couldn't be opened or a command failed,
+with the command's line.
+.Fn eb_status_text
+returns the length of the whole description, without its NUL.
 .Sh EXAMPLES
 In C:
 .Bd -literal -offset indent
 const char *args[] = { "127.0.0.1:9999" };
-eb_script *script =
-	eb_script_parse("send \e"hello\er\en\e"; expect \e"HELLO\e";", 0);
-int status;
+eb_script *script;
+eb_status status;
+char text[200];
 
-if (!script) {
-	fprintf(stderr, "%s\en", eb_error());
+status = eb_script_parse("send \e"hello\er\en\e"; expect \e"HELLO\e";",
+			 0, &script);
+if (status.code != EB_OK) {
+	eb_status_text(status, text, sizeof(text));
+	fprintf(stderr, "%s\en", text);
 	return -1;
 }
 status = eb_run(script, "socket:inet,dgram,udp", args, 1, NULL);
-if (status == EB_ERROR)
-	fprintf(stderr, "%s\en", eb_error());
+if (status.code != EB_OK && status.code != EB_FAILURE) {
+	eb_status_text(status, text, sizeof(text));
+	fprintf(stderr, "%s\en", text);
+}
 eb_script_free(script);
 .Ed
 .Pp
 Giving a script a variable, in C:
 .Bd -literal -offset indent
 eb_variable host = { "host", { EB_VALUE_BYTES, "router1", 7, 0 } };
-eb_script *script = eb_script_parse_with(
-	"expect \e"login: \e"; send $host \e"\er\e";", NULL, &host, 1);
+eb_script *script;
+eb_status status = eb_script_parse_with(
+	"expect \e"login: \e"; send $host \e"\er\e";", NULL, &host, 1,
+	&script);
 .Ed
 .Pp
 In Python:
