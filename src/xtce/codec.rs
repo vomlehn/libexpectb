@@ -1115,20 +1115,23 @@ fn script_type(vt: &model::VType) -> Result<XtceType, String> {
 
 /// The active parts of an XTCE document, which expectb refuses: the
 /// elements that calibrate, monitor or act on values rather than lay them
-/// out, each with what it is, in the words a message gives. A
-/// structure-only tcs-xtce will refuse them itself, and this list then
-/// goes.
+/// out, each with what it is, in the words a message gives: each an
+/// element of XTCE 1.3 (SpaceSystem.xsd), found by its name wherever it
+/// is, so that an element inside another, such as a Checksum's
+/// InputAlgorithm, is found too. A structure-only tcs-xtce will refuse
+/// them itself, and this list then goes.
 const ACTIVE_PARTS: &[(&str, &str)] = &[
     ("AlgorithmSet", "a set of algorithms"),
     ("ContextAlarmList", "a list of alarms"),
     ("ContextCalibratorList", "a list of calibrators"),
     ("CustomAlgorithm", "an algorithm"),
+    ("DecodingAlgorithm", "an algorithm"),
     ("DefaultAlarm", "an alarm"),
     ("DefaultCalibrator", "a calibrator"),
+    ("EncodingAlgorithm", "an algorithm"),
     ("FromBinaryTransformAlgorithm", "an algorithm"),
     ("InputAlgorithm", "an algorithm"),
-    ("InputOutputAlgorithm", "an algorithm"),
-    ("InputOutputTriggerAlgorithm", "an algorithm"),
+    ("InvertAlgorithm", "an algorithm"),
     ("MathAlgorithm", "an algorithm"),
     ("ParametersToSuspendAlarmsOnSet", "a suspension of alarms"),
     ("ToBinaryTransformAlgorithm", "an algorithm"),
@@ -2659,6 +2662,28 @@ mod tests {
                 error
             );
         }
+        // Algorithms inside other elements are found by their names: a
+        // stream's, and a Checksum's
+        for tag in [
+            "DecodingAlgorithm",
+            "EncodingAlgorithm",
+            "InputAlgorithm",
+            "InvertAlgorithm",
+        ] {
+            let inside = format!(
+                "<TelemetryMetaData>\n<{tag} name=\"A\"/>\
+                 </TelemetryMetaData>\n"
+            );
+            let error =
+                XtceDoc::read("test.xtce", space_system(&inside).as_bytes())
+                    .err()
+                    .expect(tag);
+            assert_eq!(error.kind, XtceReadKind::Unsupported, "{}", tag);
+            let at = format!("test.xtce: 3:1: <{tag}> is an algorithm");
+            assert!(error.message.starts_with(&at), "{}", error.message);
+        }
+        // The list is in alphabetical order, and has each name once
+        assert!(ACTIVE_PARTS.windows(2).all(|w| w[0].0 < w[1].0));
         // A byte order mark doesn't move the place given
         let mut text = vec![0xef, 0xbb, 0xbf];
         text.extend_from_slice(space_system(algorithm).as_bytes());
