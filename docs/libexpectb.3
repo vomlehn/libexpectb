@@ -300,7 +300,13 @@ and of
 .Ar departure : Ns Ar implementation ;
 a value tcs-xtce doesn't take gives
 .Dv EB_ERR_OPTION
-at its argument.
+at its argument, and so does
+.Li boolean-value:string ,
+as a boolean is
+.Li true
+or
+.Li false
+in a script.
 The C++
 .Vt Xtce Ns 's
 .Fn parse

@@ -493,6 +493,12 @@ int main(void)
 					    &xtce);
 		check(status.code == EB_ERR_OPTION && status.argument == 4,
 		      "an unknown issue");
+		/* A boolean is true or false in a script, never text */
+		status = eb_xtce_parse_with(name, open_text, strlen(open_text),
+					    "boolean-value:string", NULL,
+					    &xtce);
+		check(status.code == EB_ERR_OPTION && status.argument == 4,
+		      "a boolean read as text");
 		status = eb_xtce_parse_with(name, open_text, strlen(open_text),
 					    NULL, "no-such:thing", &xtce);
 		check(status.code == EB_ERR_OPTION && status.argument == 5,

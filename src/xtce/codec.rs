@@ -25,7 +25,7 @@ use tcsxtce_parse::dynxtce::{
 };
 use tcsxtce_parse::model::{self, Encoding};
 use tcsxtce_parse::resolve::Resolutions;
-use tcsxtce_parse::Buffer;
+use tcsxtce_parse::{Buffer, PacketError};
 
 /// An XTCE document, read and resolved: the mission it describes, which
 /// any number of scripts can be compiled with, each with a Codec of its
@@ -205,7 +205,8 @@ impl XtceReadOptions {
     /// Returns tcs-xtce's message, which names the option and lists what
     /// it may be, if a value names an issue, reading, departure or
     /// implementation tcs-xtce doesn't know, or isn't of the form it must
-    /// be.
+    /// be; or expectb's, if a value gives a reading expectb doesn't take:
+    /// `boolean-value:string`.
     pub fn new(
         resolve_open: &[&str],
         match_implementation: &[&str],
@@ -215,6 +216,17 @@ impl XtceReadOptions {
         resolve
             .match_implementations(match_implementation.iter().copied())
             .map_err(|e| format!("--match-implementation: {}", e))?;
+        // A boolean's value is true or false in expectb's scripts, so the
+        // reading that makes it the text of oneStringValue or
+        // zeroStringValue is refused, not for its cost
+        if resolve.is("boolean-value", "string") {
+            return Err("--resolve-open: boolean-value:string makes a \
+                 boolean's value the text of its oneStringValue or \
+                 zeroStringValue, which expectb doesn't take: in expectb's \
+                 scripts a boolean is true or false; give \
+                 boolean-value:boolean instead"
+                .to_string());
+        }
         Ok(XtceReadOptions { resolve })
     }
 }
@@ -534,16 +546,36 @@ impl Codec {
                     ("string", Encoding::String(e)) => {
                         let n = match fixed {
                             true => {
-                                (e.fixed_bits.unwrap_or(e.max_bits).max(0)
-                                    as usize)
-                                    / 8
+                                let room =
+                                    (e.fixed_bits.unwrap_or(e.max_bits).max(0)
+                                        as usize)
+                                        / 8;
+                                // A terminator that always follows takes
+                                // room of its own
+                                let term = match e.always_terminated {
+                                    true => e
+                                        .terminator
+                                        .as_ref()
+                                        .map_or(0, |t| t.len()),
+                                    false => 0,
+                                };
+                                room.saturating_sub(term)
                             }
                             false => varying(),
                         };
-                        text = match k % 3 {
-                            0 => String::new(),
-                            1 => "\x7f".repeat(n),
-                            _ => "\u{ff}".repeat(n / 2),
+                        // A string that must fill its field gets values
+                        // that do, under --resolve-open
+                        // string-fixed-padding:keep-padding: all zeros,
+                        // and an odd byte after the two-byte characters
+                        text = match (k % 3, e.must_fill) {
+                            (0, false) => String::new(),
+                            (0, true) => "\0".repeat(n),
+                            (1, _) => "\x7f".repeat(n),
+                            (_, false) => "\u{ff}".repeat(n / 2),
+                            (_, true) => {
+                                "\u{ff}".repeat(n / 2)
+                                    + "\x7f".repeat(n % 2).as_str()
+                            }
                         };
                         Datum::Str(&text)
                     }
@@ -559,11 +591,51 @@ impl Codec {
             let mut out = Buffer::with_capacity(
                 self.mission.max_bytes(node).unwrap_or(0),
             );
-            let bytes =
-                self.mission.pack(node, &store, &mut out).map_err(|e| {
-                    trial(codec_error(&self.mission, &e).to_string())
-                })?;
-            Ok(bytes.to_vec())
+            // A value given for an entry whose include condition doesn't
+            // hold this time is refused, under --resolve-open
+            // excluded-value:runtime-error, so it is taken away and the
+            // packing done again. Each time takes one away, so this ends
+            // within as many packings as there are fields
+            for _ in 0..=slots.len() {
+                let e = match self.mission.pack(node, &store, &mut out) {
+                    Ok(bytes) => return Ok(bytes.to_vec()),
+                    Err(e) => e,
+                };
+                let excluded = match &e {
+                    RunError::Packet(c) => {
+                        matches!(c.error, PacketError::Excluded { .. })
+                            .then(|| self.mission.field_name(c))
+                    }
+                    _ => None,
+                };
+                // The error names a parameter by its path and an
+                // argument by its name alone, which a slot's path ends
+                // with after a '#'; two slots that could be it are
+                // ambiguous, and the error stands
+                let given = excluded.and_then(|name| {
+                    let mut found = slots.iter().filter(|s| {
+                        let path = self.mission.path_of_slot(**s);
+                        let is = path == name
+                            || path
+                                .strip_suffix(name)
+                                .is_some_and(|p| p.ends_with('#'));
+                        is && store.get_raw(**s).is_some()
+                    });
+                    match (found.next(), found.next()) {
+                        (Some(slot), None) => Some(slot),
+                        _ => None,
+                    }
+                });
+                match given {
+                    Some(slot) => store.clear(*slot),
+                    None => {
+                        return Err(trial(
+                            codec_error(&self.mission, &e).to_string(),
+                        ))
+                    }
+                }
+            }
+            Err(trial("a field left out can't be found".to_string()))
         };
         // A field whose size varies has at most what the container holds
         // beyond its other fields, shared among such fields; packed with
@@ -1136,7 +1208,8 @@ impl Codec {
 /// # Errors
 ///
 /// Returns a message for a type a script can't hold, such as an
-/// aggregate, an array, or a number of a size expectb has no type of.
+/// aggregate, an array, a number of a size expectb has no type of, or a
+/// boolean whose raw values other than 0 and 1 are kept as integers.
 fn script_type(vt: &model::VType) -> Result<XtceType, String> {
     let order = |o: &model::Order, bits: i64| match (o, bits) {
         (_, ..=8) => Ok(None),
@@ -1163,6 +1236,17 @@ fn script_type(vt: &model::VType) -> Result<XtceType, String> {
             };
             num(prim, order(&e.order, e.bits)?)
         }
+        // Under --resolve-open unlisted-enum:accept, tcs-xtce keeps a raw
+        // value other than 0 and 1 of a boolean held in more than one bit
+        // as that integer; in a script a boolean is true or false
+        ("bool", Encoding::Int(e)) if vt.bool_raw => Err(format!(
+            "{}: a boolean held in {} bits, whose raw values other than 0 \
+             and 1 --resolve-open unlisted-enum:accept keeps as integers, \
+             isn't supported: in expectb's scripts a boolean is true or \
+             false; give unlisted-enum:runtime-error, which refuses such a \
+             value when a packet holds it",
+            vt.key, e.bits
+        )),
         ("bool", Encoding::Int(e)) if (1..=64).contains(&e.bits) => {
             num(Prim::Bool, None)
         }
@@ -1868,13 +1952,13 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     /// The readings of what XTCE leaves open that the test documents need,
-    /// tcs-xtce 0's: a fixed value isn't checked when decoding, an
-    /// enumeration's value no label lists or a value outside a ValidRange
-    /// is an error when it is met, and a fixed-size string with no end is
-    /// its whole field.
-    const TEST_READINGS: &str = "fixed-value-check:ignore,\
-         unlisted-enum:runtime-error,valid-range:runtime-error,\
-         fixed-string:field";
+    /// tcs-xtce 0's: a boolean's value is true or false; a fixed value
+    /// isn't checked when decoding; a fixed-size string with no end is its
+    /// whole field, and must fill it; and an enumeration's value no label
+    /// lists or a value outside a ValidRange is an error when it is met.
+    const TEST_READINGS: &str = "boolean-value:boolean,\
+         fixed-value-check:ignore,string-fixed-padding:keep-padding,\
+         unlisted-enum:runtime-error,valid-range:runtime-error";
 
     /// Read a test document with the readings the tests need.
     ///
@@ -2150,8 +2234,10 @@ mod tests {
     fn test_packets() {
         // Packets back to back on a stream, each matched from the start of
         // what is left with ^, and read: an 11-bit APID, signed, little-
-        // endian, float and boolean fields, and a CRC; then one whose CRC
-        // is wrong, which isn't the container
+        // endian, float and boolean fields, and a CRC; then one whose
+        // 8-bit boolean holds 0xff, which doesn't decode under
+        // unlisted-enum:runtime-error; then one whose CRC is wrong, which
+        // isn't the container
         let packets =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("xtce/packets.xtce");
         let (sent, logged) = run_logged(
@@ -2187,8 +2273,40 @@ mod tests {
         assert_eq!(sent, [0x00, 0x03, 0x00, 0x04, 0x12, 0x34, 0x2f, 0xc4]);
         assert_eq!(
             logged,
-            "Checked 4660 4 12228\nHk 1 -12 16909060 3.25 true\n\
-             Hk 1 7 1 -1.5 true\nbad CRC\n"
+            "Checked 4660 4 12228\nHk 1 -12 16909060 3.25 true\nbad CRC\n"
+        );
+    }
+
+    #[test]
+    fn test_booleans_kept_raw_are_refused() {
+        // Under unlisted-enum:accept, tcs-xtce keeps an 8-bit boolean's raw
+        // value other than 0 and 1 as an integer, which a script can't
+        // take: a boolean is true or false in it
+        let packets =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("xtce/packets.xtce");
+        let text = std::fs::read(&packets).unwrap();
+        let options =
+            XtceReadOptions::new(&[TEST_READINGS, "unlisted-enum:accept"], &[])
+                .unwrap();
+        let codec =
+            XtceDoc::read_all_with(&[("packets.xtce", &text)], &options)
+                .unwrap()
+                .codec();
+        let e = compile_with_xtce(
+            "$h = ${/S/Heater};",
+            &CompileOptions::default(),
+            &Functions::builtin(),
+            &[],
+            Some(&codec),
+        )
+        .err()
+        .expect("a boolean kept raw compiles")
+        .to_string();
+        assert!(
+            e.contains("a boolean held in 8 bits")
+                && e.contains("give unlisted-enum:runtime-error"),
+            "{}",
+            e
         );
     }
 
@@ -2657,6 +2775,39 @@ mod tests {
              name=\"SC\">\n{}</SpaceSystem>\n",
             inside
         )
+    }
+
+    #[test]
+    fn test_boolean_values_are_true_or_false() {
+        // A boolean's value as text isn't taken, however it is asked for
+        for readings in [
+            &["boolean-value:string"][..],
+            &["unlisted-enum:runtime-error,boolean-value:string"][..],
+            &["boolean-value:boolean", "boolean-value:string"][..],
+        ] {
+            let error = XtceReadOptions::new(readings, &[])
+                .err()
+                .unwrap_or_else(|| panic!("{:?} taken", readings));
+            assert!(
+                error.starts_with("--resolve-open: boolean-value:string "),
+                "{}",
+                error
+            );
+            assert!(error.contains("give boolean-value:boolean"), "{}", error);
+        }
+        // The reading as true or false is taken, and so is tcs-xtce 0's,
+        // which is it, and a later reading replaces an earlier one
+        for readings in [
+            &["boolean-value:boolean"][..],
+            &["all:tcsxtce-0"][..],
+            &["boolean-value:string", "boolean-value:boolean"][..],
+        ] {
+            assert!(
+                XtceReadOptions::new(readings, &[]).is_ok(),
+                "{:?}",
+                readings
+            );
+        }
     }
 
     #[test]
