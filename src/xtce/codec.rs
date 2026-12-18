@@ -1185,34 +1185,12 @@ fn script_type(vt: &model::VType) -> Result<XtceType, String> {
     }
 }
 
-/// The active parts of an XTCE document, which expectb refuses: the
-/// elements that calibrate, monitor or act on values rather than lay them
-/// out, each with what it is, in the words a message gives: each an
-/// element of XTCE 1.3 (SpaceSystem.xsd), found by its name wherever it
-/// is, so that an element inside another, such as a Checksum's
-/// InputAlgorithm, is found too. A structure-only tcs-xtce will refuse
-/// them itself, and this list then goes.
-const ACTIVE_PARTS: &[(&str, &str)] = &[
-    ("AlgorithmSet", "a set of algorithms"),
-    ("ContextAlarmList", "a list of alarms"),
-    ("ContextCalibratorList", "a list of calibrators"),
-    ("CustomAlgorithm", "an algorithm"),
-    ("DecodingAlgorithm", "an algorithm"),
-    ("DefaultAlarm", "an alarm"),
-    ("DefaultCalibrator", "a calibrator"),
-    ("EncodingAlgorithm", "an algorithm"),
-    ("FromBinaryTransformAlgorithm", "an algorithm"),
-    ("InputAlgorithm", "an algorithm"),
-    ("InvertAlgorithm", "an algorithm"),
-    ("MathAlgorithm", "an algorithm"),
-    ("ParametersToSuspendAlarmsOnSet", "a suspension of alarms"),
-    ("ToBinaryTransformAlgorithm", "an algorithm"),
-    ("VerifierSet", "a set of command verifiers"),
-];
-
 /// Refuse an XTCE document that has an active part: a calibrator, an
-/// alarm, an algorithm or a command verifier. expectb uses only what lays
-/// packets out, and gives values as they are sent.
+/// alarm, an algorithm or a command verifier, which tcs-xtce calls its
+/// behaviour. expectb uses only what lays packets out, and gives values
+/// as they are sent. tcs-xtce, built without its behaviour feature,
+/// refuses them too, but its message names an option of its own program
+/// that expectb doesn't have; this one says what to do in expectb.
 ///
 /// # Arguments
 ///
@@ -1230,53 +1208,35 @@ fn refuse_active_parts(
     name: &str,
     text: &[u8],
 ) -> Result<(), XtceReadError> {
-    use tcsxtce_parse::xml::{decode, Event, Lines, Reader};
-    // The document is UTF-8 or UTF-16, which decoding finds
+    use tcsxtce_parse::behaviour;
+    use tcsxtce_parse::xml::{decode, Lines};
+    let Some(found) = behaviour::find(text).first().copied() else {
+        return Ok(());
+    };
+    // find's offsets are into the decoded text, which has no byte order
+    // mark; the column counts characters. find decoded the text, so
+    // decoding it again succeeds
     let Ok(decoded) = decode(text) else {
         return Ok(());
     };
-    let Ok(mut reader) = Reader::new(&decoded) else {
-        return Ok(());
-    };
-    if reader.root().is_err() {
-        return Ok(());
-    }
-    let mut depth = 1usize;
-    while depth > 0 {
-        let tag = match reader.next_event() {
-            Ok(Event::Start(tag)) => tag,
-            Ok(Event::End) => {
-                depth -= 1;
-                continue;
-            }
-            Ok(_) => continue,
-            Err(_) => return Ok(()),
-        };
-        depth += 1;
-        let tag_name = tag.local_name();
-        let Some((_, what)) =
-            ACTIVE_PARTS.iter().find(|(part, _)| *part == tag_name)
-        else {
-            continue;
-        };
-        // The reader's offsets are into the decoded text, which has no
-        // byte order mark; the column counts characters
-        let (line, column) = Lines::new(decoded.text()).at(tag.offset());
-        return Err(XtceReadError {
-            kind: XtceReadKind::Unsupported,
-            document: Some(document),
+    let (line, column) = Lines::new(decoded.text()).at(found.offset);
+    Err(XtceReadError {
+        kind: XtceReadKind::Unsupported,
+        document: Some(document),
+        line,
+        column,
+        message: format!(
+            "{}: {}:{}: <{}> holds {}, which expectb doesn't support: \
+             expectb uses only how an XTCE document lays packets out, not \
+             what calibrates, monitors or acts on their values; remove it, \
+             or use a copy of the document without it",
+            name,
             line,
             column,
-            message: format!(
-                "{}: {}:{}: <{}> is {}, which expectb doesn't support: \
-                 expectb uses only how an XTCE document lays packets out, \
-                 not what calibrates, monitors or acts on their values; \
-                 remove it, or use a copy of the document without it",
-                name, line, column, tag_name, what
-            ),
-        });
-    }
-    Ok(())
+            found.name(),
+            found.kind().name()
+        ),
+    })
 }
 
 /// Turn tcs-xtce's error in reading documents into expectb's: its kind,
@@ -2700,6 +2660,26 @@ mod tests {
     }
 
     #[test]
+    fn test_tcsxtce_refuses_active_parts_too() {
+        // expectb uses tcs-xtce built without its behaviour feature, so
+        // that tcs-xtce refuses active parts too, and evaluates none
+        let text = space_system(
+            "<TelemetryMetaData>\n<AlgorithmSet>\
+             <CustomAlgorithm name=\"A\"/></AlgorithmSet>\
+             </TelemetryMetaData>\n",
+        );
+        let error = Mission::read_from_with(
+            [("test.xtce", text.as_bytes())],
+            &Resolutions::default(),
+        )
+        .expect_err("tcs-xtce read an AlgorithmSet");
+        assert!(matches!(error, MissionError::Unsupported(_)), "{}", error);
+        let error = read_error(error);
+        assert_eq!((error.line, error.column), (3, 1));
+        assert!(error.message.contains("<AlgorithmSet>"), "{}", error);
+    }
+
+    #[test]
     fn test_active_parts_refused() {
         // Each active part is refused, named with where it starts
         let calibrated = "<TelemetryMetaData><ParameterTypeSet>\n\
@@ -2724,14 +2704,11 @@ mod tests {
         for (inside, at) in [
             (
                 calibrated,
-                "test.xtce: 4:3: <DefaultCalibrator> is a calibrator",
+                "test.xtce: 4:3: <DefaultCalibrator> holds calibrators",
             ),
-            (alarmed, "test.xtce: 3:54: <DefaultAlarm> is an alarm"),
-            (algorithm, "test.xtce: 3:1: <AlgorithmSet> is a set of algo"),
-            (
-                verified,
-                "test.xtce: 3:23: <VerifierSet> is a set of command",
-            ),
+            (alarmed, "test.xtce: 3:54: <DefaultAlarm> holds alarms"),
+            (algorithm, "test.xtce: 3:1: <AlgorithmSet> holds algorithms"),
+            (verified, "test.xtce: 3:23: <VerifierSet> holds verifiers"),
         ] {
             let error =
                 XtceDoc::read("test.xtce", space_system(inside).as_bytes())
@@ -2764,11 +2741,9 @@ mod tests {
                     .err()
                     .expect(tag);
             assert_eq!(error.kind, XtceReadKind::Unsupported, "{}", tag);
-            let at = format!("test.xtce: 3:1: <{tag}> is an algorithm");
+            let at = format!("test.xtce: 3:1: <{tag}> holds algorithms");
             assert!(error.message.starts_with(&at), "{}", error.message);
         }
-        // The list is in alphabetical order, and has each name once
-        assert!(ACTIVE_PARTS.windows(2).all(|w| w[0].0 < w[1].0));
         // A byte order mark doesn't move the place given
         let mut text = vec![0xef, 0xbb, 0xbf];
         text.extend_from_slice(space_system(algorithm).as_bytes());

@@ -32,8 +32,11 @@ tcscrc = "=0.1.0"
 termios = "0.3.3"
 thiserror = "1"
 # XTCE, read and used with tcsxtce-parse's run-time codec, at the version
-# tcs-helpers' release set names
-tcsxtce-parse = "=0.8.1"
+# tcs-helpers' release set names, without its behaviour feature: expectb
+# uses only how XTCE lays data out, and refuses documents with
+# calibrators, alarms, algorithms or verifiers, which tcs-xtce then
+# refuses too
+tcsxtce-parse = { version = "=0.8.1", default-features = false }
 # The XTCE model's fixed values are big integers
 num-traits = "0.2"
 
